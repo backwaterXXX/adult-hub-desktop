@@ -1246,7 +1246,40 @@ pub(crate) fn display_title(item: &TvItem) -> String {
 pub fn tv_item_to_card(item: &TvItem) -> VideoCardData {
     let year_str = item.year.map(|y| y.to_string()).unwrap_or_default();
     let duration_str = item.formatted_duration();
-    let provider = if item.is_telegram() {
+    let provider = card_provider_kind(item);
+    let progress = card_progress(item);
+    let artwork = card_artwork(item);
+
+    VideoCardData {
+        id: item.id.clone().into(),
+        title: display_title(item).into(),
+        genre: item
+            .genres
+            .iter()
+            .find(|genre| !genre.starts_with("__adult_hub_"))
+            .map(|genre| genre.to_uppercase())
+            .unwrap_or_default()
+            .into(),
+        duration: duration_str.into(),
+        year: year_str.into(),
+        is_played: progress.is_played,
+        provider: provider.into(),
+        is_favorite: item.is_favorite,
+        studio: card_studio_subtitle(item).into(),
+        progress: progress.value.clamp(0.0, 1.0),
+        has_thumbnail: artwork.has_thumbnail,
+        thumbnail_state: card_thumbnail_state(&artwork).into(),
+        thumbnail: artwork.thumbnail,
+        card_index: 0,
+        thumbnail_url: artwork.thumbnail_url.into(),
+        fallback_thumbnail_url: artwork.fallback_thumbnail_url.into(),
+        alternate_thumbnail_url: "".into(),
+    }
+}
+
+/// Provider kind the card shows, from the taxonomy tags, the source or the id.
+fn card_provider_kind(item: &TvItem) -> String {
+    if item.is_telegram() {
         "telegram".to_string()
     } else if item.genres.iter().any(|tag| tag == "__adult_hub_performer") {
         "performer".to_string()
@@ -1264,11 +1297,37 @@ pub fn tv_item_to_card(item: &TvItem) -> VideoCardData {
         "local".to_string()
     } else {
         "adult_hub".to_string()
-    };
+    }
+}
+
+/// Studio row of the card: the hub count for taxonomy cards, the studio otherwise.
+fn card_studio_subtitle(item: &TvItem) -> String {
+    if item.genres.iter().any(|tag| {
+        tag == "__adult_hub_performer" || tag == "__adult_hub_studio" || tag == "__adult_hub_genre"
+    }) {
+        // The hub name is identical on every taxonomy card, so only the
+        // item count carries information.
+        match item.child_count.filter(|count| *count > 0) {
+            Some(1) => "1 movie".to_string(),
+            Some(count) => format!("{count} movies"),
+            None => String::new(),
+        }
+    } else {
+        item.studios.first().cloned().unwrap_or_default()
+    }
+}
+
+/// Progress fraction and finished flag a card shows.
+struct CardProgress {
+    value: f32,
+    is_played: bool,
+}
+
+fn card_progress(item: &TvItem) -> CardProgress {
     // Video progress must be computed from actual playback position & duration:
     // Do NOT let the watched/played flag automatically force 100% completed if the item
     // currently has a valid partial resume position (e.g. 2:21 into a 10m video).
-    let (progress_val, is_played) = if item.playback_position_ticks > 0
+    let (value, is_played) = if item.playback_position_ticks > 0
         && item.runtime_ticks.unwrap_or(0) > 0
     {
         let fraction = (item.playback_position_ticks as f32) / (item.runtime_ticks.unwrap() as f32);
@@ -1292,7 +1351,18 @@ pub fn tv_item_to_card(item: &TvItem) -> VideoCardData {
     } else {
         (0.0, false)
     };
+    CardProgress { value, is_played }
+}
 
+/// Artwork a card can show right away, without decoding anything.
+struct CardArtwork {
+    thumbnail_url: String,
+    fallback_thumbnail_url: String,
+    has_thumbnail: bool,
+    thumbnail: slint::Image,
+}
+
+fn card_artwork(item: &TvItem) -> CardArtwork {
     let thumbnail_url = if item.source_provider.is_some() {
         item.primary_image_tag
             .as_deref()
@@ -1330,53 +1400,22 @@ pub fn tv_item_to_card(item: &TvItem) -> VideoCardData {
     } else {
         (false, slint::Image::default())
     };
-
-    VideoCardData {
-        id: item.id.clone().into(),
-        title: display_title(item).into(),
-        genre: item
-            .genres
-            .iter()
-            .find(|genre| !genre.starts_with("__adult_hub_"))
-            .map(|genre| genre.to_uppercase())
-            .unwrap_or_default()
-            .into(),
-        duration: duration_str.into(),
-        year: year_str.into(),
-        is_played,
-        provider: provider.into(),
-        is_favorite: item.is_favorite,
-        studio: if item.genres.iter().any(|tag| {
-            tag == "__adult_hub_performer"
-                || tag == "__adult_hub_studio"
-                || tag == "__adult_hub_genre"
-        }) {
-            // The hub name is identical on every taxonomy card, so only the
-            // item count carries information.
-            match item.child_count.filter(|count| *count > 0) {
-                Some(1) => "1 movie".to_string(),
-                Some(count) => format!("{count} movies"),
-                None => String::new(),
-            }
-        } else {
-            item.studios.first().cloned().unwrap_or_default()
-        }
-        .into(),
-        progress: progress_val.clamp(0.0, 1.0),
+    CardArtwork {
+        thumbnail_url,
+        fallback_thumbnail_url,
         has_thumbnail,
-        thumbnail_state: if has_thumbnail {
-            "ready"
-        } else if !thumbnail_url.is_empty() || !fallback_thumbnail_url.is_empty() {
-            "loading"
-        } else {
-            "missing"
-        }
-        .into(),
         thumbnail,
-        card_index: 0,
-        thumbnail_url: thumbnail_url.into(),
-        fallback_thumbnail_url: fallback_thumbnail_url.into(),
-        alternate_thumbnail_url: "".into(),
+    }
+}
+
+/// Coarse artwork state the card's placeholder row keys off.
+fn card_thumbnail_state(artwork: &CardArtwork) -> &'static str {
+    if artwork.has_thumbnail {
+        "ready"
+    } else if !artwork.thumbnail_url.is_empty() || !artwork.fallback_thumbnail_url.is_empty() {
+        "loading"
+    } else {
+        "missing"
     }
 }
 
