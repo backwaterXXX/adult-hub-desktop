@@ -1808,6 +1808,34 @@ pub fn log_artwork_stats(label: &str, images: usize) {
     ));
 }
 
+/// Snapshot of the grid the thumbnail updates write into, plus the key -> row
+/// index map. Both the first and the retry round take it once per batch
+/// instead of rescanning the whole model for every thumbnail.
+fn thumbnail_grid(
+    ui: &MainWindow,
+) -> (
+    slint::ModelRc<VideoCardData>,
+    slint::ModelRc<VideoCardRowData>,
+    i32,
+    HashMap<String, usize>,
+) {
+    let items = ui.get_catalog_items();
+    let mut index_by_key = HashMap::new();
+    for index in 0..items.row_count() {
+        if let Some(card) = items.row_data(index) {
+            index_by_key
+                .entry(card_thumbnail_key(&card))
+                .or_insert(index);
+        }
+    }
+    (
+        items,
+        ui.get_catalog_rows(),
+        ui.get_catalog_column_count(),
+        index_by_key,
+    )
+}
+
 pub fn refresh_catalog_thumbnails_async(
     ui: slint::Weak<MainWindow>,
     cards: Vec<VideoCardData>,
@@ -1861,17 +1889,7 @@ pub fn refresh_catalog_thumbnails_async(
                 if let Some(ui) = ui.upgrade() {
                     // One index map per batch: the previous code cloned the
                     // whole model and scanned it again for every thumbnail.
-                    let items = ui.get_catalog_items();
-                    let rows = ui.get_catalog_rows();
-                    let columns = ui.get_catalog_column_count();
-                    let mut index_by_key = HashMap::new();
-                    for index in 0..items.row_count() {
-                        if let Some(card) = items.row_data(index) {
-                            index_by_key
-                                .entry(card_thumbnail_key(&card))
-                                .or_insert(index);
-                        }
-                    }
+                    let (items, rows, columns, index_by_key) = thumbnail_grid(&ui);
                     for (offset, thumbnail) in thumbnails {
                         if let Some(request) = batch_requests.get(offset)
                             && let Some(index) =
@@ -1935,17 +1953,7 @@ pub fn refresh_catalog_thumbnails_async(
                         return;
                     }
                     let Some(ui) = ui.upgrade() else { return };
-                    let items = ui.get_catalog_items();
-                    let rows = ui.get_catalog_rows();
-                    let columns = ui.get_catalog_column_count();
-                    let mut index_by_key = HashMap::new();
-                    for index in 0..items.row_count() {
-                        if let Some(card) = items.row_data(index) {
-                            index_by_key
-                                .entry(card_thumbnail_key(&card))
-                                .or_insert(index);
-                        }
-                    }
+                    let (items, rows, columns, index_by_key) = thumbnail_grid(&ui);
                     for (offset, outcome) in outcomes {
                         let Some(request) = batch.get(offset) else {
                             continue;
