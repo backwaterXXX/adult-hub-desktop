@@ -893,11 +893,172 @@ fn run_channel_category_worker(
     }
 }
 
+/// Pagination fetch on a worker thread: the resolver history call, the cursor and
+/// cache update, then the appended cards. The bundle is destructured back into
+/// the plain names the body uses.
+fn run_channel_pagination_worker(
+    weak: slint::Weak<MainWindow>,
+    state: ChannelHandlerState,
+    request_id: u64,
+    chan_id: String,
+    offset: Option<i64>,
+    query: String,
+) {
+    let ChannelHandlerState {
+        local_store,
+        credential_store,
+        resolver,
+        cached_catalog,
+        current_channel_id,
+        channel_generation,
+        category_ids: _,
+        channel_offset_id,
+        channel_items_cache,
+        channel_cache_map,
+        channel_sort_mode,
+        channel_duration_filter,
+        saved_sort_mode: _,
+    } = state;
+
+    let res_url = local_store
+        .get_setting("resolver_base_url")
+        .ok()
+        .flatten()
+        .or_else(|| credential_store.get().ok().flatten().map(|s| s.server_url))
+        .unwrap_or_default();
+
+    let mut new_items = Vec::new();
+    let mut next_offset = None;
+    let mut has_more = false;
+    let mut load_error = if res_url.is_empty() {
+        Some((
+            "connection".to_owned(),
+            "Resolver URL is not configured.".to_owned(),
+        ))
+    } else {
+        None
+    };
+
+    if !res_url.is_empty() {
+        match resolver.get_channel_history(&res_url, &chan_id, 20, offset) {
+            Ok(hist) => {
+                next_offset = hist.next_offset_id;
+                has_more = hist.has_more;
+                for v in hist.videos {
+                    new_items.push(TvItem::from(v));
+                }
+            }
+            Err(error) => {
+                load_error = Some((
+                    resolver_error_kind(&error).to_owned(),
+                    resolver_error_summary(&error),
+                ));
+            }
+        }
+    }
+
+    if channel_generation.load(Ordering::SeqCst) != request_id
+        || *current_channel_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            != chan_id
+    {
+        return;
+    }
+
+    let filtered_new = filter_catalog_items(new_items, &local_store);
+    *channel_offset_id
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = next_offset;
+
+    let mut all_channel_items = channel_items_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for item in &filtered_new {
+        if !all_channel_items
+            .iter()
+            .any(|existing| existing.id == item.id)
+        {
+            all_channel_items.push(item.clone());
+        }
+    }
+
+    channel_cache_map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            chan_id.clone(),
+            ChannelCacheEntry {
+                items: all_channel_items.clone(),
+                next_offset,
+                has_more,
+            },
+        );
+
+    let display_items = filter_sort_channel_items(
+        all_channel_items.clone(),
+        &query,
+        *channel_duration_filter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        *channel_sort_mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let refresh_items = channel_items_cache.clone();
+    let refresh_generation = channel_generation.clone();
+    let error_kind = load_error.as_ref().map(|(kind, _)| kind.clone());
+    let error_details = load_error.map(|(_, details)| details).unwrap_or_default();
+
+    // Merge into cached_catalog
+    {
+        let mut cat_lock = cached_catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for it in &filtered_new {
+            if !cat_lock.iter().any(|x| x.id == it.id) {
+                cat_lock.push(it.clone());
+            }
+        }
+    }
+
+    let current_channel_id_loop = current_channel_id.clone();
+    slint::invoke_from_event_loop(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if channel_generation.load(Ordering::SeqCst) != request_id
+            || *current_channel_id_loop.lock().unwrap_or_else(std::sync::PoisonError::into_inner) != chan_id
+        {
+            return;
+        }
+        let cards = display_items
+            .iter()
+            .map(tv_item_to_card)
+            .collect::<Vec<_>>();
+        append_channel_page(&ui, cards.clone());
+        ui.set_channel_has_more(has_more);
+        ui.set_channel_loading(false);
+        if let Some(error_kind) = error_kind {
+            ui.set_channel_error_kind(error_kind.clone().into());
+            ui.set_channel_error_message(if error_kind == "access-denied" {
+                "The Resolver denied access. Check the account and permissions configured for this channel.".into()
+            } else {
+                "Could not load more channel videos. Check the connection and retry.".into()
+            });
+            ui.set_channel_error_details(error_details.into());
+        }
+        refresh_channel_thumbnails_async(
+            ui.as_weak(),
+            cards,
+            refresh_items,
+            refresh_generation,
+            request_id,
+        );
+    })
+    .ok();
+}
+
 fn install_channel_browse_handlers(ui: &MainWindow, state: &ChannelHandlerState) {
     let local_store = state.local_store.clone();
-    let credential_store = state.credential_store.clone();
-    let resolver = state.resolver.clone();
-    let cached_catalog = state.cached_catalog.clone();
     let channel_items_cache = state.channel_items_cache.clone();
     let category_ids = state.category_ids.clone();
     let current_channel_id = state.current_channel_id.clone();
@@ -1025,22 +1186,15 @@ fn install_channel_browse_handlers(ui: &MainWindow, state: &ChannelHandlerState)
     // 2. Load More Channel Videos (Pagination)
     {
         let weak = ui.as_weak();
-        let local_store = local_store.clone();
-        let credential_store = credential_store.clone();
-        let resolver = resolver.clone();
-        let cached_catalog = cached_catalog.clone();
-        let current_channel_id = current_channel_id.clone();
-        let channel_offset_id = channel_offset_id.clone();
-        let channel_items_cache = channel_items_cache.clone();
-        let channel_generation = channel_generation.clone();
-        let channel_sort_mode = channel_sort_mode.clone();
-        let channel_duration_filter = channel_duration_filter.clone();
-
-        let channel_cache_map = channel_cache_map.clone();
+        let owned_state = ChannelHandlerState::clone(state);
 
         ui.on_load_more_channel_videos(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let chan_id = current_channel_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            let chan_id = owned_state
+                .current_channel_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             if chan_id == "main" || chan_id.is_empty() {
                 ui.set_channel_loading(false);
                 ui.set_channel_has_more(false);
@@ -1050,138 +1204,27 @@ fn install_channel_browse_handlers(ui: &MainWindow, state: &ChannelHandlerState)
 
             let weak = weak.clone();
             let query = ui.get_channel_search_query().to_string();
-            let local_store = local_store.clone();
-            let credential_store = credential_store.clone();
-            let resolver = resolver.clone();
-            let cached_catalog = cached_catalog.clone();
-            let chan_id = current_channel_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-            let offset = *channel_offset_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let channel_offset_id = channel_offset_id.clone();
-            let channel_items_cache = channel_items_cache.clone();
-            let channel_cache_map = channel_cache_map.clone();
-            let current_channel_id = current_channel_id.clone();
-            let channel_generation = channel_generation.clone();
-            let channel_sort_mode = channel_sort_mode.clone();
-            let channel_duration_filter = channel_duration_filter.clone();
-            let request_id = channel_generation.load(Ordering::SeqCst);
+            let chan_id = owned_state
+                .current_channel_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let offset = *owned_state
+                .channel_offset_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let request_id = owned_state.channel_generation.load(Ordering::SeqCst);
 
+            let worker_state = owned_state.clone();
             std::thread::spawn(move || {
-                let res_url = local_store
-                    .get_setting("resolver_base_url")
-                    .ok()
-                    .flatten()
-                    .or_else(|| credential_store.get().ok().flatten().map(|s| s.server_url))
-                    .unwrap_or_default();
-
-                let mut new_items = Vec::new();
-                let mut next_offset = None;
-                let mut has_more = false;
-                let mut load_error = if res_url.is_empty() {
-                    Some((
-                        "connection".to_owned(),
-                        "Resolver URL is not configured.".to_owned(),
-                    ))
-                } else {
-                    None
-                };
-
-                if !res_url.is_empty() {
-                    match resolver.get_channel_history(&res_url, &chan_id, 20, offset) {
-                        Ok(hist) => {
-                            next_offset = hist.next_offset_id;
-                            has_more = hist.has_more;
-                            for v in hist.videos {
-                                new_items.push(TvItem::from(v));
-                            }
-                        }
-                        Err(error) => {
-                            load_error = Some((
-                                resolver_error_kind(&error).to_owned(),
-                                resolver_error_summary(&error),
-                            ));
-                        }
-                    }
-                }
-
-                if channel_generation.load(Ordering::SeqCst) != request_id
-                    || *current_channel_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) != chan_id
-                {
-                    return;
-                }
-
-                let filtered_new = filter_catalog_items(new_items, &local_store);
-                *channel_offset_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = next_offset;
-
-                let mut all_channel_items = channel_items_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                for item in &filtered_new {
-                    if !all_channel_items
-                        .iter()
-                        .any(|existing| existing.id == item.id)
-                    {
-                        all_channel_items.push(item.clone());
-                    }
-                }
-
-                channel_cache_map.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(chan_id.clone(), ChannelCacheEntry {
-                    items: all_channel_items.clone(),
-                    next_offset,
-                    has_more,
-                });
-
-                let display_items = filter_sort_channel_items(
-                    all_channel_items.clone(),
-                    &query,
-                    *channel_duration_filter.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-                    *channel_sort_mode.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                run_channel_pagination_worker(
+                    weak,
+                    worker_state,
+                    request_id,
+                    chan_id,
+                    offset,
+                    query,
                 );
-                let refresh_items = channel_items_cache.clone();
-                let refresh_generation = channel_generation.clone();
-                let error_kind = load_error.as_ref().map(|(kind, _)| kind.clone());
-                let error_details = load_error.map(|(_, details)| details).unwrap_or_default();
-
-                // Merge into cached_catalog
-                {
-                    let mut cat_lock = cached_catalog.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for it in &filtered_new {
-                        if !cat_lock.iter().any(|x| x.id == it.id) {
-                            cat_lock.push(it.clone());
-                        }
-                    }
-                }
-
-                let current_channel_id_loop = current_channel_id.clone();
-                slint::invoke_from_event_loop(move || {
-                    let Some(ui) = weak.upgrade() else { return };
-                    if channel_generation.load(Ordering::SeqCst) != request_id
-                        || *current_channel_id_loop.lock().unwrap_or_else(std::sync::PoisonError::into_inner) != chan_id
-                    {
-                        return;
-                    }
-                    let cards = display_items
-                        .iter()
-                        .map(tv_item_to_card)
-                        .collect::<Vec<_>>();
-                    append_channel_page(&ui, cards.clone());
-                    ui.set_channel_has_more(has_more);
-                    ui.set_channel_loading(false);
-                    if let Some(error_kind) = error_kind {
-                        ui.set_channel_error_kind(error_kind.clone().into());
-                        ui.set_channel_error_message(if error_kind == "access-denied" {
-                            "The Resolver denied access. Check the account and permissions configured for this channel.".into()
-                        } else {
-                            "Could not load more channel videos. Check the connection and retry.".into()
-                        });
-                        ui.set_channel_error_details(error_details.into());
-                    }
-                    refresh_channel_thumbnails_async(
-                        ui.as_weak(),
-                        cards,
-                        refresh_items,
-                        refresh_generation,
-                        request_id,
-                    );
-                })
-                .ok();
             });
         });
     }
