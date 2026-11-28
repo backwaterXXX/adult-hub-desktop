@@ -1,10 +1,14 @@
+//! Channel browse: the shared handler state, category selection, paging and the
+//! grid. Shared error formatting stays in `super`.
+use super::*;
+
 use crate::MainWindow;
 use crate::catalog::{
     append_channel_page, filter_catalog_items, refresh_channel_thumbnails_async,
     set_channel_catalog, tv_item_to_card,
 };
 use crate::context::AppContext;
-use adult_hub_client::{ResolverClient, ResolverError, TvItem};
+use adult_hub_client::{ResolverClient, TvItem};
 use adult_hub_storage::LocalStore;
 use slint::ComponentHandle;
 use std::collections::HashMap;
@@ -12,94 +16,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-fn resolver_error_summary(error: &ResolverError) -> String {
-    match error {
-        ResolverError::Http(error) if error.is_timeout() => "request timed out".into(),
-        ResolverError::Http(error) if error.is_connect() => "could not reach the Resolver".into(),
-        ResolverError::Http(error) => error
-            .status()
-            .map(|status| format!("Resolver returned HTTP {}", status.as_u16()))
-            .unwrap_or_else(|| "network request failed".into()),
-        ResolverError::Serialization(_) => "Resolver returned an invalid response".into(),
-        ResolverError::Auth(code) => format!("Resolver rejected authorization (HTTP {code})"),
-        ResolverError::NotFound => "Resolver endpoint was not found (HTTP 404)".into(),
-        ResolverError::Conflict => "Resolver could not complete the request (HTTP 409)".into(),
-        ResolverError::Status(code, _) => format!("Resolver returned HTTP {code}"),
-        ResolverError::Api(_) => "Resolver rejected the request".into(),
-    }
-}
-
-fn resolver_error_kind(error: &ResolverError) -> &'static str {
-    match error {
-        ResolverError::Auth(403) | ResolverError::Status(403, _) => "access-denied",
-        ResolverError::Http(error)
-            if error.status().is_some_and(|status| status.as_u16() == 403) =>
-        {
-            "access-denied"
-        }
-        ResolverError::Http(error) if error.is_timeout() || error.is_connect() => "offline",
-        _ => "error",
-    }
-}
-
-fn filter_sort_channel_items(
-    mut items: Vec<TvItem>,
-    query: &str,
-    duration_filter: u8,
-    sort_mode: u8,
-) -> Vec<TvItem> {
-    let query = query.trim().to_lowercase();
-    items.retain(|item| {
-        let matches_query = query.is_empty()
-            || item.title.to_lowercase().contains(&query)
-            || item
-                .overview
-                .as_ref()
-                .is_some_and(|overview| overview.to_lowercase().contains(&query))
-            || item
-                .studios
-                .iter()
-                .any(|studio| studio.to_lowercase().contains(&query))
-            || item
-                .people
-                .iter()
-                .any(|person| person.name.to_lowercase().contains(&query));
-        if !matches_query {
-            return false;
-        }
-        if duration_filter == 0 {
-            return true;
-        }
-        let minutes = item.runtime_ticks.map(|ticks| ticks / 10_000_000 / 60);
-        match (duration_filter, minutes) {
-            (1, Some(1..=14)) => true,
-            (2, Some(15..=40)) => true,
-            (3, Some(minutes)) => minutes > 40,
-            _ => false,
-        }
-    });
-    match sort_mode {
-        1 => items.sort_by(|a, b| {
-            b.runtime_ticks
-                .unwrap_or(0)
-                .cmp(&a.runtime_ticks.unwrap_or(0))
-                .then_with(|| b.id.cmp(&a.id))
-        }),
-        2 => items.sort_by(|a, b| {
-            a.runtime_ticks
-                .filter(|ticks| *ticks > 0)
-                .unwrap_or(i64::MAX)
-                .cmp(
-                    &b.runtime_ticks
-                        .filter(|ticks| *ticks > 0)
-                        .unwrap_or(i64::MAX),
-                )
-                .then_with(|| a.id.cmp(&b.id))
-        }),
-        _ => {}
-    }
-    items
-}
+use super::search::filter_sort_channel_items;
 
 #[derive(Clone, Default)]
 struct ChannelCacheEntry {
@@ -111,24 +28,24 @@ struct ChannelCacheEntry {
 /// Channel handlers share one offset cursor, one generation counter and one
 /// filtered cache, so they are installed from a single bundle.
 #[derive(Clone)]
-struct ChannelHandlerState {
-    local_store: Arc<LocalStore>,
+pub(super) struct ChannelHandlerState {
+    pub(super) local_store: Arc<LocalStore>,
     credential_store: Arc<adult_hub_storage::CredentialStore>,
     resolver: Arc<ResolverClient>,
     cached_catalog: Arc<Mutex<Vec<TvItem>>>,
     current_channel_id: Arc<Mutex<String>>,
-    channel_generation: Arc<AtomicU64>,
+    pub(super) channel_generation: Arc<AtomicU64>,
     category_ids: Arc<Mutex<HashMap<String, String>>>,
     channel_offset_id: Arc<Mutex<Option<i64>>>,
-    channel_items_cache: Arc<Mutex<Vec<TvItem>>>,
+    pub(super) channel_items_cache: Arc<Mutex<Vec<TvItem>>>,
     channel_cache_map: Arc<Mutex<HashMap<String, ChannelCacheEntry>>>,
-    channel_sort_mode: Arc<Mutex<u8>>,
-    channel_duration_filter: Arc<Mutex<u8>>,
-    saved_sort_mode: u8,
+    pub(super) channel_sort_mode: Arc<Mutex<u8>>,
+    pub(super) channel_duration_filter: Arc<Mutex<u8>>,
+    pub(super) saved_sort_mode: u8,
 }
 
 impl ChannelHandlerState {
-    fn new(ctx: &AppContext) -> Self {
+    pub(super) fn new(ctx: &AppContext) -> Self {
         let saved_sort_mode = match ctx
             .local_store
             .get_setting("channel_sort_mode")
@@ -158,21 +75,8 @@ impl ChannelHandlerState {
     }
 }
 
-pub fn install_stage8_handlers(ui: &MainWindow, ctx: &AppContext) {
-    let state = ChannelHandlerState::new(ctx);
-    ui.set_channel_sort_mode(state.saved_sort_mode as i32);
-    ui.set_channel_duration_filter(0);
-
-    install_channel_category_handlers(ui, &state);
-    install_channel_switch_handler(ui, &state);
-    install_channel_sort_handlers(ui, &state);
-    install_channel_browse_handlers(ui, &state);
-    install_channel_search_handler(ui, &state);
-    install_channel_initial_load(ui, &state);
-}
-
 /// Loads the resolver category list for the sidebar.
-fn install_channel_category_handlers(ui: &MainWindow, state: &ChannelHandlerState) {
+pub(super) fn install_channel_category_handlers(ui: &MainWindow, state: &ChannelHandlerState) {
     let local_store = state.local_store.clone();
     let credential_store = state.credential_store.clone();
     let resolver = state.resolver.clone();
@@ -265,7 +169,7 @@ fn install_channel_category_handlers(ui: &MainWindow, state: &ChannelHandlerStat
 }
 
 /// Hides the open channel and moves to the next one.
-fn install_channel_switch_handler(ui: &MainWindow, state: &ChannelHandlerState) {
+pub(super) fn install_channel_switch_handler(ui: &MainWindow, state: &ChannelHandlerState) {
     let local_store = state.local_store.clone();
     let current_channel_id = state.current_channel_id.clone();
     let category_ids = state.category_ids.clone();
@@ -336,7 +240,7 @@ fn install_channel_switch_handler(ui: &MainWindow, state: &ChannelHandlerState) 
 }
 
 /// Sort and duration-filter cycling, both persisted for the next launch.
-fn install_channel_sort_handlers(ui: &MainWindow, state: &ChannelHandlerState) {
+pub(super) fn install_channel_sort_handlers(ui: &MainWindow, state: &ChannelHandlerState) {
     let local_store = state.local_store.clone();
     let channel_items_cache = state.channel_items_cache.clone();
     let channel_generation = state.channel_generation.clone();
@@ -1057,7 +961,7 @@ fn run_channel_pagination_worker(
     .ok();
 }
 
-fn install_channel_browse_handlers(ui: &MainWindow, state: &ChannelHandlerState) {
+pub(super) fn install_channel_browse_handlers(ui: &MainWindow, state: &ChannelHandlerState) {
     let local_store = state.local_store.clone();
     let channel_items_cache = state.channel_items_cache.clone();
     let category_ids = state.category_ids.clone();
@@ -1230,65 +1134,8 @@ fn install_channel_browse_handlers(ui: &MainWindow, state: &ChannelHandlerState)
     }
 }
 
-/// Local search over the loaded channel grid.
-fn install_channel_search_handler(ui: &MainWindow, state: &ChannelHandlerState) {
-    let local_store = state.local_store.clone();
-    let channel_items_cache = state.channel_items_cache.clone();
-    let channel_generation = state.channel_generation.clone();
-    let channel_sort_mode = state.channel_sort_mode.clone();
-    let channel_duration_filter = state.channel_duration_filter.clone();
-
-    // Search Channel Videos
-    {
-        let weak = ui.as_weak();
-        let channel_items_cache = channel_items_cache.clone();
-        let channel_generation = channel_generation.clone();
-        let channel_sort_mode = channel_sort_mode.clone();
-        let channel_duration_filter = channel_duration_filter.clone();
-        let local_store = local_store.clone();
-
-        ui.on_search_channel_videos(move |query| {
-            let Some(ui) = weak.upgrade() else { return };
-            let request_id = channel_generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let channel_generation = channel_generation.clone();
-            let raw_q = query.to_string();
-            let trimmed = raw_q.trim();
-            if !trimmed.is_empty() {
-                let _ = local_store.add_search_query_context("channels", trimmed);
-                super::browsing::refresh_recent_searches_for_context(&ui, &local_store);
-            }
-            let q = trimmed.to_lowercase();
-            let all = channel_items_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let filtered = filter_sort_channel_items(
-                all,
-                &q,
-                *channel_duration_filter
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                *channel_sort_mode
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            ui.set_channel_loading(false);
-
-            let cards = filtered.iter().map(tv_item_to_card).collect::<Vec<_>>();
-            set_channel_catalog(&ui, cards.clone());
-            refresh_channel_thumbnails_async(
-                weak.clone(),
-                cards,
-                channel_items_cache.clone(),
-                channel_generation,
-                request_id,
-            );
-        });
-    }
-}
-
 /// First population of the channel grid, run once while the handlers install.
-fn install_channel_initial_load(ui: &MainWindow, state: &ChannelHandlerState) {
+pub(super) fn install_channel_initial_load(ui: &MainWindow, state: &ChannelHandlerState) {
     let local_store = state.local_store.clone();
     let credential_store = state.credential_store.clone();
     let resolver = state.resolver.clone();
@@ -1557,46 +1404,5 @@ mod tests {
         assert_eq!(cached_entry.items[0].id, "v1");
         assert_eq!(cached_entry.next_offset, Some(10));
         assert!(cached_entry.has_more);
-    }
-
-    #[test]
-    fn channel_filter_sort_modes() {
-        let v1 = TvItem {
-            id: "1".into(),
-            title: "Alpha Video".into(),
-            runtime_ticks: Some(2 * 60 * 10_000_000), // 2 mins -> short (1..=14)
-            ..Default::default()
-        };
-        let v2 = TvItem {
-            id: "2".into(),
-            title: "Beta Long Movie".into(),
-            runtime_ticks: Some(60 * 60 * 10_000_000), // 60 mins -> long (>40)
-            ..Default::default()
-        };
-        let v3 = TvItem {
-            id: "3".into(),
-            title: "Gamma Clip".into(),
-            runtime_ticks: Some(10 * 60 * 10_000_000), // 10 mins -> short (1..=14)
-            ..Default::default()
-        };
-
-        let items = vec![v1.clone(), v2.clone(), v3.clone()];
-
-        // Filter by duration: short (1..=14m) -> v1 (2m) and v3 (10m)
-        let filtered_short = filter_sort_channel_items(items.clone(), "", 1, 0);
-        assert_eq!(filtered_short.len(), 2);
-        assert!(filtered_short.iter().any(|i| i.id == "1"));
-        assert!(filtered_short.iter().any(|i| i.id == "3"));
-
-        // Sort by longest -> v2 (60m), v3 (10m), v1 (2m)
-        let sorted_longest = filter_sort_channel_items(items.clone(), "", 0, 1);
-        assert_eq!(sorted_longest[0].id, "2");
-        assert_eq!(sorted_longest[1].id, "3");
-        assert_eq!(sorted_longest[2].id, "1");
-
-        // Search query filter
-        let searched = filter_sort_channel_items(items.clone(), "Long", 0, 0);
-        assert_eq!(searched.len(), 1);
-        assert_eq!(searched[0].id, "2");
     }
 }
