@@ -1329,46 +1329,7 @@ fn run_download_task(
 
     // Step 3: Handle direct local media copy
     if is_local_file {
-        *task
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = DownloadStatus::Downloading;
-        let src_path = Path::new(&download_url);
-        if !src_path.is_file() {
-            *task
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                DownloadStatus::Error(format!("Local source file not found: {}", download_url));
-            manager.advance_queue_if_idle(ctx);
-            return;
-        }
-        if let Ok(meta) = src_path.metadata() {
-            task.total_bytes.store(meta.len(), Ordering::SeqCst);
-        }
-        if let Err(e) = std::fs::copy(src_path, &task.temp_path) {
-            *task
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                DownloadStatus::Error(format!("Copy error: {e}"));
-            let _ = std::fs::remove_file(&task.temp_path);
-            manager.advance_queue_if_idle(ctx);
-            return;
-        }
-        let final_bytes = task.total_bytes.load(Ordering::SeqCst);
-        task.bytes_downloaded.store(final_bytes, Ordering::SeqCst);
-        if let Some(final_dest) =
-            finalize_download(&task.temp_path, &task.target_path, &task.status)
-        {
-            manager.add_history_item(CompletedDownloadItem {
-                item_id: task.item_id.clone(),
-                title: task.item_title.clone(),
-                file_path: final_dest,
-                file_size_bytes: final_bytes,
-            });
-        }
-        manager.advance_queue_if_idle(ctx);
+        copy_local_media(ctx, &task, &manager, &download_url);
         return;
     }
 
@@ -1378,197 +1339,16 @@ fn run_download_task(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = DownloadStatus::Downloading;
 
-    // A request that carries the account token may only follow redirects within
-    // its own origin. reqwest does not strip custom credential headers on
-    // cross-host redirects, so the default policy would leak the token.
-    let redirect_policy = if download_headers.is_empty() {
-        reqwest::redirect::Policy::default()
-    } else {
-        let origin = url::Url::parse(&download_url)
-            .ok()
-            .map(|url| url.origin().ascii_serialization())
-            .unwrap_or_default();
-        reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                attempt.error("too many redirects")
-            } else if attempt.url().origin().ascii_serialization() == origin {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        })
-    };
-
-    let client = match reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .redirect(redirect_policy)
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            *task
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                DownloadStatus::Error(format!("HTTP client error: {e}"));
-            manager.advance_queue_if_idle(ctx);
-            return;
-        }
-    };
-
-    let send_stream_request = |range_offset: u64,
-                               hdrs: &[(String, String)]|
-     -> reqwest::Result<reqwest::blocking::Response> {
-        let mut req = client.get(&download_url);
-        for (k, v) in hdrs {
-            req = req.header(k, v);
-        }
-        if range_offset > 0 {
-            req = req.header("Range", format!("bytes={range_offset}-"));
-        }
-        req.send()
-    };
-
-    let mut response = match send_stream_request(existing_bytes, &download_headers) {
-        Ok(resp) => resp,
-        Err(e) => {
-            crate::log_debug(&format!("download: connection error: {e}"));
-            *task
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                DownloadStatus::Error(format!("Connection error: {e}"));
-            manager.advance_queue_if_idle(ctx);
-            return;
-        }
-    };
-
-    // If 401 in Adult Hub mode, attempt token renewal and retry once
-    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        let failed_token = download_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-            .and_then(|(_, v)| {
-                v.strip_prefix("Bearer ")
-                    .or_else(|| v.strip_prefix("bearer "))
-            })
-            .unwrap_or("");
-        match refresh_adult_hub_session_if_current(ctx, failed_token) {
-            Ok(new_sess) => {
-                download_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
-                download_headers.push((
-                    "Authorization".to_string(),
-                    format!("Bearer {}", new_sess.access_token),
-                ));
-                if let Ok(retried) = send_stream_request(existing_bytes, &download_headers) {
-                    response = retried;
-                }
-            }
-            Err(RefreshSessionError::PersistenceFailed(msg)) => {
-                *task
-                    .status
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = DownloadStatus::Error(
-                    format!("Failed to persist refreshed session ({msg}). Please sign in again."),
-                );
-                manager.advance_queue_if_idle(ctx);
-                return;
-            }
-            Err(_) => {}
-        }
-    }
-
-    let prev_expected = {
-        let e = task.expected_total_bytes.load(Ordering::SeqCst);
-        if e > 0 {
-            Some(e)
-        } else {
-            let t = task.total_bytes.load(Ordering::SeqCst);
-            if t > 0 { Some(t) } else { None }
-        }
-    };
-
-    let cr_hdr = response
-        .headers()
-        .get("content-range")
-        .and_then(|v| v.to_str().ok());
-
-    let mut outcome = adult_hub_client::evaluate_range_resume(
-        response.status().as_u16(),
-        cr_hdr,
-        response.content_length(),
+    let negotiated = match negotiate_stream(
+        ctx,
+        &task,
+        &download_url,
+        &mut download_headers,
         existing_bytes,
-        prev_expected,
-    );
-
-    // If 416 was returned when trying to resume with existing_bytes,
-    // safely restart from byte 0:
-    if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_bytes > 0 {
-        crate::log_debug("download: 416 Range Not Satisfiable; attempting restart from byte 0");
-        match send_stream_request(0, &download_headers) {
-            Ok(retried) => {
-                response = retried;
-                let cr = response
-                    .headers()
-                    .get("content-range")
-                    .and_then(|v| v.to_str().ok());
-                outcome = adult_hub_client::evaluate_range_resume(
-                    response.status().as_u16(),
-                    cr,
-                    response.content_length(),
-                    0,
-                    prev_expected,
-                );
-            }
-            Err(e) => {
-                *task
-                    .status
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    DownloadStatus::Error(format!("Connection error on restart: {e}"));
-                manager.advance_queue_if_idle(ctx);
-                return;
-            }
-        }
-    }
-
-    // If range resume evaluation required a restart (e.g. 206 start offset mismatch or missing Content-Range),
-    // and the response was NOT already an HTTP 200 full stream, request the full stream from byte 0:
-    if let adult_hub_client::RangeResumeOutcome::Restart { ref reason, .. } = outcome {
-        if response.status() != reqwest::StatusCode::OK {
-            crate::log_debug(&format!(
-                "download: range resume incompatible ({reason}); requesting full stream from byte 0"
-            ));
-            match send_stream_request(0, &download_headers) {
-                Ok(retried) => {
-                    response = retried;
-                    let cr = response
-                        .headers()
-                        .get("content-range")
-                        .and_then(|v| v.to_str().ok());
-                    outcome = adult_hub_client::evaluate_range_resume(
-                        response.status().as_u16(),
-                        cr,
-                        response.content_length(),
-                        0,
-                        prev_expected,
-                    );
-                }
-                Err(e) => {
-                    *task
-                        .status
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        DownloadStatus::Error(format!("Connection error on full restart: {e}"));
-                    manager.advance_queue_if_idle(ctx);
-                    return;
-                }
-            }
-        }
-    }
-
-    let current_source_total = match outcome {
-        adult_hub_client::RangeResumeOutcome::Error { message, .. } => {
+        download_started,
+    ) {
+        Ok(negotiated) => negotiated,
+        Err(message) => {
             *task
                 .status
                 .lock()
@@ -1577,61 +1357,19 @@ fn run_download_task(
             manager.advance_queue_if_idle(ctx);
             return;
         }
-        adult_hub_client::RangeResumeOutcome::Resume {
-            start_byte,
-            total_bytes,
-        } => {
-            if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-                task.supports_range.store(true, Ordering::SeqCst);
-            }
-            if let Some(tot) = total_bytes {
-                task.total_bytes.store(tot, Ordering::SeqCst);
-                if task.expected_total_bytes.load(Ordering::SeqCst) == 0 {
-                    task.expected_total_bytes.store(tot, Ordering::SeqCst);
-                }
-            }
-            existing_bytes = start_byte;
-            total_bytes
-        }
-        adult_hub_client::RangeResumeOutcome::Restart {
-            reason,
-            total_bytes,
-        } => {
-            crate::log_debug(&format!(
-                "download: range resume incompatible ({reason}); restarting from byte 0"
-            ));
-            existing_bytes = 0;
-            if let Some(tot) = total_bytes {
-                task.total_bytes.store(tot, Ordering::SeqCst);
-                task.expected_total_bytes.store(tot, Ordering::SeqCst);
-            }
-            total_bytes
-        }
     };
-
-    let is_partial = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-    crate::log_debug(&format!(
-        "download: HTTP {} after {} ms, resume_from={existing_bytes} bytes, partial={is_partial}",
-        response.status().as_u16(),
-        download_started.elapsed().as_millis()
-    ));
-
-    let accepts_ranges = response
-        .headers()
-        .get("accept-ranges")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+    let NegotiatedStream {
+        mut response,
+        resume_from,
+        total_bytes: current_source_total,
+        accepts_ranges,
+        content_type,
+    } = negotiated;
+    existing_bytes = resume_from;
 
     if accepts_ranges {
         task.supports_range.store(true, Ordering::SeqCst);
     }
-
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_lowercase();
 
     let is_m3u8 = download_url.contains(".m3u8")
         || content_type.contains("application/vnd.apple.mpegurl")
@@ -1782,6 +1520,304 @@ fn run_download_task(
     }
     drop(out_file);
 
+    finish_download(ctx, &task, &manager, download_started);
+}
+
+/// Copies a bundled or direct local file into place, so the task never reaches
+/// the HTTP path.
+fn copy_local_media(
+    ctx: &crate::context::AppContext,
+    task: &DownloadTask,
+    manager: &DownloadManager,
+    download_url: &str,
+) {
+    *task
+        .status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = DownloadStatus::Downloading;
+    let src_path = Path::new(download_url);
+    if !src_path.is_file() {
+        *task
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            DownloadStatus::Error(format!("Local source file not found: {}", download_url));
+        manager.advance_queue_if_idle(ctx);
+        return;
+    }
+    if let Ok(meta) = src_path.metadata() {
+        task.total_bytes.store(meta.len(), Ordering::SeqCst);
+    }
+    if let Err(e) = std::fs::copy(src_path, &task.temp_path) {
+        *task
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            DownloadStatus::Error(format!("Copy error: {e}"));
+        let _ = std::fs::remove_file(&task.temp_path);
+        manager.advance_queue_if_idle(ctx);
+        return;
+    }
+    let final_bytes = task.total_bytes.load(Ordering::SeqCst);
+    task.bytes_downloaded.store(final_bytes, Ordering::SeqCst);
+    if let Some(final_dest) = finalize_download(&task.temp_path, &task.target_path, &task.status) {
+        manager.add_history_item(CompletedDownloadItem {
+            item_id: task.item_id.clone(),
+            title: task.item_title.clone(),
+            file_path: final_dest,
+            file_size_bytes: final_bytes,
+        });
+    }
+    manager.advance_queue_if_idle(ctx);
+}
+
+/// A stream response whose resume position has already been negotiated.
+struct NegotiatedStream {
+    response: reqwest::blocking::Response,
+    resume_from: u64,
+    total_bytes: Option<u64>,
+    accepts_ranges: bool,
+    content_type: String,
+}
+
+/// Opens the stream and settles which byte the body starts at, so the caller
+/// writes from a known offset. The error is the message the task should surface.
+fn negotiate_stream(
+    ctx: &crate::context::AppContext,
+    task: &DownloadTask,
+    download_url: &str,
+    download_headers: &mut Vec<(String, String)>,
+    mut resume_from: u64,
+    download_started: Instant,
+) -> Result<NegotiatedStream, String> {
+    // A request that carries the account token may only follow redirects within
+    // its own origin. reqwest does not strip custom credential headers on
+    // cross-host redirects, so the default policy would leak the token.
+    let redirect_policy = if download_headers.is_empty() {
+        reqwest::redirect::Policy::default()
+    } else {
+        let origin = url::Url::parse(download_url)
+            .ok()
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_default();
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if attempt.url().origin().ascii_serialization() == origin {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        })
+    };
+
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let send_stream_request = |range_offset: u64,
+                               hdrs: &[(String, String)]|
+     -> reqwest::Result<reqwest::blocking::Response> {
+        let mut req = client.get(download_url);
+        for (k, v) in hdrs {
+            req = req.header(k, v);
+        }
+        if range_offset > 0 {
+            req = req.header("Range", format!("bytes={range_offset}-"));
+        }
+        req.send()
+    };
+
+    let mut response = match send_stream_request(resume_from, download_headers) {
+        Ok(resp) => resp,
+        Err(e) => {
+            crate::log_debug(&format!("download: connection error: {e}"));
+            return Err(format!("Connection error: {e}"));
+        }
+    };
+
+    // If 401 in Adult Hub mode, attempt token renewal and retry once
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        let failed_token = download_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, v)| {
+                v.strip_prefix("Bearer ")
+                    .or_else(|| v.strip_prefix("bearer "))
+            })
+            .unwrap_or("");
+        match refresh_adult_hub_session_if_current(ctx, failed_token) {
+            Ok(new_sess) => {
+                download_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+                download_headers.push((
+                    "Authorization".to_string(),
+                    format!("Bearer {}", new_sess.access_token),
+                ));
+                if let Ok(retried) = send_stream_request(resume_from, download_headers) {
+                    response = retried;
+                }
+            }
+            Err(RefreshSessionError::PersistenceFailed(msg)) => {
+                return Err(format!(
+                    "Failed to persist refreshed session ({msg}). Please sign in again."
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+
+    let prev_expected = {
+        let e = task.expected_total_bytes.load(Ordering::SeqCst);
+        if e > 0 {
+            Some(e)
+        } else {
+            let t = task.total_bytes.load(Ordering::SeqCst);
+            if t > 0 { Some(t) } else { None }
+        }
+    };
+
+    let cr_hdr = response
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok());
+
+    let mut outcome = adult_hub_client::evaluate_range_resume(
+        response.status().as_u16(),
+        cr_hdr,
+        response.content_length(),
+        resume_from,
+        prev_expected,
+    );
+
+    // If 416 was returned when trying to resume with resume_from,
+    // safely restart from byte 0:
+    if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
+        crate::log_debug("download: 416 Range Not Satisfiable; attempting restart from byte 0");
+        match send_stream_request(0, download_headers) {
+            Ok(retried) => {
+                response = retried;
+                let cr = response
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok());
+                outcome = adult_hub_client::evaluate_range_resume(
+                    response.status().as_u16(),
+                    cr,
+                    response.content_length(),
+                    0,
+                    prev_expected,
+                );
+            }
+            Err(e) => {
+                return Err(format!("Connection error on restart: {e}"));
+            }
+        }
+    }
+
+    // If range resume evaluation required a restart (e.g. 206 start offset mismatch or missing Content-Range),
+    // and the response was NOT already an HTTP 200 full stream, request the full stream from byte 0:
+    if let adult_hub_client::RangeResumeOutcome::Restart { ref reason, .. } = outcome {
+        if response.status() != reqwest::StatusCode::OK {
+            crate::log_debug(&format!(
+                "download: range resume incompatible ({reason}); requesting full stream from byte 0"
+            ));
+            match send_stream_request(0, download_headers) {
+                Ok(retried) => {
+                    response = retried;
+                    let cr = response
+                        .headers()
+                        .get("content-range")
+                        .and_then(|v| v.to_str().ok());
+                    outcome = adult_hub_client::evaluate_range_resume(
+                        response.status().as_u16(),
+                        cr,
+                        response.content_length(),
+                        0,
+                        prev_expected,
+                    );
+                }
+                Err(e) => {
+                    return Err(format!("Connection error on full restart: {e}"));
+                }
+            }
+        }
+    }
+
+    let current_source_total = match outcome {
+        adult_hub_client::RangeResumeOutcome::Error { message, .. } => {
+            return Err(message);
+        }
+        adult_hub_client::RangeResumeOutcome::Resume {
+            start_byte,
+            total_bytes,
+        } => {
+            if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                task.supports_range.store(true, Ordering::SeqCst);
+            }
+            if let Some(tot) = total_bytes {
+                task.total_bytes.store(tot, Ordering::SeqCst);
+                if task.expected_total_bytes.load(Ordering::SeqCst) == 0 {
+                    task.expected_total_bytes.store(tot, Ordering::SeqCst);
+                }
+            }
+            resume_from = start_byte;
+            total_bytes
+        }
+        adult_hub_client::RangeResumeOutcome::Restart {
+            reason,
+            total_bytes,
+        } => {
+            crate::log_debug(&format!(
+                "download: range resume incompatible ({reason}); restarting from byte 0"
+            ));
+            resume_from = 0;
+            if let Some(tot) = total_bytes {
+                task.total_bytes.store(tot, Ordering::SeqCst);
+                task.expected_total_bytes.store(tot, Ordering::SeqCst);
+            }
+            total_bytes
+        }
+    };
+
+    let is_partial = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    crate::log_debug(&format!(
+        "download: HTTP {} after {} ms, resume_from={resume_from} bytes, partial={is_partial}",
+        response.status().as_u16(),
+        download_started.elapsed().as_millis()
+    ));
+
+    let accepts_ranges = response
+        .headers()
+        .get("accept-ranges")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    Ok(NegotiatedStream {
+        response,
+        resume_from,
+        total_bytes: current_source_total,
+        accepts_ranges,
+        content_type,
+    })
+}
+
+/// Publishes the finished file and frees the queue slot. Only runs once the
+/// bytes are on disk, so it has no path that aborts the task.
+fn finish_download(
+    ctx: &crate::context::AppContext,
+    task: &DownloadTask,
+    manager: &DownloadManager,
+    download_started: Instant,
+) {
     if let Some(final_dest) = finalize_download(&task.temp_path, &task.target_path, &task.status) {
         let size = task.bytes_downloaded.load(Ordering::SeqCst);
         crate::log_debug(&format!(
