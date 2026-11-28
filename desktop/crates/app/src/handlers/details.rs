@@ -226,76 +226,174 @@ fn open_item_detail(ui: &MainWindow, ctx: &AppContext, id: String) {
         &ui,
         &ctx_detail,
     ));
-    let target_item = ctx_detail
-        .find_catalog_item(&id)
-        .or_else(|| crate::handlers::browsing::synthesize_item_from_id(&id));
-    let target_item = match target_item {
-        Some(item) => {
-            *ctx_detail
-                .playback
-                .detail_active_item
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(item.clone());
-            item
-        }
-        None => {
-            show_error(
-                &ui,
-                "This item is no longer in the current catalog. Refresh and try again.",
-            );
-            return;
-        }
-    };
 
-    if target_item
-        .genres
-        .iter()
-        .any(|tag| tag == "__adult_hub_genre")
+    let Some(target_item) = resolve_detail_target(&ui, &ctx_detail, &id) else {
+        return;
+    };
+    if dispatch_pseudo_item(&ui, &target_item) {
+        return;
+    }
+
+    let artwork = build_detail_artwork(&target_item, &credential_store);
+    let content = build_detail_content(&target_item, &local_store, &session_ctrl);
+    fill_detail_fields(&ui, &target_item, &content, &artwork);
+
+    // The library entry size is unreliable for referrals (.strm) and is
+    // often absent entirely. Resolve the real media size off the UI
+    // thread from trusted sources, keeping "Unavailable" when unknown.
+    if target_item.media_size_bytes().is_none() {
+        spawn_detail_size_probe(&weak, &target_item, &ctx_detail, artwork.session.as_ref());
+    }
+
+    spawn_similar_items_fetch(
+        &ui,
+        &target_item,
+        artwork.session.as_ref(),
+        artwork.token.clone(),
+        ctx_detail.catalog.similar_catalog.clone(),
+    );
+
+    ui.set_detail_visible(false);
+    ui.set_active_screen("video-details".into());
+
+    if artwork.cached_backdrop.is_none()
+        && let Some(backdrop_url) = artwork.backdrop_url.as_deref()
     {
+        spawn_detail_backdrop_fetch(
+            &weak,
+            &target_item.id,
+            backdrop_url,
+            artwork.token.as_deref(),
+        );
+    }
+
+    let needs_artwork_refresh = (!artwork.card.fallback_thumbnail_url.is_empty()
+        && target_item.is_telegram())
+        || (!artwork.card.has_thumbnail && !artwork.url.is_empty());
+    if needs_artwork_refresh {
+        spawn_detail_thumbnail_refresh(
+            &weak,
+            &target_item.id,
+            &artwork.card,
+            artwork.token.as_deref(),
+        );
+    }
+
+    if !artwork.performer_image_jobs.is_empty() {
+        spawn_detail_performer_images(
+            &weak,
+            &target_item.id,
+            artwork.session.as_ref(),
+            artwork.performer_image_jobs.clone(),
+        );
+    }
+}
+
+/// Looks the record up (or synthesizes it from the id) and marks it active.
+fn resolve_detail_target(ui: &MainWindow, ctx: &AppContext, id: &str) -> Option<TvItem> {
+    let target_item = ctx
+        .find_catalog_item(id)
+        .or_else(|| crate::handlers::browsing::synthesize_item_from_id(id));
+    let Some(item) = target_item else {
+        show_error(
+            ui,
+            "This item is no longer in the current catalog. Refresh and try again.",
+        );
+        return None;
+    };
+    *ctx.playback
+        .detail_active_item
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(item.clone());
+    Some(item)
+}
+
+/// Genre, performer and studio pseudo items open their own screen instead of the
+/// details view; `true` means this handler is done.
+fn dispatch_pseudo_item(ui: &MainWindow, item: &TvItem) -> bool {
+    if item.genres.iter().any(|tag| tag == "__adult_hub_genre") {
         ui.set_detail_visible(false);
         ui.set_active_screen("browse".into());
         ui.set_catalog_category_drilldown(true);
         ui.set_active_category("Latest".into());
         ui.set_search_query("".into());
-        ui.set_catalog_genre_query(target_item.title.clone().into());
-        ui.invoke_set_catalog_text_filter("genre".into(), target_item.title.into());
-        return;
+        ui.set_catalog_genre_query(item.title.clone().into());
+        ui.invoke_set_catalog_text_filter("genre".into(), item.title.clone().into());
+        return true;
     }
 
-    if target_item
-        .genres
-        .iter()
-        .any(|tag| tag == "__adult_hub_performer")
-    {
-        let performer_key = if !target_item.id.is_empty() {
-            target_item.id.clone()
+    if item.genres.iter().any(|tag| tag == "__adult_hub_performer") {
+        let performer_key = if !item.id.is_empty() {
+            item.id.clone()
         } else {
-            format!("name:{}", target_item.title)
+            format!("name:{}", item.title)
         };
         ui.invoke_open_performer_profile(performer_key.into());
-        return;
+        return true;
     }
-    if target_item
-        .genres
-        .iter()
-        .any(|tag| tag == "__adult_hub_studio")
-    {
-        ui.invoke_open_studio_profile(target_item.title.into());
-        return;
+    if item.genres.iter().any(|tag| tag == "__adult_hub_studio") {
+        ui.invoke_open_studio_profile(item.title.clone().into());
+        return true;
     }
+    false
+}
 
-    let is_telegram_item = target_item.is_telegram();
-    let year_str = target_item.year.map(|y| y.to_string()).unwrap_or_default();
-    let duration_str = target_item.formatted_duration();
-    let resolution_str = match (target_item.width, target_item.height) {
+/// Text and flag fields the details screen shows for one item.
+struct DetailContent {
+    telegram_id: String,
+    original_title: String,
+    channel: String,
+    source_url: String,
+    overview: String,
+    year: String,
+    duration: String,
+    studio: String,
+    genres: String,
+    genre_items: Vec<slint::SharedString>,
+    tag_items: Vec<slint::SharedString>,
+    resolution: String,
+    file_size: String,
+    provider: String,
+    can_resume: bool,
+    resume_text: String,
+    performers: Vec<slint::SharedString>,
+}
+
+/// Artwork a details open needs, plus the performer portraits still owed.
+struct DetailArtwork {
+    session: Option<adult_hub_storage::Session>,
+    card: VideoCardData,
+    url: String,
+    token: Option<String>,
+    backdrop_url: Option<String>,
+    cached_backdrop: Option<slint::Image>,
+    performer_cards: Vec<crate::PerformerCardData>,
+    performer_image_jobs: Vec<PerformerImageJob>,
+}
+
+/// Whether the details screen offers "resume", and the position it resumes at.
+struct ResumeHint {
+    can_resume: bool,
+    text: String,
+}
+
+/// Reads every text/flag field the details screen shows for one item.
+fn build_detail_content(
+    item: &TvItem,
+    local_store: &adult_hub_storage::LocalStore,
+    session_ctrl: &PlaybackSessionController,
+) -> DetailContent {
+    let year_str = item.year.map(|y| y.to_string()).unwrap_or_default();
+    let duration_str = item.formatted_duration();
+    let resolution_str = match (item.width, item.height) {
         (Some(w), Some(h)) => format!("{w}x{h}"),
         _ => String::new(),
     };
-    let studio_str = target_item.studios.first().cloned().unwrap_or_default();
-    let genres_str = target_item.genres.join(", ");
-    let raw_overview = target_item.overview.clone().unwrap_or_default();
-    let clean_title = target_item.title.trim();
-    let disp_title_str = crate::catalog::display_title(&target_item);
+    let studio_str = item.studios.first().cloned().unwrap_or_default();
+    let genres_str = item.genres.join(", ");
+    let raw_overview = item.overview.clone().unwrap_or_default();
+    let clean_title = item.title.trim();
+    let disp_title_str = crate::catalog::display_title(item);
     let disp_title = disp_title_str.trim();
     let ParsedOverview {
         clean_overview: overview_str,
@@ -307,23 +405,84 @@ fn open_item_detail(ui: &MainWindow, ctx: &AppContext, id: String) {
     let original_title_str = if clean_title.eq_ignore_ascii_case(disp_title) {
         String::new()
     } else {
-        target_item.title.clone()
+        item.title.clone()
     };
 
-    // Use any already-cached artwork immediately, then fetch it off the UI thread.
+    let ResumeHint {
+        can_resume,
+        text: resume_text,
+    } = resolve_resume_hint(local_store, session_ctrl, item);
+
+    let genre_lower: std::collections::HashSet<String> = item
+        .genres
+        .iter()
+        .chain(item.tags.iter())
+        .map(|g| g.trim().to_lowercase())
+        .collect();
+
+    let performers = item
+        .people
+        .iter()
+        .filter(|p| !is_category_word(&p.name, &genre_lower))
+        .map(|p| p.name.clone().into())
+        .collect::<Vec<slint::SharedString>>();
+    let genre_items = item
+        .genres
+        .iter()
+        .cloned()
+        .map(Into::into)
+        .collect::<Vec<slint::SharedString>>();
+
+    let tag_items = collect_detail_tags(item);
+    let size_str = item.format_media_size();
+
+    let provider_str = item.source_provider.clone().unwrap_or_else(|| {
+        if item.is_telegram() {
+            "Telegram".to_string()
+        } else {
+            "Adult Hub".to_string()
+        }
+    });
+
+    let telegram_id_str = resolve_item_telegram_id(
+        item,
+        (!extracted_telegram_id.is_empty()).then_some(&extracted_telegram_id),
+    )
+    .unwrap_or_default();
+
+    DetailContent {
+        telegram_id: telegram_id_str,
+        original_title: original_title_str,
+        channel: extracted_channel,
+        source_url: extracted_source_url,
+        overview: overview_str,
+        year: year_str,
+        duration: duration_str,
+        studio: studio_str,
+        genres: genres_str,
+        genre_items,
+        tag_items,
+        resolution: resolution_str,
+        file_size: size_str,
+        provider: provider_str,
+        can_resume,
+        resume_text,
+        performers,
+    }
+}
+
+/// Resolves the poster, backdrop and performer portraits for one item.
+fn build_detail_artwork(
+    item: &TvItem,
+    credential_store: &adult_hub_storage::CredentialStore,
+) -> DetailArtwork {
     let artwork_session = credential_store.get().ok().flatten();
     let detail_card = artwork_session.as_ref().map_or_else(
-        || tv_item_to_card(&target_item),
-        |session| tv_item_to_card_for_server(&target_item, &session.server_url),
+        || tv_item_to_card(item),
+        |session| tv_item_to_card_for_server(item, &session.server_url),
     );
     let artwork_url = detail_card.thumbnail_url.to_string();
-    let artwork_server = artwork_session
-        .as_ref()
-        .map(|session| session.server_url.clone());
-    let artwork_token = artwork_session
-        .as_ref()
-        .map(|session| session.access_token.clone());
-    let backdrop_url = if let Some(tag) = target_item
+    let backdrop_url = if let Some(tag) = item
         .backdrop_image_tag
         .as_deref()
         .filter(|t| !t.trim().is_empty())
@@ -335,51 +494,54 @@ fn open_item_detail(ui: &MainWindow, ctx: &AppContext, id: String) {
     let cached_backdrop = backdrop_url.as_deref().and_then(|url| {
         crate::thumbnails::cached_memory_image(url, crate::thumbnails::DETAIL_ARTWORK_WIDTH)
     });
-
-    // Calculate resume information
-    let duration_ms = target_item
-        .runtime_ticks
-        .map(|t| (t / 10_000) as u64)
-        .unwrap_or(0);
-    let resume_ms = PlaybackSessionController::resolve_item_resume_position(
-        &local_store,
-        &session_ctrl,
-        &target_item,
-    );
-
-    let can_resume = resume_ms
-        .is_some_and(|ms| PlaybackSessionController::should_prompt_resume(ms, duration_ms));
-    let resume_text = if can_resume {
-        format_time(resume_ms.unwrap_or(0) as f64 / 1000.0)
-    } else {
-        String::new()
-    };
-
-    let genre_lower: std::collections::HashSet<String> = target_item
-        .genres
-        .iter()
-        .chain(target_item.tags.iter())
-        .map(|g| g.trim().to_lowercase())
-        .collect();
-
-    let performers = target_item
-        .people
-        .iter()
-        .filter(|p| !is_category_word(&p.name, &genre_lower))
-        .map(|p| p.name.clone().into())
-        .collect::<Vec<slint::SharedString>>();
-    let genre_items = target_item
-        .genres
-        .iter()
-        .cloned()
-        .map(Into::into)
-        .collect::<Vec<slint::SharedString>>();
+    let artwork_token = artwork_session
+        .as_ref()
+        .map(|session| session.access_token.clone());
 
     let PerformerStrip {
         cards: performer_cards,
         image_jobs: performer_image_jobs,
-    } = performer_strip(&target_item, artwork_server.as_deref());
+    } = performer_strip(
+        item,
+        artwork_session
+            .as_ref()
+            .map(|session| session.server_url.as_str()),
+    );
 
+    DetailArtwork {
+        session: artwork_session,
+        card: detail_card,
+        url: artwork_url,
+        token: artwork_token,
+        backdrop_url,
+        cached_backdrop,
+        performer_cards,
+        performer_image_jobs,
+    }
+}
+
+/// Resolves the resume position and whether it is worth offering.
+fn resolve_resume_hint(
+    local_store: &adult_hub_storage::LocalStore,
+    session_ctrl: &PlaybackSessionController,
+    item: &TvItem,
+) -> ResumeHint {
+    let duration_ms = item.runtime_ticks.map(|t| (t / 10_000) as u64).unwrap_or(0);
+    let resume_ms =
+        PlaybackSessionController::resolve_item_resume_position(local_store, session_ctrl, item);
+
+    let can_resume = resume_ms
+        .is_some_and(|ms| PlaybackSessionController::should_prompt_resume(ms, duration_ms));
+    let text = if can_resume {
+        format_time(resume_ms.unwrap_or(0) as f64 / 1000.0)
+    } else {
+        String::new()
+    };
+    ResumeHint { can_resume, text }
+}
+
+/// Item, title and overview tags, de-duplicated by name.
+fn collect_detail_tags(item: &TvItem) -> Vec<slint::SharedString> {
     let mut combined_tags: Vec<String> = Vec::new();
     let mut add_tag = |raw_tag: &str| {
         let cleaned = raw_tag.trim().trim_start_matches('#').trim();
@@ -392,230 +554,224 @@ fn open_item_detail(ui: &MainWindow, ctx: &AppContext, id: String) {
         }
     };
 
-    for t in &target_item.tags {
+    for t in &item.tags {
         add_tag(t);
     }
-    let (_, extracted_tags) =
-        crate::catalog::extract_title_tags_and_clean_title(&target_item.title);
+    let (_, extracted_tags) = crate::catalog::extract_title_tags_and_clean_title(&item.title);
     for t in extracted_tags {
         add_tag(&t);
     }
-    if let Some(overview) = target_item.overview.as_deref() {
+    if let Some(overview) = item.overview.as_deref() {
         let (_, overview_tags) = crate::catalog::extract_title_tags_and_clean_title(overview);
         for t in overview_tags {
             add_tag(&t);
         }
     }
-    let tag_items = combined_tags
-        .into_iter()
-        .map(Into::into)
-        .collect::<Vec<slint::SharedString>>();
+    combined_tags.into_iter().map(Into::into).collect()
+}
 
-    let size_str = target_item.format_media_size();
-
-    let provider_str = target_item.source_provider.clone().unwrap_or_else(|| {
-        if is_telegram_item {
-            "Telegram".to_string()
-        } else {
-            "Adult Hub".to_string()
-        }
-    });
-
-    let telegram_id_str = resolve_item_telegram_id(
-        &target_item,
-        (!extracted_telegram_id.is_empty()).then_some(&extracted_telegram_id),
-    )
-    .unwrap_or_default();
-
-    ui.set_detail_id(target_item.id.clone().into());
-    ui.set_detail_telegram_id(telegram_id_str.into());
-    ui.set_detail_title(crate::catalog::display_title(&target_item).into());
-    ui.set_detail_original_title(original_title_str.into());
-    ui.set_detail_channel(extracted_channel.into());
-    ui.set_detail_source_url(extracted_source_url.into());
+/// Fills every details field, in the order the screen expects them.
+fn fill_detail_fields(
+    ui: &MainWindow,
+    item: &TvItem,
+    content: &DetailContent,
+    artwork: &DetailArtwork,
+) {
+    ui.set_detail_id(item.id.clone().into());
+    ui.set_detail_telegram_id(content.telegram_id.clone().into());
+    ui.set_detail_title(crate::catalog::display_title(item).into());
+    ui.set_detail_original_title(content.original_title.clone().into());
+    ui.set_detail_channel(content.channel.clone().into());
+    ui.set_detail_source_url(content.source_url.clone().into());
     ui.set_detail_id_copied(false);
     ui.set_detail_telegram_id_copied(false);
-    ui.set_detail_overview(overview_str.into());
-    ui.set_detail_year(year_str.into());
-    ui.set_detail_duration(duration_str.into());
-    ui.set_detail_studio(studio_str.into());
-    ui.set_detail_genres(genres_str.into());
-    ui.set_detail_genre_items(Rc::new(slint::VecModel::from(genre_items)).into());
-    ui.set_detail_tag_items(Rc::new(slint::VecModel::from(tag_items)).into());
-    ui.set_detail_resolution(resolution_str.into());
-    ui.set_detail_container(target_item.container.clone().unwrap_or_default().into());
-    ui.set_detail_file_size(size_str.into());
-    ui.set_detail_provider(provider_str.into());
+    ui.set_detail_overview(content.overview.clone().into());
+    ui.set_detail_year(content.year.clone().into());
+    ui.set_detail_duration(content.duration.clone().into());
+    ui.set_detail_studio(content.studio.clone().into());
+    ui.set_detail_genres(content.genres.clone().into());
+    ui.set_detail_genre_items(Rc::new(slint::VecModel::from(content.genre_items.clone())).into());
+    ui.set_detail_tag_items(Rc::new(slint::VecModel::from(content.tag_items.clone())).into());
+    ui.set_detail_resolution(content.resolution.clone().into());
+    ui.set_detail_container(item.container.clone().unwrap_or_default().into());
+    ui.set_detail_file_size(content.file_size.clone().into());
+    ui.set_detail_provider(content.provider.clone().into());
     ui.set_detail_tech_expanded(false);
-    ui.set_detail_thumbnail(detail_card.thumbnail.clone());
-    ui.set_detail_has_thumbnail(detail_card.has_thumbnail);
-    ui.set_detail_backdrop(cached_backdrop.clone().unwrap_or_default());
-    ui.set_detail_has_backdrop(cached_backdrop.is_some());
-    ui.set_detail_is_favorite(target_item.is_favorite);
-    ui.set_detail_is_played(target_item.is_played);
-    ui.set_detail_can_resume(can_resume);
-    ui.set_detail_resume_text(resume_text.into());
-    let perf_model = Rc::new(slint::VecModel::from(performers));
+    ui.set_detail_thumbnail(artwork.card.thumbnail.clone());
+    ui.set_detail_has_thumbnail(artwork.card.has_thumbnail);
+    ui.set_detail_backdrop(artwork.cached_backdrop.clone().unwrap_or_default());
+    ui.set_detail_has_backdrop(artwork.cached_backdrop.is_some());
+    ui.set_detail_is_favorite(item.is_favorite);
+    ui.set_detail_is_played(item.is_played);
+    ui.set_detail_can_resume(content.can_resume);
+    ui.set_detail_resume_text(content.resume_text.clone().into());
+    let perf_model = Rc::new(slint::VecModel::from(content.performers.clone()));
     ui.set_detail_performers(perf_model.into());
-    ui.set_detail_performer_cards(Rc::new(slint::VecModel::from(performer_cards)).into());
-    ui.set_detail_scroll_y(0.0);
-
-    // The library entry size is unreliable for referrals (.strm) and is
-    // often absent entirely. Resolve the real media size off the UI
-    // thread from trusted sources, keeping "Unavailable" when unknown.
-    if target_item.media_size_bytes().is_none() {
-        let weak = weak.clone();
-        let item_id = target_item.id.clone();
-        let item_for_size = target_item.clone();
-        let session_for_size = artwork_session.clone();
-        let ctx_for_size = ctx_detail.clone();
-        std::thread::spawn(move || {
-            let Some(bytes) =
-                resolve_real_media_size(&item_for_size, &ctx_for_size, session_for_size.as_ref())
-            else {
-                return;
-            };
-            let text = adult_hub_player::format_file_size(bytes);
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak.upgrade()
-                    && ui.get_detail_id() == item_id.as_str()
-                {
-                    ui.set_detail_file_size(text.into());
-                }
-            });
-        });
-    }
-
-    spawn_similar_items_fetch(
-        &ui,
-        &target_item,
-        artwork_session.as_ref(),
-        artwork_token.clone(),
-        ctx_detail.catalog.similar_catalog.clone(),
+    ui.set_detail_performer_cards(
+        Rc::new(slint::VecModel::from(artwork.performer_cards.clone())).into(),
     );
+    ui.set_detail_scroll_y(0.0);
+}
 
-    ui.set_detail_visible(false);
-    ui.set_active_screen("video-details".into());
-
-    if cached_backdrop.is_none()
-        && let Some(backdrop_url) = backdrop_url
-    {
-        let weak = weak.clone();
-        let item_id = target_item.id.clone();
-        let token = artwork_token.clone();
-        std::thread::spawn(move || {
-            let Ok(artwork) = crate::thumbnails::fetch_and_cache_artwork(
-                &backdrop_url,
-                token.as_deref(),
-                crate::thumbnails::DETAIL_ARTWORK_WIDTH,
-            ) else {
-                return;
-            };
-            // Reject empty/black artwork just like Android TV. The
-            // detail poster remains visible underneath as the fallback.
-            if artwork.poor {
-                return;
+/// Resolves the real media size off the UI thread, so the size field can replace
+/// "Unavailable" once the trusted source answers.
+fn spawn_detail_size_probe(
+    weak: &slint::Weak<MainWindow>,
+    item: &TvItem,
+    ctx: &AppContext,
+    session: Option<&adult_hub_storage::Session>,
+) {
+    let weak = weak.clone();
+    let item_id = item.id.clone();
+    let item_for_size = item.clone();
+    let session_for_size = session.cloned();
+    let ctx_for_size = ctx.clone();
+    std::thread::spawn(move || {
+        let Some(bytes) =
+            resolve_real_media_size(&item_for_size, &ctx_for_size, session_for_size.as_ref())
+        else {
+            return;
+        };
+        let text = adult_hub_player::format_file_size(bytes);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade()
+                && ui.get_detail_id() == item_id.as_str()
+            {
+                ui.set_detail_file_size(text.into());
             }
-            let backdrop_url = backdrop_url.clone();
+        });
+    });
+}
+
+/// Fetches the backdrop off the UI thread when only the record's URL is known.
+fn spawn_detail_backdrop_fetch(
+    weak: &slint::Weak<MainWindow>,
+    item_id: &str,
+    backdrop_url: &str,
+    token: Option<&str>,
+) {
+    let weak = weak.clone();
+    let item_id = item_id.to_string();
+    let backdrop_url = backdrop_url.to_string();
+    let token = token.map(str::to_string);
+    std::thread::spawn(move || {
+        let Ok(artwork) = crate::thumbnails::fetch_and_cache_artwork(
+            &backdrop_url,
+            token.as_deref(),
+            crate::thumbnails::DETAIL_ARTWORK_WIDTH,
+        ) else {
+            return;
+        };
+        // Reject empty/black artwork just like Android TV. The
+        // detail poster remains visible underneath as the fallback.
+        if artwork.poor {
+            return;
+        }
+        let backdrop_url = backdrop_url.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade()
+                && ui.get_detail_id() == item_id.as_str()
+            {
+                let image = crate::thumbnails::remember_artwork_image(
+                    &backdrop_url,
+                    crate::thumbnails::DETAIL_ARTWORK_WIDTH,
+                    &artwork,
+                );
+                ui.set_detail_backdrop(image);
+                ui.set_detail_has_backdrop(true);
+            }
+        });
+    });
+}
+
+/// Re-fetches the poster when the record only carries a placeholder or referral.
+fn spawn_detail_thumbnail_refresh(
+    weak: &slint::Weak<MainWindow>,
+    item_id: &str,
+    card: &VideoCardData,
+    token: Option<&str>,
+) {
+    let weak = weak.clone();
+    let item_id = item_id.to_string();
+    let token = token.map(str::to_string);
+    let thumbnail_request = crate::catalog::ThumbnailRequest::from(card);
+    std::thread::spawn(move || {
+        let Some(thumbnail) = crate::catalog::fetch_card_thumbnail_sized(
+            &thumbnail_request,
+            token.as_deref(),
+            crate::thumbnails::DETAIL_ARTWORK_WIDTH,
+        ) else {
+            return;
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade()
+                && ui.get_detail_id() == item_id.as_str()
+            {
+                let image = crate::thumbnails::remember_artwork_image(
+                    &thumbnail.url,
+                    crate::thumbnails::DETAIL_ARTWORK_WIDTH,
+                    &thumbnail.artwork,
+                );
+                ui.set_detail_thumbnail(image);
+                ui.set_detail_has_thumbnail(true);
+            }
+        });
+    });
+}
+
+/// Fetches performer portraits off the UI thread and attaches them by person id.
+fn spawn_detail_performer_images(
+    weak: &slint::Weak<MainWindow>,
+    item_id: &str,
+    session: Option<&adult_hub_storage::Session>,
+    jobs: Vec<PerformerImageJob>,
+) {
+    let weak = weak.clone();
+    let item_id = item_id.to_string();
+    let session_for_cast = session.cloned();
+    std::thread::spawn(move || {
+        let Some(session) = session_for_cast else {
+            return;
+        };
+        let token = session.access_token.as_str();
+        for (person_id, direct_url, _name) in jobs {
+            let Some(url) = direct_url else {
+                continue;
+            };
+            let Ok(artwork) = crate::thumbnails::fetch_and_cache_artwork(
+                &url,
+                Some(token),
+                crate::thumbnails::CARD_ARTWORK_WIDTH,
+            ) else {
+                continue;
+            };
+            let weak = weak.clone();
+            let item_id = item_id.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade()
                     && ui.get_detail_id() == item_id.as_str()
                 {
                     let image = crate::thumbnails::remember_artwork_image(
-                        &backdrop_url,
-                        crate::thumbnails::DETAIL_ARTWORK_WIDTH,
+                        &url,
+                        crate::thumbnails::CARD_ARTWORK_WIDTH,
                         &artwork,
                     );
-                    ui.set_detail_backdrop(image);
-                    ui.set_detail_has_backdrop(true);
-                }
-            });
-        });
-    }
-
-    let needs_artwork_refresh = (!detail_card.fallback_thumbnail_url.is_empty()
-        && is_telegram_item)
-        || (!detail_card.has_thumbnail && !artwork_url.is_empty());
-    if needs_artwork_refresh {
-        let weak = weak.clone();
-        let item_id = target_item.id.clone();
-        let token = artwork_token.clone();
-        let thumbnail_request = crate::catalog::ThumbnailRequest::from(&detail_card);
-        std::thread::spawn(move || {
-            let Some(thumbnail) = crate::catalog::fetch_card_thumbnail_sized(
-                &thumbnail_request,
-                token.as_deref(),
-                crate::thumbnails::DETAIL_ARTWORK_WIDTH,
-            ) else {
-                return;
-            };
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak.upgrade()
-                    && ui.get_detail_id() == item_id.as_str()
-                {
-                    let image = crate::thumbnails::remember_artwork_image(
-                        &thumbnail.url,
-                        crate::thumbnails::DETAIL_ARTWORK_WIDTH,
-                        &thumbnail.artwork,
-                    );
-                    ui.set_detail_thumbnail(image);
-                    ui.set_detail_has_thumbnail(true);
-                }
-            });
-        });
-    }
-
-    if !performer_image_jobs.is_empty() {
-        let weak = weak.clone();
-        let item_id = target_item.id.clone();
-        let session_for_cast = artwork_session.clone();
-        std::thread::spawn(move || {
-            let Some(session) = session_for_cast else {
-                return;
-            };
-            let token = session.access_token.as_str();
-            for (person_id, direct_url, _name) in performer_image_jobs {
-                let Some(url) = direct_url else {
-                    continue;
-                };
-                let Ok(artwork) = crate::thumbnails::fetch_and_cache_artwork(
-                    &url,
-                    Some(token),
-                    crate::thumbnails::CARD_ARTWORK_WIDTH,
-                ) else {
-                    continue;
-                };
-                let weak = weak.clone();
-                let item_id = item_id.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = weak.upgrade()
-                        && ui.get_detail_id() == item_id.as_str()
+                    let model = ui.get_detail_performer_cards();
+                    let mut cards = (0..model.row_count())
+                        .filter_map(|row| model.row_data(row))
+                        .collect::<Vec<_>>();
+                    // Attach by stable person id, never by the index
+                    // captured when the batch started.
+                    if let Some(card) = cards.iter_mut().find(|card| card.id == person_id.as_str())
                     {
-                        let image = crate::thumbnails::remember_artwork_image(
-                            &url,
-                            crate::thumbnails::CARD_ARTWORK_WIDTH,
-                            &artwork,
-                        );
-                        let model = ui.get_detail_performer_cards();
-                        let mut cards = (0..model.row_count())
-                            .filter_map(|row| model.row_data(row))
-                            .collect::<Vec<_>>();
-                        // Attach by stable person id, never by the index
-                        // captured when the batch started.
-                        if let Some(card) =
-                            cards.iter_mut().find(|card| card.id == person_id.as_str())
-                        {
-                            card.image = image;
-                            card.has_image = true;
-                            ui.set_detail_performer_cards(
-                                Rc::new(slint::VecModel::from(cards)).into(),
-                            );
-                        }
+                        card.image = image;
+                        card.has_image = true;
+                        ui.set_detail_performer_cards(Rc::new(slint::VecModel::from(cards)).into());
                     }
-                });
-            }
-        });
-    }
+                }
+            });
+        }
+    });
 }
 
 /// Opens the Details screen: fills every field from the record.
