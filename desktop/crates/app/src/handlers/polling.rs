@@ -111,8 +111,210 @@ struct PlaybackRecovery {
     load_requested_at: Option<Instant>,
 }
 
-/// Builds the 100 ms poll tick. The counters it mutates live in the returned
-/// closure, so the timer owns all of its state.
+/// One tick's worth of player state: buffer health and stall recovery, the
+/// position/duration/volume mirroring and the HUD. Returns the `idle-active`
+/// flag the rest of the tick needs.
+fn report_player_state(
+    ui: &MainWindow,
+    player: &Player,
+    ctx_handle: &AppContext,
+    tick: &mut u64,
+    recovery: &mut PlaybackRecovery,
+    stall_tracker: &mut StallTracker,
+) -> bool {
+    if ui.get_player_media_loaded() {
+        let cur_gen = player.load_generation();
+        if cur_gen != stall_tracker.active_generation {
+            *stall_tracker = StallTracker {
+                active_generation: cur_gen,
+                ..Default::default()
+            };
+        }
+
+        let paused_for_cache = player.get_string("paused-for-cache").as_deref() == Some("yes");
+        let req_id = ctx_handle.session_ctrl.current_request_id();
+
+        if paused_for_cache && !player.is_paused() {
+            if ui.get_player_state() != "buffering" {
+                ui.set_player_state("buffering".into());
+            }
+
+            if stall_tracker.stall_start.is_none() {
+                let now = Instant::now();
+                stall_tracker.stall_start = Some(now);
+                stall_tracker.count += 1;
+
+                let stats = player.stats();
+                stall_tracker.stall_start_dropped_frames = stats.dropped_frames.unwrap_or(0);
+                stall_tracker.stall_start_fw_bytes = stats.cache_forward_bytes.unwrap_or(0);
+                stall_tracker.stall_start_cache_secs = stats.cache_duration_secs.unwrap_or(0.0);
+                stall_tracker.stall_start_raw_input_rate = stats.raw_input_rate_bps;
+                stall_tracker.stall_start_video_bitrate = stats.video_bitrate;
+
+                let dl_rate_str = match stats.raw_input_rate_bps {
+                    Some(rate) => {
+                        let mbps = (rate * 8.0) / 1_000_000.0;
+                        let mbs = rate / (1024.0 * 1024.0);
+                        format!("{mbps:.2} Mbit/s ({mbs:.2} MB/s)")
+                    }
+                    None => "N/A".to_string(),
+                };
+                let vbitrate_str = match stats.video_bitrate {
+                    Some(vb) => format!("{:.2} Mbit/s", vb / 1_000_000.0),
+                    None => "N/A".to_string(),
+                };
+
+                crate::log_debug(&format!(
+                    "playback req={req_id}: stall #{} started: pos={:.2}s, video_bitrate={}, dl_rate={}, cache_secs={:.2}s, cache_fw_bytes={}",
+                    stall_tracker.count,
+                    player.position().unwrap_or(0.0),
+                    vbitrate_str,
+                    dl_rate_str,
+                    stall_tracker.stall_start_cache_secs,
+                    stall_tracker.stall_start_fw_bytes,
+                ));
+                crate::diagnostics::GLOBAL_LOG.w(
+                "Player",
+                &format!(
+                    "Playback stall #{} started (req={}): buffer cache starved (0.0s), dl_rate={}, vbitrate={}",
+                    stall_tracker.count,
+                    req_id,
+                    dl_rate_str,
+                    vbitrate_str,
+                ),
+            );
+            }
+        } else {
+            if let Some(start_time) = stall_tracker.stall_start.take() {
+                let stall_duration = start_time.elapsed();
+                stall_tracker.total_duration += stall_duration;
+
+                let stats = player.stats();
+                let current_dropped = stats.dropped_frames.unwrap_or(0);
+                let dropped_diff =
+                    current_dropped.saturating_sub(stall_tracker.stall_start_dropped_frames);
+                let current_input_rate = stats.raw_input_rate_bps;
+                let active_profile = player.buffer_profile();
+
+                let cause = classify_stall_cause(
+                    start_time,
+                    player.last_seek_time(),
+                    player.last_load_time(),
+                    dropped_diff,
+                    stall_tracker.stall_start_fw_bytes,
+                    stall_tracker.stall_start_cache_secs,
+                    stall_tracker.stall_start_video_bitrate,
+                    stall_tracker.stall_start_raw_input_rate,
+                    current_input_rate,
+                    active_profile,
+                );
+
+                let diag_str = cause.as_str().to_string();
+                player.update_stall_summary(
+                    stall_tracker.count,
+                    stall_tracker.total_duration.as_secs_f64(),
+                    Some(diag_str.clone()),
+                );
+
+                crate::log_debug(&format!(
+                    "playback req={req_id}: stall #{} resolved in {:.2}s (total stalled: {:.2}s), cause: {diag_str}",
+                    stall_tracker.count,
+                    stall_duration.as_secs_f64(),
+                    stall_tracker.total_duration.as_secs_f64(),
+                ));
+                crate::diagnostics::GLOBAL_LOG.i(
+                "Player",
+                &format!(
+                    "Playback stall #{} resolved in {:.2}s (cause: {diag_str}, total stalled: {:.2}s)",
+                    stall_tracker.count,
+                    stall_duration.as_secs_f64(),
+                    stall_tracker.total_duration.as_secs_f64(),
+                ),
+            );
+            }
+
+            if ui.get_player_state() == "buffering" {
+                ui.set_player_state(if player.is_paused() {
+                    "paused".into()
+                } else {
+                    "playing".into()
+                });
+            }
+        }
+    }
+
+    if let Some(retry_at) = recovery.retry_at
+        && Instant::now() >= retry_at
+    {
+        recovery.retry_at = None;
+        if player.load_generation() != recovery.source_generation {
+            *recovery = PlaybackRecovery::default();
+        } else {
+            recovery.retry_in_flight = true;
+            if let Err(error) = player.retry_current_at(recovery.position_seconds) {
+                recovery.retry_in_flight = false;
+                recovery.loaded_at = None;
+                show_error(ui, format!("Automatic playback retry failed: {error}"));
+            } else {
+                ui.set_status(
+                    format!(
+                        "Retrying connection ({}/{MAX_AUTOMATIC_RETRIES})…",
+                        recovery.retries
+                    )
+                    .into(),
+                );
+                ui.set_status_color(slint::Color::from_rgb_u8(255, 180, 100));
+            }
+        }
+    }
+
+    let idle = player.get_string("idle-active").as_deref() == Some("yes");
+    let paused = player.is_paused() || idle;
+    if paused == ui.get_playing() {
+        ui.set_playing(!paused);
+    }
+
+    if ui.get_is_switching_movie() && ui.get_player_media_loaded() && ui.get_software_ui_renderer()
+    {
+        ui.set_is_switching_movie(false);
+    }
+
+    if !paused
+        && recovery
+            .loaded_at
+            .is_some_and(|loaded_at| loaded_at.elapsed() >= Duration::from_secs(15))
+    {
+        recovery.retries = 0;
+        recovery.loaded_at = None;
+    }
+
+    if let Some(position) = player.position()
+        && (position - ui.get_position() as f64).abs() > 0.05
+    {
+        ui.set_position(position as f32);
+        ui.set_position_text(format_time(position).into());
+    }
+
+    if let Some(duration) = player.duration()
+        && (duration - ui.get_duration() as f64).abs() > 0.25
+    {
+        ui.set_duration(duration as f32);
+        ui.set_duration_text(format_time(duration).into());
+    }
+
+    if let Some(volume) = player.volume()
+        && (volume - ui.get_volume() as f64).abs() > 0.5
+    {
+        ui.set_volume(volume as f32);
+    }
+
+    *tick = tick.wrapping_add(1);
+    if ui.get_hud_visible() && *tick % 5 == 0 {
+        ui.set_hud_text(stats_text(&player.stats()).into());
+    }
+    idle
+}
+
 /// Mirrors the running download's status into the player panel.
 fn sync_download_status(ui: &MainWindow, download_mgr: &crate::download::DownloadManager) {
     if let Some(task) = download_mgr.current_task() {
@@ -242,6 +444,8 @@ fn sync_download_status(ui: &MainWindow, download_mgr: &crate::download::Downloa
     }
 }
 
+/// Builds the 100 ms poll tick. The counters it mutates live in the returned
+/// closure, so the timer owns all of its state.
 fn make_poll_tick(
     ui_weak: slint::Weak<MainWindow>,
     player: Option<Arc<Player>>,
@@ -347,199 +551,14 @@ fn make_poll_tick(
             );
         }
 
-        // Buffering / cache starvation detection & diagnostics
-        if ui.get_player_media_loaded() {
-            let cur_gen = player.load_generation();
-            if cur_gen != stall_tracker.active_generation {
-                stall_tracker = StallTracker {
-                    active_generation: cur_gen,
-                    ..Default::default()
-                };
-            }
-
-            let paused_for_cache = player.get_string("paused-for-cache").as_deref() == Some("yes");
-            let req_id = ctx_handle.session_ctrl.current_request_id();
-
-            if paused_for_cache && !player.is_paused() {
-                if ui.get_player_state() != "buffering" {
-                    ui.set_player_state("buffering".into());
-                }
-
-                if stall_tracker.stall_start.is_none() {
-                    let now = Instant::now();
-                    stall_tracker.stall_start = Some(now);
-                    stall_tracker.count += 1;
-
-                    let stats = player.stats();
-                    stall_tracker.stall_start_dropped_frames = stats.dropped_frames.unwrap_or(0);
-                    stall_tracker.stall_start_fw_bytes = stats.cache_forward_bytes.unwrap_or(0);
-                    stall_tracker.stall_start_cache_secs = stats.cache_duration_secs.unwrap_or(0.0);
-                    stall_tracker.stall_start_raw_input_rate = stats.raw_input_rate_bps;
-                    stall_tracker.stall_start_video_bitrate = stats.video_bitrate;
-
-                    let dl_rate_str = match stats.raw_input_rate_bps {
-                        Some(rate) => {
-                            let mbps = (rate * 8.0) / 1_000_000.0;
-                            let mbs = rate / (1024.0 * 1024.0);
-                            format!("{mbps:.2} Mbit/s ({mbs:.2} MB/s)")
-                        }
-                        None => "N/A".to_string(),
-                    };
-                    let vbitrate_str = match stats.video_bitrate {
-                        Some(vb) => format!("{:.2} Mbit/s", vb / 1_000_000.0),
-                        None => "N/A".to_string(),
-                    };
-
-                    crate::log_debug(&format!(
-                        "playback req={req_id}: stall #{} started: pos={:.2}s, video_bitrate={}, dl_rate={}, cache_secs={:.2}s, cache_fw_bytes={}",
-                        stall_tracker.count,
-                        player.position().unwrap_or(0.0),
-                        vbitrate_str,
-                        dl_rate_str,
-                        stall_tracker.stall_start_cache_secs,
-                        stall_tracker.stall_start_fw_bytes,
-                    ));
-                    crate::diagnostics::GLOBAL_LOG.w(
-                        "Player",
-                        &format!(
-                            "Playback stall #{} started (req={}): buffer cache starved (0.0s), dl_rate={}, vbitrate={}",
-                            stall_tracker.count,
-                            req_id,
-                            dl_rate_str,
-                            vbitrate_str,
-                        ),
-                    );
-                }
-            } else {
-                if let Some(start_time) = stall_tracker.stall_start.take() {
-                    let stall_duration = start_time.elapsed();
-                    stall_tracker.total_duration += stall_duration;
-
-                    let stats = player.stats();
-                    let current_dropped = stats.dropped_frames.unwrap_or(0);
-                    let dropped_diff =
-                        current_dropped.saturating_sub(stall_tracker.stall_start_dropped_frames);
-                    let current_input_rate = stats.raw_input_rate_bps;
-                    let active_profile = player.buffer_profile();
-
-                    let cause = classify_stall_cause(
-                        start_time,
-                        player.last_seek_time(),
-                        player.last_load_time(),
-                        dropped_diff,
-                        stall_tracker.stall_start_fw_bytes,
-                        stall_tracker.stall_start_cache_secs,
-                        stall_tracker.stall_start_video_bitrate,
-                        stall_tracker.stall_start_raw_input_rate,
-                        current_input_rate,
-                        active_profile,
-                    );
-
-                    let diag_str = cause.as_str().to_string();
-                    player.update_stall_summary(
-                        stall_tracker.count,
-                        stall_tracker.total_duration.as_secs_f64(),
-                        Some(diag_str.clone()),
-                    );
-
-                    crate::log_debug(&format!(
-                        "playback req={req_id}: stall #{} resolved in {:.2}s (total stalled: {:.2}s), cause: {diag_str}",
-                        stall_tracker.count,
-                        stall_duration.as_secs_f64(),
-                        stall_tracker.total_duration.as_secs_f64(),
-                    ));
-                    crate::diagnostics::GLOBAL_LOG.i(
-                        "Player",
-                        &format!(
-                            "Playback stall #{} resolved in {:.2}s (cause: {diag_str}, total stalled: {:.2}s)",
-                            stall_tracker.count,
-                            stall_duration.as_secs_f64(),
-                            stall_tracker.total_duration.as_secs_f64(),
-                        ),
-                    );
-                }
-
-                if ui.get_player_state() == "buffering" {
-                    ui.set_player_state(if player.is_paused() {
-                        "paused".into()
-                    } else {
-                        "playing".into()
-                    });
-                }
-            }
-        }
-
-        if let Some(retry_at) = recovery.retry_at
-            && Instant::now() >= retry_at
-        {
-            recovery.retry_at = None;
-            if player.load_generation() != recovery.source_generation {
-                recovery = PlaybackRecovery::default();
-            } else {
-                recovery.retry_in_flight = true;
-                if let Err(error) = player.retry_current_at(recovery.position_seconds) {
-                    recovery.retry_in_flight = false;
-                    recovery.loaded_at = None;
-                    show_error(&ui, format!("Automatic playback retry failed: {error}"));
-                } else {
-                    ui.set_status(
-                        format!(
-                            "Retrying connection ({}/{MAX_AUTOMATIC_RETRIES})…",
-                            recovery.retries
-                        )
-                        .into(),
-                    );
-                    ui.set_status_color(slint::Color::from_rgb_u8(255, 180, 100));
-                }
-            }
-        }
-
-        let idle = player.get_string("idle-active").as_deref() == Some("yes");
-        let paused = player.is_paused() || idle;
-        if paused == ui.get_playing() {
-            ui.set_playing(!paused);
-        }
-
-        if ui.get_is_switching_movie()
-            && ui.get_player_media_loaded()
-            && ui.get_software_ui_renderer()
-        {
-            ui.set_is_switching_movie(false);
-        }
-
-        if !paused
-            && recovery
-                .loaded_at
-                .is_some_and(|loaded_at| loaded_at.elapsed() >= Duration::from_secs(15))
-        {
-            recovery.retries = 0;
-            recovery.loaded_at = None;
-        }
-
-        if let Some(position) = player.position()
-            && (position - ui.get_position() as f64).abs() > 0.05
-        {
-            ui.set_position(position as f32);
-            ui.set_position_text(format_time(position).into());
-        }
-
-        if let Some(duration) = player.duration()
-            && (duration - ui.get_duration() as f64).abs() > 0.25
-        {
-            ui.set_duration(duration as f32);
-            ui.set_duration_text(format_time(duration).into());
-        }
-
-        if let Some(volume) = player.volume()
-            && (volume - ui.get_volume() as f64).abs() > 0.5
-        {
-            ui.set_volume(volume as f32);
-        }
-
-        tick = tick.wrapping_add(1);
-        if ui.get_hud_visible() && tick % 5 == 0 {
-            ui.set_hud_text(stats_text(&player.stats()).into());
-        }
+        let idle = report_player_state(
+            &ui,
+            player,
+            &ctx_handle,
+            &mut tick,
+            &mut recovery,
+            &mut stall_tracker,
+        );
 
         // Update pHash video matching status in player overlay
         if tick % 5 == 0 {
