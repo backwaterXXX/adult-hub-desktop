@@ -1,15 +1,73 @@
 use crate::MainWindow;
 use crate::context::AppContext;
-use adult_hub_client::ResolverError;
+use adult_hub_client::{ResolverClient, ResolverError, TvItem};
+use adult_hub_storage::LocalStore;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 
-mod browse;
+mod cache;
+mod category;
+mod pagination;
 mod search;
 
-use browse::{
-    ChannelHandlerState, install_channel_browse_handlers, install_channel_category_handlers,
-    install_channel_initial_load, install_channel_sort_handlers, install_channel_switch_handler,
+use cache::ChannelCacheEntry;
+use category::{
+    install_channel_category_handlers, install_channel_initial_load, install_channel_sort_handlers,
+    install_channel_switch_handler,
 };
+use pagination::install_channel_browse_handlers;
 use search::install_channel_search_handler;
+
+/// Channel handlers share one offset cursor, one generation counter and one
+/// filtered cache, so they are installed from a single bundle.
+#[derive(Clone)]
+pub(super) struct ChannelHandlerState {
+    pub(super) local_store: Arc<LocalStore>,
+    pub(super) credential_store: Arc<adult_hub_storage::CredentialStore>,
+    pub(super) resolver: Arc<ResolverClient>,
+    pub(super) cached_catalog: Arc<Mutex<Vec<TvItem>>>,
+    pub(super) current_channel_id: Arc<Mutex<String>>,
+    pub(super) channel_generation: Arc<AtomicU64>,
+    pub(super) category_ids: Arc<Mutex<HashMap<String, String>>>,
+    pub(super) channel_offset_id: Arc<Mutex<Option<i64>>>,
+    pub(super) channel_items_cache: Arc<Mutex<Vec<TvItem>>>,
+    pub(super) channel_cache_map: Arc<Mutex<HashMap<String, ChannelCacheEntry>>>,
+    pub(super) channel_sort_mode: Arc<Mutex<u8>>,
+    pub(super) channel_duration_filter: Arc<Mutex<u8>>,
+    pub(super) saved_sort_mode: u8,
+}
+
+impl ChannelHandlerState {
+    pub(super) fn new(ctx: &AppContext) -> Self {
+        let saved_sort_mode = match ctx
+            .local_store
+            .get_setting("channel_sort_mode")
+            .ok()
+            .flatten()
+            .as_deref()
+        {
+            Some("longest") => 1,
+            Some("shortest") => 2,
+            _ => 0,
+        };
+        Self {
+            local_store: ctx.local_store.clone(),
+            credential_store: ctx.credential_store.clone(),
+            resolver: ctx.resolver.clone(),
+            cached_catalog: ctx.catalog.cached_catalog.clone(),
+            current_channel_id: Arc::new(Mutex::new(String::new())),
+            channel_generation: Arc::new(AtomicU64::new(0)),
+            category_ids: Arc::new(Mutex::new(HashMap::<String, String>::new())),
+            channel_offset_id: Arc::new(Mutex::new(None::<i64>)),
+            channel_items_cache: ctx.catalog.channel_catalog.clone(),
+            channel_cache_map: Arc::new(Mutex::new(HashMap::<String, ChannelCacheEntry>::new())),
+            channel_sort_mode: Arc::new(Mutex::new(saved_sort_mode)),
+            channel_duration_filter: Arc::new(Mutex::new(0u8)),
+            saved_sort_mode,
+        }
+    }
+}
 
 fn resolver_error_summary(error: &ResolverError) -> String {
     match error {
