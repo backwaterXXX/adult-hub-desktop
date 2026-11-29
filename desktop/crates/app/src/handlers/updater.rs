@@ -264,6 +264,27 @@ fn install_update_download_handler(
             std::thread::spawn(move || {
                 // Deciding whether the runtime is current reads 120 MB, so it
                 // runs here instead of between the click and the download.
+                // A finished update that the old process never picked up leaves
+                // the signed files in place; pulling them again would transfer
+                // the whole package for nothing.
+                if updater::package_already_installed(&package) {
+                    let weak_installed = weak_thread.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak_installed.upgrade() {
+                            ui.set_update_downloading(false);
+                            ui.set_update_ready(false);
+                            ui.set_update_status(
+                                "Already up to date: the installed files match this release."
+                                    .into(),
+                            );
+                        }
+                    });
+                    crate::log_debug(
+                        "updater: installed files already match the release, download skipped",
+                    );
+                    return;
+                }
+
                 let runtime_dll = package
                     .runtime_dll
                     .as_deref()

@@ -532,6 +532,25 @@ fn file_matches_package(path: &Path, package: &UpdatePackage) -> bool {
     verify_file_integrity(path, &package.sha256, package.size_bytes).is_ok()
 }
 
+/// True when this package is already what runs and sits next to the executable:
+/// the running file matches the signed digest and, when the package carries a
+/// runtime DLL, that DLL is in place too. A previous update that finished while
+/// the old process kept running lands here, so the client does not pull the same
+/// 50 MB again.
+pub fn package_already_installed(package: &UpdatePackage) -> bool {
+    let executable_matches = std::env::current_exe()
+        .ok()
+        .filter(|path| path.is_file())
+        .is_some_and(|path| file_matches_package(&path, package));
+    if !executable_matches {
+        return false;
+    }
+    match package.runtime_dll.as_deref() {
+        Some(dll) => installed_runtime_matches(dll),
+        None => true,
+    }
+}
+
 /// Download package into a temporary staging file and verify SHA-256 & size before returning verified path.
 ///
 /// Transient transport failures are retried; `is_cancelled` is polled before the
@@ -1183,6 +1202,43 @@ mod tests {
         // Linux appimage selects appimage
         let linux_ai = select_best_package(&packages, "linux", "x86_64", true).unwrap();
         assert_eq!(linux_ai.package_type, "appimage");
+    }
+
+    /// The digest check that decides whether the running file already is the
+    /// release: it must accept identical bytes and reject a stale file.
+    #[test]
+    fn package_matching_accepts_identical_files_only() {
+        let temp_dir = std::env::temp_dir();
+        let file = temp_dir.join("adult-hub-package-match-test.bin");
+        let content = b"already installed package payload";
+        std::fs::write(&file, content).unwrap();
+
+        let mut ctx = digest::Context::new(&SHA256);
+        ctx.update(content);
+        let digest_hex = hex_string(ctx.finish().as_ref());
+
+        let package = UpdatePackage {
+            platform: "windows".into(),
+            arch: "x86_64".into(),
+            package_type: "exe".into(),
+            url: "https://example.invalid/app.exe".into(),
+            sha256: digest_hex.clone(),
+            size_bytes: content.len() as u64,
+            runtime_dll: None,
+        };
+        assert!(file_matches_package(&file, &package));
+
+        let stale = UpdatePackage {
+            sha256: "0".repeat(64),
+            ..package.clone()
+        };
+        assert!(!file_matches_package(&file, &stale));
+        assert!(
+            !package_already_installed(&stale),
+            "a digest that does not describe the running file must trigger a download"
+        );
+
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]
