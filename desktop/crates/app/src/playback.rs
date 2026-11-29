@@ -2052,4 +2052,37 @@ mod remap_integration_tests {
         );
         let _ = server.join();
     }
+
+    #[test]
+    fn format_time_various_durations() {
+        assert_eq!(format_time(0.0), "0:00");
+        assert_eq!(format_time(-10.0), "0:00");
+        assert_eq!(format_time(f64::NAN), "0:00");
+        assert_eq!(format_time(f64::INFINITY), "0:00");
+        assert_eq!(format_time(9.0), "0:09");
+        assert_eq!(format_time(65.0), "1:05");
+        assert_eq!(format_time(599.0), "9:59");
+        assert_eq!(format_time(3600.0), "1:00:00");
+        assert_eq!(format_time(3665.0), "1:01:05");
+    }
+
+    #[test]
+    fn resolve_media_input_urls() {
+        assert_eq!(
+            resolve_media_input("https://server.local/media/1.mp4"),
+            "https://server.local/media/1.mp4"
+        );
+        assert_eq!(
+            resolve_media_input("http://server.local/stream.m3u8"),
+            "http://server.local/stream.m3u8"
+        );
+        assert_eq!(
+            resolve_media_input("file:///var/media/sample.mp4"),
+            "file:///var/media/sample.mp4"
+        );
+        assert_eq!(
+            resolve_media_input("/opt/media/video.mp4"),
+            "/opt/media/video.mp4"
+        );
+    }
 }

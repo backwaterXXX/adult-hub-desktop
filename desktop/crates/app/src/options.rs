@@ -227,4 +227,44 @@ mod tests {
         let build_date = env!("ADULT_HUB_BUILD_DATE");
         assert!(!build_date.is_empty());
     }
+
+    #[test]
+    fn options_parse_empty() {
+        let opts = Options::parse(Vec::<String>::new()).unwrap();
+        assert!(opts.url.is_none());
+        assert!(opts.headers.is_empty());
+    }
+
+    #[test]
+    fn options_parse_url() {
+        let opts = Options::parse(["http://example.com/video.mp4".to_string()]).unwrap();
+        assert_eq!(opts.url.as_deref(), Some("http://example.com/video.mp4"));
+        assert!(opts.headers.is_empty());
+    }
+
+    #[test]
+    fn options_parse_headers() {
+        let opts = Options::parse([
+            "--header".to_string(),
+            "Authorization: Bearer secret".to_string(),
+            "--header=User-Agent: Desktop/1.0".to_string(),
+            "sample.mp4".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(opts.url.as_deref(), Some("sample.mp4"));
+        assert_eq!(
+            opts.headers,
+            vec![
+                "Authorization: Bearer secret".to_string(),
+                "User-Agent: Desktop/1.0".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn options_parse_errors() {
+        assert!(Options::parse(["--header".to_string()]).is_err());
+        assert!(Options::parse(["--unknown-flag".to_string()]).is_err());
+        assert!(Options::parse(["url1".to_string(), "url2".to_string()]).is_err());
+    }
 }
