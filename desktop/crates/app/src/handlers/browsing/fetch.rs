@@ -2,6 +2,9 @@
 //! supplements and the empty-page retry. Nav and view state stay in `super`.
 use super::*;
 
+use super::items::{CatalogPage, item_matches_query};
+use super::state::SearchTypeTotals;
+
 /// Replace raw Telegram references with real catalog metadata.
 ///
 /// Resume and history rows can predate canonical ids: the title is the bare

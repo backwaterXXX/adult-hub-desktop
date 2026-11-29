@@ -4,6 +4,9 @@ use super::*;
 
 use super::fetch::hydrate_missing_titles;
 
+use super::items::{is_legacy_telegram_hash_id, resume_item_id};
+use super::state::CatalogViewSnapshot;
+
 /// Rebuilds Home from the network, dropping the cached shelves first.
 pub(super) fn install_home_refresh_handler(
     ui: &MainWindow,

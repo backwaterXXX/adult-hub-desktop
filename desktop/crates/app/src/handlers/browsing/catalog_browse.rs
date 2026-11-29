@@ -4,6 +4,18 @@ use super::*;
 
 use super::fetch::get_catalog_page_with_empty_page_fetch;
 
+use super::items::{legacy_catalog_category, reported_catalog_total, synthesize_item_from_id};
+use super::search_context::{
+    active_search_context, card_matches_search_filter, catalog_generation_is_current,
+    refresh_recent_searches_for_context, search_result_counts, set_search_sections,
+};
+use super::state::{
+    BrowsingHandlerState, CatalogPageState, CatalogSearchState, CatalogViewSnapshot,
+};
+use super::view_cache::{
+    catalog_view_key, clear_saved_view_queries, restore_catalog_view, save_catalog_view,
+};
+
 /// The count the grid reports for a freshly fetched page. While more pages
 /// exist the server total is authoritative; on the last page only the loaded
 /// cards can be counted.

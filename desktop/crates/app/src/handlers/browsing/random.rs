@@ -1,4 +1,5 @@
-use super::{CATALOG_PAGE_SIZE, CatalogError, CatalogFilters, CatalogPage};
+use super::items::CatalogPage;
+use super::{CATALOG_PAGE_SIZE, CatalogError, CatalogFilters};
 use adult_hub_client::{AdultHubClient, AdultHubError, CatalogVideosQuery, TvItem};
 
 pub(super) fn random_catalog_page(

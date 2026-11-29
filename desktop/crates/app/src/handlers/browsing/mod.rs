@@ -26,9 +26,13 @@ mod fetch;
 mod filters;
 mod home;
 mod home_refresh;
+mod items;
 mod navigation;
 mod random;
 mod search;
+mod search_context;
+mod state;
+mod view_cache;
 
 use auth::install_auth_handlers;
 use catalog_browse::install_catalog_browse_handlers;
@@ -36,10 +40,28 @@ use filters::*;
 pub use home::restore_saved_home_data;
 use home::{resolve_home_category_ids, set_home_category_options, set_home_shelves};
 use home_refresh::install_home_refresh_handler;
+pub(crate) use items::synthesize_item_from_id;
 pub use navigation::current_nav_destination;
 use navigation::install_screen_navigation_handlers;
 use random::random_catalog_page;
 use search::{install_search_handlers, install_search_result_filter_handler};
+use search_context::catalog_generation_is_current;
+pub(crate) use search_context::{
+    active_search_context, refresh_recent_searches_for_context, search_context_label,
+};
+use state::{BrowsingHandlerState, CatalogSearchState, CatalogViewSnapshot};
+// Re-exported for `tests`, which reach these through `use super::*`.
+#[cfg(test)]
+use items::{
+    is_legacy_telegram_hash_id, item_matches_query, legacy_catalog_category,
+    reported_catalog_total, resume_item_id,
+};
+#[cfg(test)]
+use search_context::{resolved_search_context, search_context, search_result_counts};
+#[cfg(test)]
+use state::CatalogPageState;
+#[cfg(test)]
+use view_cache::{catalog_view_key, clear_saved_view_queries};
 
 // Re-exported for `tests`, which reach these through `use super::*`.
 #[cfg(test)]
@@ -81,391 +103,6 @@ impl std::fmt::Display for CatalogError {
             Self::Unauthorized => write!(f, "Session expired"),
             Self::Api(message) => write!(f, "{message}"),
         }
-    }
-}
-
-/// Every piece of catalog-search state that must change together when the user
-/// leaves a search (the central "Clear search" action). The edited field text,
-/// the applied query and the results state are tracked separately on purpose:
-/// clearing one without the others desynchronizes the field, the counter and
-/// the list. History (`search_history` rows) is deliberately not part of this
-/// state — clearing the current query must not erase remembered searches.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CatalogSearchState {
-    typed_query: String,
-    applied_query: String,
-    in_results: bool,
-    error_message: String,
-    all_has_more: bool,
-    all_total_count: i32,
-    results_filter: String,
-}
-
-impl CatalogSearchState {
-    fn cleared() -> Self {
-        Self {
-            typed_query: String::new(),
-            applied_query: String::new(),
-            in_results: false,
-            error_message: String::new(),
-            all_has_more: false,
-            all_total_count: 0,
-            results_filter: "all".into(),
-        }
-    }
-
-    fn apply(&self, ui: &MainWindow) {
-        ui.set_search_query(self.typed_query.as_str().into());
-        ui.set_search_applied_query(self.applied_query.as_str().into());
-        ui.set_is_catalog_search_results(self.in_results);
-        ui.set_search_error_message(self.error_message.as_str().into());
-        ui.set_search_all_has_more(self.all_has_more);
-        ui.set_search_all_total_count(self.all_total_count);
-        ui.set_search_results_filter(self.results_filter.as_str().into());
-    }
-}
-
-fn catalog_generation_is_current(generation: &AtomicU64, request_id: u64) -> bool {
-    generation.load(Ordering::SeqCst) == request_id
-}
-
-fn search_context(screen: &str, category: &str, drilldown: bool) -> &'static str {
-    if screen == "channels" {
-        "channels"
-    } else if drilldown {
-        "category_drilldown"
-    } else {
-        match category {
-            "Performers" => "performers",
-            "Studios" => "studios",
-            "Categories" => "tags",
-            "Favorites" => "favorites",
-            "Watch History" => "history",
-            "Continue Watching" | "Resume" => "resume",
-            _ => "movies",
-        }
-    }
-}
-
-fn resolved_search_context(screen: &str, category: &str, drilldown: bool, genre: &str) -> String {
-    match search_context(screen, category, drilldown) {
-        "category_drilldown" => format!("category:{genre}"),
-        context => context.to_string(),
-    }
-}
-
-pub(super) fn search_context_label(
-    screen: &str,
-    category: &str,
-    drilldown: bool,
-    genre: &str,
-) -> String {
-    if screen == "channels" {
-        "channels".to_string()
-    } else if drilldown {
-        format!("category \"{genre}\"")
-    } else {
-        match category {
-            "Performers" => "performers",
-            "Studios" => "studios",
-            "Categories" => "categories",
-            "Favorites" => "favorites",
-            "Watch History" => "watch history",
-            "Continue Watching" | "Resume" => "continue watching",
-            _ => "movies",
-        }
-        .to_string()
-    }
-}
-
-pub fn active_search_context(ui: &MainWindow) -> String {
-    resolved_search_context(
-        ui.get_active_screen().as_str(),
-        ui.get_active_category().as_str(),
-        ui.get_catalog_category_drilldown(),
-        ui.get_catalog_genre_query().as_str(),
-    )
-}
-
-pub fn refresh_recent_searches_for_context(ui: &MainWindow, store: &LocalStore) {
-    let ctx = active_search_context(ui);
-    let items = store
-        .get_search_history_context(&ctx, 8)
-        .unwrap_or_default();
-    set_recent_searches(ui, items);
-}
-
-fn set_recent_searches(ui: &MainWindow, searches: Vec<String>) {
-    let items: Vec<slint::SharedString> = searches.into_iter().map(Into::into).collect();
-    ui.set_recent_searches(Rc::new(slint::VecModel::from(items)).into());
-}
-
-fn search_result_counts(items: &[TvItem]) -> (usize, usize, usize, usize, usize) {
-    let mut movies = 0;
-    let mut performers = 0;
-    let mut studios = 0;
-    let mut tags = 0;
-    let mut channels = 0;
-    for item in items {
-        if item.genres.iter().any(|tag| tag == "__adult_hub_performer") {
-            performers += 1;
-        } else if item.genres.iter().any(|tag| tag == "__adult_hub_studio") {
-            studios += 1;
-        } else if item.genres.iter().any(|tag| tag == "__adult_hub_genre") {
-            tags += 1;
-        } else if item.is_telegram()
-            || item
-                .genres
-                .iter()
-                .any(|tag| tag == "__adult_hub_channel_search")
-        {
-            channels += 1;
-        } else {
-            movies += 1;
-        }
-    }
-    (movies, performers, studios, tags, channels)
-}
-
-fn set_search_sections(ui: &MainWindow, cards: &[VideoCardData]) {
-    crate::catalog::set_search_sections(ui, cards.iter().cloned());
-}
-
-/// Whether a card belongs to the flat search tab `kind`. Untyped kinds ("all")
-/// keep every card.
-fn card_matches_search_filter(card: &VideoCardData, kind: &str) -> bool {
-    crate::catalog::search_filter_bucket(kind)
-        .is_none_or(|bucket| crate::catalog::search_section_bucket(&card.provider) == bucket)
-}
-
-#[derive(Clone, Default)]
-struct CatalogPageState {
-    category: String,
-    query: String,
-    drilldown: bool,
-    /// True only for the global multi-source search results view. Scoped
-    /// searches keep a query but continue through the category paging path.
-    is_search: bool,
-    library_id: String,
-    next_start: usize,
-    has_more: bool,
-    loading_more: bool,
-    filters: CatalogFilters,
-    supplemental_total: usize,
-}
-
-/// Server-reported match totals per result type for a search. Zero means
-/// "unknown" and falls back to the loaded count at publish time. Channels
-/// are returned in full by the Resolver, so their loaded count is the total.
-#[derive(Clone, Copy, Default)]
-struct SearchTypeTotals {
-    movie: usize,
-    performer: usize,
-    studio: usize,
-    tag: usize,
-    channel: usize,
-}
-
-#[derive(Clone)]
-struct CatalogViewSnapshot {
-    cards: Vec<VideoCardData>,
-    items: Vec<TvItem>,
-    page: CatalogPageState,
-    cached_at: std::time::Instant,
-    total_count: i32,
-    has_more: bool,
-    scroll_y: f32,
-    anchor_index: i32,
-    anchor_screen_y: f32,
-    more_error: String,
-    is_search: bool,
-    search_query: String,
-    search_applied_query: String,
-    search_error: String,
-    search_results_filter: String,
-    search_movie_count: i32,
-    search_performer_count: i32,
-    search_studio_count: i32,
-    search_tag_count: i32,
-    search_channel_count: i32,
-    search_movie_total: i32,
-    search_performer_total: i32,
-    search_studio_total: i32,
-    search_tag_total: i32,
-    search_channel_total: i32,
-    search_all_has_more: bool,
-    search_all_total_count: i32,
-}
-
-fn catalog_view_key(page: &CatalogPageState) -> String {
-    format!(
-        "{}\0{}\0{}\0{}\0{}\0{:?}",
-        page.library_id, page.category, page.query, page.drilldown, page.is_search, page.filters
-    )
-}
-
-/// Drop the remembered field text from every stored view of `category` after
-/// an explicit "Clear search" so the old query does not reappear on restore.
-fn clear_saved_view_queries(
-    views: &Rc<RefCell<std::collections::HashMap<String, CatalogViewSnapshot>>>,
-    category: &str,
-) {
-    for snapshot in views.borrow_mut().values_mut() {
-        if snapshot.page.category == category {
-            snapshot.search_query.clear();
-        }
-    }
-}
-
-/// Scoped query pages are cached under their category, query, filters, and
-/// drilldown state. Transition callers decide whether the current view should
-/// be saved; Clear search opts out so the old results are not filed under an
-/// empty-query key.
-fn save_catalog_view(
-    ui: &MainWindow,
-    paging: &Arc<Mutex<CatalogPageState>>,
-    cached_items: &Arc<Mutex<Vec<TvItem>>>,
-    views: &Rc<RefCell<std::collections::HashMap<String, CatalogViewSnapshot>>>,
-) {
-    if ui.get_is_loading_catalog() {
-        return;
-    }
-    let mut page = paging
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if page.category.is_empty() {
-        return;
-    }
-    page.loading_more = false;
-    let model = ui.get_catalog_items();
-    let cards = (0..model.row_count())
-        .filter_map(|index| model.row_data(index))
-        .collect::<Vec<_>>();
-    let snapshot = CatalogViewSnapshot {
-        cards,
-        items: cached_items
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone(),
-        page: page.clone(),
-        cached_at: std::time::Instant::now(),
-        total_count: ui.get_catalog_total_count(),
-        has_more: ui.get_catalog_has_more(),
-        scroll_y: ui.get_catalog_scroll_y(),
-        anchor_index: ui.get_catalog_anchor_index(),
-        anchor_screen_y: ui.get_catalog_anchor_screen_y(),
-        more_error: ui.get_catalog_more_error().to_string(),
-        is_search: page.is_search,
-        search_query: if !page.is_search && page.category != "Performers" && !page.query.is_empty()
-        {
-            page.query.clone()
-        } else {
-            ui.get_search_query().to_string()
-        },
-        search_applied_query: if !page.is_search && !page.query.is_empty() {
-            page.query.clone()
-        } else {
-            ui.get_search_applied_query().to_string()
-        },
-        search_error: ui.get_search_error_message().to_string(),
-        search_results_filter: ui.get_search_results_filter().to_string(),
-        search_movie_count: ui.get_search_movie_count(),
-        search_performer_count: ui.get_search_performer_count(),
-        search_studio_count: ui.get_search_studio_count(),
-        search_tag_count: ui.get_search_tag_count(),
-        search_channel_count: ui.get_search_channel_count(),
-        search_movie_total: ui.get_search_movie_total(),
-        search_performer_total: ui.get_search_performer_total(),
-        search_studio_total: ui.get_search_studio_total(),
-        search_tag_total: ui.get_search_tag_total(),
-        search_channel_total: ui.get_search_channel_total(),
-        search_all_has_more: ui.get_search_all_has_more(),
-        search_all_total_count: ui.get_search_all_total_count(),
-    };
-    views.borrow_mut().insert(catalog_view_key(&page), snapshot);
-}
-
-fn restore_catalog_view(
-    ui: &MainWindow,
-    key: &str,
-    paging: &Arc<Mutex<CatalogPageState>>,
-    cached_items: &Arc<Mutex<Vec<TvItem>>>,
-    views: &Rc<RefCell<std::collections::HashMap<String, CatalogViewSnapshot>>>,
-    generation: &Arc<AtomicU64>,
-    search_generation: &Arc<AtomicU64>,
-) -> Option<(u64, Vec<VideoCardData>)> {
-    let snapshot = views.borrow().get(key).cloned()?;
-    if !snapshot.is_search && snapshot.cached_at.elapsed() > CATALOG_CACHE_TTL {
-        views.borrow_mut().remove(key);
-        return None;
-    }
-    let request_id = generation.fetch_add(1, Ordering::SeqCst) + 1;
-    search_generation.fetch_add(1, Ordering::SeqCst);
-    let mut page = snapshot.page.clone();
-    page.loading_more = false;
-    sync_catalog_filters_to_ui(ui, &page.category, &page.filters);
-    ui.set_catalog_category_drilldown(page.drilldown);
-    if page.category == "Performers" {
-        ui.set_performer_search_query(page.query.clone().into());
-    }
-    *paging
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = page;
-    *cached_items
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot.items.clone();
-
-    set_catalog(ui, snapshot.cards.clone());
-    ui.set_catalog_total_count(snapshot.total_count);
-    ui.set_catalog_has_more(snapshot.has_more);
-    ui.set_catalog_more_error(snapshot.more_error.into());
-    ui.set_is_loading_catalog(false);
-    ui.set_is_loading_more(false);
-    ui.set_is_catalog_search_results(snapshot.is_search);
-    ui.set_search_query(snapshot.search_query.into());
-    ui.set_search_applied_query(snapshot.search_applied_query.into());
-    ui.set_search_error_message(snapshot.search_error.into());
-    ui.set_search_results_filter(snapshot.search_results_filter.clone().into());
-    ui.set_search_movie_count(snapshot.search_movie_count);
-    ui.set_search_performer_count(snapshot.search_performer_count);
-    ui.set_search_studio_count(snapshot.search_studio_count);
-    ui.set_search_tag_count(snapshot.search_tag_count);
-    ui.set_search_channel_count(snapshot.search_channel_count);
-    ui.set_search_movie_total(snapshot.search_movie_total);
-    ui.set_search_performer_total(snapshot.search_performer_total);
-    ui.set_search_studio_total(snapshot.search_studio_total);
-    ui.set_search_tag_total(snapshot.search_tag_total);
-    ui.set_search_channel_total(snapshot.search_channel_total);
-    ui.set_search_all_has_more(snapshot.search_all_has_more);
-    ui.set_search_all_total_count(snapshot.search_all_total_count);
-    ui.set_search_channels_loading(false);
-    ui.set_search_channel_error("".into());
-    // Sections belong to the mixed All view only. Typed-tab and catalogue
-    // snapshots must not rebuild them; All repopulates from the full list.
-    if snapshot.is_search && snapshot.search_results_filter == "all" {
-        set_search_sections(ui, &snapshot.cards);
-    }
-    ui.set_catalog_anchor_index(snapshot.anchor_index);
-    ui.set_catalog_anchor_screen_y(snapshot.anchor_screen_y);
-    ui.set_catalog_anchor_pending(!snapshot.cards.is_empty());
-    ui.set_catalog_scroll_y(snapshot.scroll_y);
-    ui.set_status("Ready".into());
-    ui.set_status_color(slint::Color::from_rgb_u8(140, 200, 160));
-    Some((request_id, snapshot.cards))
-}
-
-/// Filters that actually drive the visible list. Search results are always
-/// video lists, so they use the "Latest" filter set — the same set the badge
-/// and the chips show. Outside search, each category owns its filters. Keeping
-/// one scope for display and application is what makes query, filters, the
-/// active-filter counter and the rendered results describe one state.
-/// Continue Watching duplicated the local Watch History list, so saved or
-/// restored navigation entries for it land on History instead of a dead view.
-fn legacy_catalog_category(category: &str) -> &str {
-    match category {
-        "Continue Watching" | "Resume" => "Watch History",
-        other => other,
     }
 }
 
@@ -525,114 +162,6 @@ fn filter_performer_results(
         })
         .cloned()
         .collect()
-}
-
-pub(super) struct CatalogPage {
-    pub(super) items: Vec<TvItem>,
-    pub(super) next_start: usize,
-    pub(super) total_count: usize,
-    pub(super) has_more: bool,
-    pub(super) supplemental_total: usize,
-}
-
-fn reported_catalog_total(
-    is_search: bool,
-    is_studios: bool,
-    query: &str,
-    has_more: bool,
-    page_total: usize,
-    cards_len: usize,
-) -> i32 {
-    let is_studio_search = is_studios && !query.trim().is_empty();
-    if !is_search && is_studio_search {
-        // Studio search totals count raw server rows before client-side
-        // aggregation, and stay stable through the final page.
-        page_total as i32
-    } else if !is_search && (is_studios || !has_more) {
-        cards_len as i32
-    } else {
-        page_total as i32
-    }
-}
-
-/// Matches a catalog item against a lowercased, trimmed search query.
-///
-/// Titles, ids and overviews are matched by substring. A `telegram:` prefix is
-/// ignored for id matching so a pasted Telegram reference still finds its item.
-/// Older releases keyed some Telegram items by an opaque hash
-/// (`telegram:<hash>`) instead of the canonical provider reference. Those rows
-/// are still candidates for a title-based remap, but are never valid API ids.
-fn is_legacy_telegram_hash_id(id: &str) -> bool {
-    id.strip_prefix("telegram:")
-        .is_some_and(|rest| !rest.contains(':'))
-}
-
-/// Playback id for one entry of the local resume ("Continue watching") shelf.
-///
-/// Telegram rows are keyed by the provider reference, but older builds stored the
-/// catalog id (`telegram:<ref>`) inside the row, and rows written from a catalog
-/// item nested the prefix again. Prefixing such a value unconditionally produced
-/// `telegram:telegram:…` - an id the catalog and the resolver both reject - so the
-/// card opened a 404. Hub rows keep their own catalog id instead of a fake prefix.
-fn resume_item_id(video_id: &str) -> Option<String> {
-    let raw = video_id.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Some(full_id) = crate::phash::canonical_telegram_id(raw) {
-        return Some(full_id);
-    }
-    if raw.starts_with("telegram:") {
-        // Legacy opaque hash rows are remapped by title further down the shelf.
-        let bare = adult_hub_storage::normalize_telegram_provider_id(raw);
-        return Some(format!("telegram:{bare}"));
-    }
-    Some(raw.to_string())
-}
-
-fn item_matches_query(item: &TvItem, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let stripped = query.strip_prefix("telegram:").unwrap_or(query).trim();
-    item.title.to_lowercase().contains(query)
-        || item.id.to_lowercase().contains(query)
-        || item
-            .provider_video_id
-            .as_deref()
-            .is_some_and(|provider_id| {
-                let provider_id = provider_id.to_lowercase();
-                provider_id.contains(query)
-                    || (!stripped.is_empty() && provider_id.contains(stripped))
-            })
-        || item
-            .overview
-            .as_deref()
-            .is_some_and(|overview| overview.to_lowercase().contains(query))
-}
-
-struct BrowsingHandlerState {
-    catalog_generation: Arc<AtomicU64>,
-    search_debounce_generation: Arc<AtomicU64>,
-    performer_search_generation: Arc<AtomicU64>,
-    catalog_paging: Arc<Mutex<CatalogPageState>>,
-    catalog_views: Rc<RefCell<std::collections::HashMap<String, CatalogViewSnapshot>>>,
-    catalog_filters: Arc<Mutex<std::collections::HashMap<String, CatalogFilters>>>,
-    catalog_filter_options: Arc<Mutex<Vec<CatalogFilterChoice>>>,
-}
-
-impl BrowsingHandlerState {
-    fn new(local_store: &LocalStore) -> Self {
-        Self {
-            catalog_generation: Arc::new(AtomicU64::new(0)),
-            search_debounce_generation: Arc::new(AtomicU64::new(0)),
-            performer_search_generation: Arc::new(AtomicU64::new(0)),
-            catalog_paging: Arc::new(Mutex::new(CatalogPageState::default())),
-            catalog_views: Rc::new(RefCell::new(std::collections::HashMap::new())),
-            catalog_filters: Arc::new(Mutex::new(load_catalog_filters(local_store))),
-            catalog_filter_options: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
 }
 
 pub fn install_stage2_handlers(ui: &MainWindow, ctx: &AppContext) {
@@ -1261,23 +790,6 @@ fn install_home_category_handlers(ui: &MainWindow, ctx: &AppContext) {
             ui.invoke_refresh_home_categories();
             ui.invoke_refresh_home();
         });
-    }
-}
-
-/// Synthesize a fallback `TvItem` for built-in sample or Telegram IDs when absent from cache.
-pub(crate) fn synthesize_item_from_id(id: &str) -> Option<TvItem> {
-    if id == "sample" {
-        Some(sample_catalog_tv_items()[0].clone())
-    } else {
-        id.strip_prefix("telegram:").map(|prov_id| TvItem {
-            id: id.to_string(),
-            title: format!("Telegram video {prov_id}"),
-            genres: vec!["Telegram".into()],
-            provider_video_id: Some(prov_id.to_string()),
-            source_provider: Some("telegram".into()),
-            container: Some("mp4".into()),
-            ..Default::default()
-        })
     }
 }
 

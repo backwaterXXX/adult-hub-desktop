@@ -7,6 +7,14 @@ use super::fetch::{
     merge_search_supplements, resolver_base_url_for,
 };
 
+use super::items::CatalogPage;
+use super::search_context::{
+    active_search_context, catalog_generation_is_current, search_result_counts,
+    set_recent_searches, set_search_sections,
+};
+use super::state::{BrowsingHandlerState, CatalogPageState, CatalogViewSnapshot, SearchTypeTotals};
+use super::view_cache::{catalog_view_key, restore_catalog_view, save_catalog_view};
+
 pub(super) fn install_search_handlers(
     ui: &MainWindow,
     ctx: &AppContext,
