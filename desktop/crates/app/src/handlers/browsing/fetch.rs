@@ -215,9 +215,10 @@ fn get_adult_hub_catalog_page(
         && studio_filter.is_none()
         && performer_filter.is_none()
         && filters.sort == 0
-        // A duration bucket has to go through the videos query below, which is
-        // the only variant that applies it locally.
+        // The local facets (duration bucket, unwatched) are only applied by the
+        // videos query below, so they must not take this shortcut.
         && filters.duration == 0
+        && !filters.unwatched
     {
         let fav_resp = client
             .get_favorites(
@@ -242,8 +243,8 @@ fn get_adult_hub_catalog_page(
         });
     }
 
-    let req = adult_hub_client::CatalogVideosQuery {
-        offset: Some(start_index as u64),
+    let build_request = |offset: usize| adult_hub_client::CatalogVideosQuery {
+        offset: Some(offset as u64),
         limit: Some(CATALOG_PAGE_SIZE as u64),
         sort: Some(sort_str),
         direction: Some(direction_str),
@@ -259,15 +260,44 @@ fn get_adult_hub_catalog_page(
         quality: filters.quality.query(),
     };
 
-    let resp = client.get_videos(&req).map_err(CatalogError::from)?;
+    let resp = client
+        .get_videos(&build_request(start_index))
+        .map_err(CatalogError::from)?;
 
-    let server_count = resp.items.len();
-    let items = apply_duration_bucket(resp.items.into_iter().map(TvItem::from).collect(), &filters);
     let total_count = resp.total_count as usize;
-    // Paging follows the rows the server returned, not the rows this filter
-    // kept: otherwise a filtered page would re-request the same offset.
-    let next_start = start_index + server_count;
-    let has_more = resp.has_more;
+    let mut has_more = resp.has_more;
+    let mut next_start = start_index + resp.items.len();
+    let mut items =
+        apply_local_filters(resp.items.into_iter().map(TvItem::from).collect(), &filters);
+
+    // The local facets can leave a page short while the server still has rows.
+    // Walk forward range by range instead of returning a half-empty grid;
+    // `next_start` always points at the first row this page did not fetch.
+    let mut attempts = 0;
+    loop {
+        match plan_page_fill(
+            items.len(),
+            CATALOG_PAGE_SIZE,
+            has_more,
+            next_start,
+            attempts,
+        ) {
+            PageFillStep::Done => break,
+            PageFillStep::Fetch { offset } => {
+                attempts += 1;
+                let more = client
+                    .get_videos(&build_request(offset))
+                    .map_err(CatalogError::from)?;
+                let server_count = more.items.len();
+                has_more = more.has_more && server_count > 0;
+                next_start = offset + server_count;
+                items.extend(apply_local_filters(
+                    more.items.into_iter().map(TvItem::from).collect(),
+                    &filters,
+                ));
+            }
+        }
+    }
 
     Ok(CatalogPage {
         items,
@@ -278,16 +308,46 @@ fn get_adult_hub_catalog_page(
     })
 }
 
-/// The catalog list has no server-side duration parameter (one `min_duration`
-/// cannot express the buckets), so the chip is applied to the fetched page.
-/// Unknown runtimes stay visible; see `CatalogFilters::duration_accepts`.
-pub(super) fn apply_duration_bucket(items: Vec<TvItem>, filters: &CatalogFilters) -> Vec<TvItem> {
-    if filters.duration == 0 {
+/// How many follow-up ranges one page may request to replace rows the local
+/// filters dropped.
+pub(super) const CATALOG_FILL_ATTEMPTS: usize = 3;
+
+/// One decision of the page-fill loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageFillStep {
+    /// The page is full enough, the server has no more rows, or the budget is
+    /// spent.
+    Done,
+    /// Ask the server for the range starting at the first row not fetched yet.
+    Fetch { offset: usize },
+}
+
+/// Decide whether a locally filtered page needs another server range. Pure, so
+/// the paging arithmetic (forward only, bounded) is testable without a server.
+pub(super) fn plan_page_fill(
+    filtered_len: usize,
+    page_size: usize,
+    server_has_more: bool,
+    next_start: usize,
+    attempts: usize,
+) -> PageFillStep {
+    if filtered_len >= page_size || !server_has_more || attempts >= CATALOG_FILL_ATTEMPTS {
+        PageFillStep::Done
+    } else {
+        PageFillStep::Fetch { offset: next_start }
+    }
+}
+
+/// The facets the server has no parameter for: the duration bucket and
+/// `unwatched`. Unknown runtimes stay visible; see
+/// [`CatalogFilters::duration_accepts`].
+pub(super) fn apply_local_filters(items: Vec<TvItem>, filters: &CatalogFilters) -> Vec<TvItem> {
+    if filters.duration == 0 && !filters.unwatched {
         return items;
     }
     items
         .into_iter()
-        .filter(|item| filters.duration_accepts(item))
+        .filter(|item| filters.duration_accepts(item) && filters.watched_accepts(item))
         .collect()
 }
 

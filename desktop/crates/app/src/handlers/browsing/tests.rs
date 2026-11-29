@@ -741,7 +741,7 @@ fn duration_filter_buckets_known_runtimes() {
 
 #[test]
 fn catalog_page_applies_the_duration_bucket() {
-    use super::fetch::apply_duration_bucket;
+    use super::fetch::apply_local_filters;
 
     let items = vec![
         TvItem {
@@ -756,11 +756,11 @@ fn catalog_page_applies_the_duration_bucket() {
     ];
 
     // No bucket selected: the page is passed through untouched.
-    let unfiltered = apply_duration_bucket(items.clone(), &CatalogFilters::default());
+    let unfiltered = apply_local_filters(items.clone(), &CatalogFilters::default());
     assert_eq!(unfiltered.len(), 3);
 
     // The Latest page builder must drop out-of-bucket rows and keep unknowns.
-    let short_only = apply_duration_bucket(
+    let short_only = apply_local_filters(
         items.clone(),
         &CatalogFilters {
             duration: 1,
@@ -769,7 +769,7 @@ fn catalog_page_applies_the_duration_bucket() {
     );
     assert_eq!(catalog_ids(&short_only), vec!["short", "unknown"]);
 
-    let long_only = apply_duration_bucket(
+    let long_only = apply_local_filters(
         items,
         &CatalogFilters {
             duration: 3,
@@ -777,6 +777,90 @@ fn catalog_page_applies_the_duration_bucket() {
         },
     );
     assert_eq!(catalog_ids(&long_only), vec!["long", "unknown"]);
+}
+
+#[test]
+fn local_catalog_filters_drop_watched_items_when_unwatched_is_on() {
+    use super::fetch::apply_local_filters;
+
+    let mut watched = catalog_item("watched", "Already watched");
+    watched.is_played = true;
+    let mut fresh = catalog_item("fresh", "Not watched");
+    fresh.is_played = false;
+    // A row without a runtime must survive both local facets.
+    let unknown = catalog_item("unknown", "No runtime");
+    let items = vec![watched, fresh, unknown];
+
+    let unfiltered = apply_local_filters(items.clone(), &CatalogFilters::default());
+    assert_eq!(
+        catalog_ids(&unfiltered),
+        vec!["watched", "fresh", "unknown"]
+    );
+
+    let unwatched_only = apply_local_filters(
+        items,
+        &CatalogFilters {
+            unwatched: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(catalog_ids(&unwatched_only), vec!["fresh", "unknown"]);
+}
+
+#[test]
+fn duration_bucket_rule_is_shared_and_fail_open() {
+    // One rule for the catalog chips and the Channels filter.
+    assert!(duration_bucket_accepts(0, None));
+    assert!(duration_bucket_accepts(1, None));
+    assert!(duration_bucket_accepts(3, Some(0)));
+    assert!(duration_bucket_accepts(1, runtime_minutes(14)));
+    assert!(!duration_bucket_accepts(1, runtime_minutes(15)));
+    assert!(duration_bucket_accepts(2, runtime_minutes(15)));
+    assert!(duration_bucket_accepts(2, runtime_minutes(40)));
+    assert!(!duration_bucket_accepts(2, runtime_minutes(41)));
+    assert!(duration_bucket_accepts(3, runtime_minutes(41)));
+    // A stale persisted value keeps the rows instead of hiding them.
+    assert!(duration_bucket_accepts(9, runtime_minutes(5)));
+}
+
+#[test]
+fn catalog_page_fill_requests_follow_up_ranges_only_forward() {
+    use super::fetch::{CATALOG_FILL_ATTEMPTS, PageFillStep, plan_page_fill};
+
+    // A full page needs no follow-up request.
+    assert_eq!(
+        plan_page_fill(CATALOG_PAGE_SIZE, CATALOG_PAGE_SIZE, true, 50, 0),
+        PageFillStep::Done
+    );
+    // A short page with rows left on the server asks for the first unread row.
+    assert_eq!(
+        plan_page_fill(3, CATALOG_PAGE_SIZE, true, 50, 0),
+        PageFillStep::Fetch { offset: 50 }
+    );
+    // Exhausted server, or the request budget spent.
+    assert_eq!(
+        plan_page_fill(3, CATALOG_PAGE_SIZE, false, 50, 0),
+        PageFillStep::Done
+    );
+    assert_eq!(
+        plan_page_fill(3, CATALOG_PAGE_SIZE, true, 50, CATALOG_FILL_ATTEMPTS),
+        PageFillStep::Done
+    );
+
+    // Simulated fill loop: offsets strictly increase and the walk stops after
+    // the attempt budget even when the filters keep eating whole pages.
+    let mut offsets = Vec::new();
+    let mut attempts = 0;
+    let mut next_start = 50;
+    while let PageFillStep::Fetch { offset } =
+        plan_page_fill(0, CATALOG_PAGE_SIZE, true, next_start, attempts)
+    {
+        offsets.push(offset);
+        attempts += 1;
+        next_start = offset + 50;
+    }
+    assert_eq!(offsets, vec![50, 100, 150]);
+    assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
 fn catalog_ids(items: &[TvItem]) -> Vec<&str> {

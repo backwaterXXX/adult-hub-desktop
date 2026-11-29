@@ -165,29 +165,14 @@ impl CatalogFilters {
         count
     }
 
-    /// Duration bucket (0 = any, 1 = under 15 min, 2 = 15-40 min, 3 = over
-    /// 40 min).
-    ///
-    /// Unknown runtimes are kept: the catalog reports items whose duration the
-    /// server did not send (placeholders, freshly indexed rows), and failing
-    /// closed would hide them from every bucket, emptying the grid instead of
-    /// filtering it.
+    /// Duration bucket; see [`duration_bucket_accepts`] for the rule.
     pub(super) fn duration_accepts(&self, item: &TvItem) -> bool {
-        if self.duration == 0 {
-            return true;
-        }
-        let Some(minutes) = item.runtime_ticks.map(|ticks| ticks / 10_000_000 / 60) else {
-            return true;
-        };
-        if minutes <= 0 {
-            // A zero-length runtime is a missing duration, not a short clip.
-            return true;
-        }
-        match self.duration {
-            1 => (1..=14).contains(&minutes),
-            2 => (15..=40).contains(&minutes),
-            _ => minutes > 40,
-        }
+        duration_bucket_accepts(self.duration, item.runtime_ticks)
+    }
+
+    /// `unwatched` is local-only: the catalog endpoint has no such parameter.
+    pub(super) fn watched_accepts(&self, item: &TvItem) -> bool {
+        !self.unwatched || !item.is_played
     }
 
     pub(super) fn accepts(&self, item: &TvItem) -> bool {
@@ -199,7 +184,7 @@ impl CatalogFilters {
         }
         // Quality is resolved by the server (resolution or bitrate); deriving it
         // from the file size here is exactly the bug the server filter replaced.
-        if self.unwatched && item.is_played {
+        if !self.watched_accepts(item) {
             return false;
         }
         if !self.genre.is_empty()
@@ -227,6 +212,33 @@ impl CatalogFilters {
             return false;
         }
         true
+    }
+}
+
+/// The duration bucket rule shared by the catalog chips and the channel
+/// filter (one implementation, so both surfaces agree).
+///
+/// Bucket 0 keeps everything. Unknown or zero runtimes stay visible: the
+/// server does not always report a length, and failing closed hid those rows
+/// from every bucket, emptying the grid instead of filtering it. Otherwise
+/// 1 = under 15 minutes, 2 = 15-40 minutes, 3 = over 40 minutes; any other
+/// value (a stale persisted filter) also keeps the row.
+pub(crate) fn duration_bucket_accepts(bucket: u8, runtime_ticks: Option<i64>) -> bool {
+    if bucket == 0 {
+        return true;
+    }
+    let Some(minutes) = runtime_ticks.map(|ticks| ticks / 10_000_000 / 60) else {
+        return true;
+    };
+    if minutes <= 0 {
+        // A zero-length runtime is a missing duration, not a short clip.
+        return true;
+    }
+    match bucket {
+        1 => (1..=14).contains(&minutes),
+        2 => (15..=40).contains(&minutes),
+        3 => minutes > 40,
+        _ => true,
     }
 }
 

@@ -36,6 +36,7 @@ mod view_cache;
 
 use auth::install_auth_handlers;
 use catalog_browse::install_catalog_browse_handlers;
+pub(crate) use filters::duration_bucket_accepts;
 use filters::*;
 pub use home::restore_saved_home_data;
 use home::{resolve_home_category_ids, set_home_category_options, set_home_shelves};

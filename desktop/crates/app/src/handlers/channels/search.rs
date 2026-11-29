@@ -3,6 +3,7 @@ use super::*;
 
 use crate::MainWindow;
 use crate::catalog::{refresh_channel_thumbnails_async, set_channel_catalog, tv_item_to_card};
+use crate::handlers::browsing::duration_bucket_accepts;
 use adult_hub_client::TvItem;
 use slint::ComponentHandle;
 use std::sync::atomic::Ordering;
@@ -32,16 +33,9 @@ pub(super) fn filter_sort_channel_items(
         if !matches_query {
             return false;
         }
-        if duration_filter == 0 {
-            return true;
-        }
-        let minutes = item.runtime_ticks.map(|ticks| ticks / 10_000_000 / 60);
-        match (duration_filter, minutes) {
-            (1, Some(1..=14)) => true,
-            (2, Some(15..=40)) => true,
-            (3, Some(minutes)) => minutes > 40,
-            _ => false,
-        }
+        // Shared with the catalog chips, so an unknown runtime stays visible
+        // here too instead of silently vanishing from every bucket.
+        duration_bucket_accepts(duration_filter, item.runtime_ticks)
     });
     match sort_mode {
         1 => items.sort_by(|a, b| {
@@ -126,6 +120,33 @@ pub(super) fn install_channel_search_handler(ui: &MainWindow, state: &ChannelHan
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_duration_filter_keeps_rows_without_a_known_runtime() {
+        // Regression: the channel grid used to drop every row whose runtime the
+        // resolver did not report, so a duration filter could empty it.
+        let unknown = TvItem {
+            id: "unknown".into(),
+            title: "No runtime".into(),
+            runtime_ticks: None,
+            ..Default::default()
+        };
+        let zero = TvItem {
+            id: "zero".into(),
+            title: "Zero runtime".into(),
+            runtime_ticks: Some(0),
+            ..Default::default()
+        };
+        for bucket in 0..=3 {
+            let kept =
+                filter_sort_channel_items(vec![unknown.clone(), zero.clone()], "", bucket, 0);
+            assert_eq!(
+                kept.len(),
+                2,
+                "bucket {bucket} must keep rows without a known runtime"
+            );
+        }
+    }
 
     #[test]
     fn channel_filter_sort_modes() {
