@@ -1,0 +1,174 @@
+//! Building and fetching one catalog page request.
+
+use super::super::fetch::get_catalog_page_with_empty_page_fetch;
+use super::super::*;
+
+/// Query applied when a tab opens. Only the searchable tabs carry the user's
+/// query; every other section starts unfiltered.
+pub(crate) fn category_query(
+    category: &str,
+    drilldown: bool,
+    performer_search_query: &str,
+    applied_query: &str,
+) -> String {
+    match category {
+        "Performers" => performer_search_query.to_string(),
+        "Studios" | "Categories" | "Favorites" | "Watch History" | "Continue Watching"
+        | "Resume" => applied_query.to_string(),
+        "Latest" if drilldown => applied_query.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Clicking the tab that is already showing refreshes it instead of restoring
+/// the snapshot the click was meant to leave; "Random" always reshuffles.
+pub(crate) fn is_category_reclick_refresh(
+    category: &str,
+    active_screen: &str,
+    active_category: &str,
+    drilldown: bool,
+    search_query: &str,
+) -> bool {
+    category == "Random"
+        || (active_screen == "browse"
+            && active_category == category
+            && !drilldown
+            && search_query.is_empty())
+}
+
+/// Status line shown while the first page of a tab is loading.
+pub(crate) fn category_loading_message(category: &str) -> &'static str {
+    match category {
+        "Performers" => "Loading performers…",
+        "Random" => "Loading random titles…",
+        "Studios" => "Loading studios…",
+        "Categories" => "Loading categories…",
+        "Continue Watching" | "Resume" => "Loading continue watching…",
+        "Favorites" => "Loading favorites…",
+        "Watch History" => "Loading watch history…",
+        _ => "Loading library…",
+    }
+}
+
+/// Builds the tab switch shared by `filter_category` and the clear-search reset.
+/// Everything one catalog page fetch needs, bundled so the worker stays short.
+pub(super) struct CategoryPageRequest {
+    pub(super) category: String,
+    pub(super) query: String,
+    pub(super) filters: CatalogFilters,
+    pub(super) performers_photo_only: bool,
+    pub(super) performer_letter: String,
+}
+
+/// One fetched page plus the auth material the UI needs afterwards.
+pub(super) struct CategoryPageData {
+    pub(super) raw_items: Vec<TvItem>,
+    pub(super) display_items: Vec<TvItem>,
+    pub(super) next_start: usize,
+    pub(super) total_count: usize,
+    pub(super) has_more: bool,
+    pub(super) supplemental_total: usize,
+    pub(super) image_server: Option<String>,
+    pub(super) token_for_refresh: Option<String>,
+    pub(super) is_unauth: bool,
+    pub(super) error_message: Option<String>,
+}
+
+/// Runs on a worker thread: session lookup, a single token refresh on 401,
+/// paging, then the studio/performer post-filters.
+pub(super) fn fetch_category_page(
+    ctx: &AppContext,
+    credential_store: &adult_hub_storage::CredentialStore,
+    local_store: &LocalStore,
+    request: &CategoryPageRequest,
+) -> CategoryPageData {
+    let cat = request.category.as_str();
+    let query = request.query.as_str();
+    let performers_photo_only = request.performers_photo_only;
+    let mut is_unauth = false;
+    let mut image_auth = None;
+    let mut error_message: Option<String> = None;
+    let (raw_items, next_start, total_count, has_more, supplemental_total) =
+        if let Some(mut session) = credential_store.get().ok().flatten() {
+            image_auth = Some((session.server_url.clone(), session.access_token.clone()));
+            let mut result = get_catalog_page_with_empty_page_fetch(
+                &session,
+                local_store,
+                cat,
+                query,
+                0,
+                request.filters.clone(),
+                performers_photo_only,
+            );
+            // The access token lives 15 minutes. Refresh it once and retry
+            // before showing the login modal.
+            if result
+                .as_ref()
+                .err()
+                .is_some_and(CatalogError::is_unauthorized)
+                && crate::download::refresh_adult_hub_session_if_current(ctx, &session.access_token)
+                    .is_ok()
+                && let Some(updated) = credential_store.get().ok().flatten()
+            {
+                session = updated;
+                image_auth = Some((session.server_url.clone(), session.access_token.clone()));
+                result = get_catalog_page_with_empty_page_fetch(
+                    &session,
+                    local_store,
+                    cat,
+                    query,
+                    0,
+                    request.filters.clone(),
+                    performers_photo_only,
+                );
+            }
+            match result {
+                Ok(page) => (
+                    page.items,
+                    page.next_start,
+                    page.total_count,
+                    page.has_more,
+                    page.supplemental_total,
+                ),
+                Err(error) => {
+                    is_unauth = error.is_unauthorized();
+                    error_message = Some(error.to_string());
+                    (Vec::new(), 0, 0, false, 0)
+                }
+            }
+        } else {
+            (Vec::new(), 0, 0, false, 0)
+        };
+    let raw_items = if cat == "Studios" {
+        crate::catalog::aggregate_studio_items(raw_items)
+    } else {
+        raw_items
+    };
+    let raw_items = filter_catalog_items(raw_items, local_store);
+    let display_items = if cat == "Performers" {
+        filter_performer_results(
+            &raw_items,
+            &request.performer_letter,
+            performers_photo_only,
+            query,
+        )
+    } else {
+        raw_items.clone()
+    };
+    let (image_server, token_for_refresh) = match image_auth {
+        Some((server, token)) => (Some(server), Some(token)),
+        None => (None, None),
+    };
+    CategoryPageData {
+        raw_items,
+        display_items,
+        next_start,
+        total_count,
+        has_more,
+        supplemental_total,
+        image_server,
+        token_for_refresh,
+        is_unauth,
+        error_message,
+    }
+}

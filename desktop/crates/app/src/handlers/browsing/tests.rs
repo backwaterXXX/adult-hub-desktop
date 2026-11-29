@@ -666,7 +666,7 @@ fn filter_category_loading_message_names_the_target_tab() {
     assert_eq!(category_loading_message("Latest"), "Loading library…");
 }
 
-fn catalog_item(id: &str, title: &str) -> TvItem {
+pub(super) fn catalog_item(id: &str, title: &str) -> TvItem {
     TvItem {
         id: id.into(),
         title: title.into(),
@@ -674,7 +674,7 @@ fn catalog_item(id: &str, title: &str) -> TvItem {
     }
 }
 
-fn studio_item(id: &str, title: &str) -> TvItem {
+pub(super) fn studio_item(id: &str, title: &str) -> TvItem {
     let mut item = catalog_item(id, title);
     item.genres = vec!["__adult_hub_studio".into()];
     item
@@ -868,162 +868,8 @@ fn catalog_page_fill_requests_follow_up_ranges_only_forward() {
     assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
-fn catalog_ids(items: &[TvItem]) -> Vec<&str> {
+pub(super) fn catalog_ids(items: &[TvItem]) -> Vec<&str> {
     items.iter().map(|item| item.id.as_str()).collect()
-}
-
-#[test]
-fn failed_catalog_page_keeps_the_existing_tiles() {
-    // A 500 on the first page must not empty the grid: the tiles already shown
-    // stay, and the message is what the banner offers a Retry for.
-    assert_eq!(
-        page_publish_action(Some("api error (HTTP 500): backend exploded")),
-        PagePublish::Keep {
-            error: "api error (HTTP 500): backend exploded"
-        }
-    );
-    assert_eq!(
-        page_publish_action(Some("  could not reach the server  ")),
-        PagePublish::Keep {
-            error: "could not reach the server"
-        }
-    );
-}
-
-#[test]
-fn successful_catalog_page_replaces_the_existing_tiles() {
-    // No error: the fetched page replaces the grid.
-    assert_eq!(page_publish_action(None), PagePublish::Replace);
-    // Blank messages are not errors.
-    assert_eq!(page_publish_action(Some("   ")), PagePublish::Replace);
-}
-
-#[test]
-fn page_retry_gate_requires_an_explicit_retry_click() {
-    // Scroll-driven or automatic callers never retry a failed page by
-    // themselves, even with the banner visible.
-    assert_eq!(
-        page_retry_gate("api error (HTTP 500)", false, false),
-        PageRetryGate::NoRetry
-    );
-    // The banner's Retry does.
-    assert_eq!(
-        page_retry_gate("api error (HTTP 500)", true, false),
-        PageRetryGate::Proceed
-    );
-    // Nothing to retry while no error is showing.
-    assert_eq!(page_retry_gate("", true, false), PageRetryGate::NoRetry);
-}
-
-#[test]
-fn page_retry_gate_blocks_while_a_page_is_in_flight() {
-    assert_eq!(
-        page_retry_gate("api error (HTTP 500)", true, true),
-        PageRetryGate::InFlight
-    );
-}
-
-#[test]
-fn load_more_catalog_gate_stops_scrolling_after_a_failure() {
-    // A failure banner keeps the scroll-driven prefetch away from the endpoint.
-    assert_eq!(
-        load_more_gate("Could not load more items: timeout", false, false, true),
-        LoadMoreGate::Failed
-    );
-    // Only the banner's Retry gets through, even when the list looked exhausted.
-    assert_eq!(
-        load_more_gate("Could not load more items: timeout", true, false, false),
-        LoadMoreGate::Proceed
-    );
-    // An in-flight page is never requested twice.
-    assert_eq!(
-        load_more_gate("", false, true, true),
-        LoadMoreGate::InFlight
-    );
-    // The final page leaves `has_more` false until a retry forces another try.
-    assert_eq!(
-        load_more_gate("", false, false, false),
-        LoadMoreGate::Exhausted
-    );
-    assert_eq!(
-        load_more_gate("", false, true, false),
-        LoadMoreGate::InFlight
-    );
-    assert_eq!(
-        load_more_gate("", false, false, true),
-        LoadMoreGate::Proceed
-    );
-}
-
-#[test]
-fn load_more_catalog_retry_clears_the_failure_and_marks_the_page_in_flight() {
-    let mut paging = CatalogPageState {
-        category: "Latest".into(),
-        next_start: 50,
-        ..Default::default()
-    };
-    // Page one failed: the handler keeps the loaded cards and stops paging.
-    let mut error = "Could not load more items: connection reset".to_string();
-    paging.has_more = false;
-    assert_eq!(
-        load_more_gate(&error, false, paging.loading_more, paging.has_more),
-        LoadMoreGate::Failed
-    );
-    // Retry clears the banner, so the gate lets one forced request through.
-    error.clear();
-    assert_eq!(
-        load_more_gate(&error, true, paging.loading_more, paging.has_more),
-        LoadMoreGate::Proceed
-    );
-    // The handler then marks the page in flight before it spawns the worker.
-    paging.has_more = true;
-    paging.loading_more = true;
-    assert_eq!(
-        load_more_gate(&error, false, paging.loading_more, paging.has_more),
-        LoadMoreGate::InFlight
-    );
-    assert_eq!(paging.next_start, 50);
-}
-
-#[test]
-fn load_more_catalog_merge_skips_records_already_delivered() {
-    // The server pages by offset, so an item can arrive twice when the catalog
-    // shifts between requests; the grid must not grow duplicates.
-    let mut cached = vec![catalog_item("a", "A"), catalog_item("b", "B")];
-    merge_browse_page(
-        "Latest",
-        &mut cached,
-        vec![catalog_item("b", "B"), catalog_item("c", "C")],
-    );
-    assert_eq!(catalog_ids(&cached), vec!["a", "b", "c"]);
-}
-
-#[test]
-fn load_more_catalog_merge_keeps_one_card_per_studio() {
-    let mut cached = vec![studio_item("first", "Vixen")];
-    merge_browse_page("Studios", &mut cached, vec![studio_item("second", "vixen")]);
-    assert_eq!(
-        cached.len(),
-        1,
-        "the studios grid must not show the same studio twice"
-    );
-    assert!(
-        cached[0].tags.contains(&"alias_id:second".to_string()),
-        "the folded card keeps the merged record reachable"
-    );
-    // The same page is appended record-by-record outside the studios tab.
-    let mut plain = vec![studio_item("first", "Vixen")];
-    merge_browse_page("Latest", &mut plain, vec![studio_item("second", "vixen")]);
-    assert_eq!(catalog_ids(&plain), vec!["first", "second"]);
-}
-
-#[test]
-fn reported_total_uses_the_server_count_only_while_more_pages_exist() {
-    // Mid-pagination the server total is the only number that covers the rest.
-    assert_eq!(catalog_total_for_page(true, 5_000, 50), 5_000);
-    // On the last page the server total can lag behind the loaded cards.
-    assert_eq!(catalog_total_for_page(false, 900, 950), 950);
-    assert_eq!(catalog_total_for_page(false, 0, 12), 12);
 }
 
 #[test]
@@ -1057,72 +903,4 @@ fn catalog_view_key_separates_views_that_only_differ_in_state() {
     assert_ne!(key, catalog_view_key(&search), "search must take part");
 
     assert_eq!(key, catalog_view_key(&base.clone()));
-}
-
-#[test]
-fn catalog_count_without_local_facets_reports_the_server_total() {
-    // No local facet: "12 of 500" is the honest header.
-    assert_eq!(
-        catalog_count_label(12, 500, false),
-        CatalogCount::Exact {
-            loaded: 12,
-            total: 500
-        }
-    );
-}
-
-#[test]
-fn catalog_count_with_local_facets_only_reports_loaded_rows() {
-    // A duration bucket or "unwatched" drops rows the server counted, so the
-    // server total no longer describes the grid and must not be shown.
-    assert_eq!(
-        catalog_count_label(12, 500, true),
-        CatalogCount::Approximate { loaded: 12 }
-    );
-    assert!(catalog_count_label(12, 500, true).is_filtered());
-    assert!(!catalog_count_label(12, 500, false).is_filtered());
-    // The support log has to say which variant was on screen.
-    assert_eq!(catalog_count_label(12, 500, true).describe(), "12+");
-}
-
-#[test]
-fn catalog_count_never_reports_a_total_below_the_loaded_rows() {
-    // A stale server total must not render "12 of 5".
-    assert_eq!(
-        catalog_count_label(12, 5, false),
-        CatalogCount::Exact {
-            loaded: 12,
-            total: 12
-        }
-    );
-}
-
-#[test]
-fn catalog_count_of_an_empty_page_is_empty() {
-    assert_eq!(catalog_count_label(0, 500, false), CatalogCount::Empty);
-    assert_eq!(catalog_count_label(0, 500, true), CatalogCount::Empty);
-}
-
-#[test]
-fn failed_first_page_keeps_tiles_and_stops_every_spinner() {
-    // Keep must leave the previous tiles alone and clear both loading flags,
-    // otherwise the header keeps a spinner forever after an HTTP 500.
-    let outcome = page_failure_outcome();
-    assert!(outcome.keep_tiles, "a failed page must not blank the grid");
-    assert!(
-        !outcome.loading_catalog,
-        "the first page is not in flight any more"
-    );
-    assert!(!outcome.loading_more, "nothing is being appended");
-    assert!(
-        !outcome.has_more,
-        "a list that never loaded must not accept another page"
-    );
-}
-
-#[test]
-fn successful_retry_clears_the_page_error_banner() {
-    // Retry replaces the page; only a replacement may clear the banner.
-    assert!(page_publish_action(None).clears_page_error());
-    assert!(!page_publish_action(Some("api error (HTTP 500)")).clears_page_error());
 }

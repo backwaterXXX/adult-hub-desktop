@@ -69,9 +69,7 @@ use view_cache::{catalog_view_key, clear_saved_view_queries};
 // Re-exported for `tests`, which reach these through `use super::*`.
 #[cfg(test)]
 pub(crate) use catalog_browse::{
-    CatalogCount, LoadMoreGate, PagePublish, PageRetryGate, catalog_count_label,
-    catalog_total_for_page, category_loading_message, category_query, is_category_reclick_refresh,
-    load_more_gate, merge_browse_page, page_failure_outcome, page_publish_action, page_retry_gate,
+    category_loading_message, category_query, is_category_reclick_refresh,
 };
 
 pub(super) const CATALOG_PAGE_SIZE: usize = 50;
