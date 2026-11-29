@@ -108,6 +108,7 @@ fn start_catalog_search(ui: &MainWindow, deps: &SearchHandlerDeps, raw_query: St
     ui.set_status("Searching library…".into());
     ui.set_status_color(slint::Color::from_rgb_u8(154, 160, 180));
     ui.set_catalog_total_count(0);
+    ui.set_catalog_count_is_filtered(false);
     ui.set_is_loading_catalog(true);
     ui.set_is_catalog_search_results(!query.is_empty());
     ui.set_search_applied_query(query.clone().into());
@@ -134,6 +135,7 @@ fn start_catalog_search(ui: &MainWindow, deps: &SearchHandlerDeps, raw_query: St
     ui.set_is_loading_more(false);
     ui.set_catalog_has_more(false);
     ui.set_catalog_total_count(0);
+    ui.set_catalog_count_is_filtered(false);
     ui.set_catalog_more_error("".into());
     set_catalog(ui, Vec::new());
     set_search_sections(ui, &[]);
@@ -545,6 +547,7 @@ fn publish_search_page(deps: &SearchPublishDeps, payload: SearchPublishPayload) 
         ui.set_search_all_total_count(aggregate as i32);
         ui.set_catalog_has_more(has_more);
         ui.set_catalog_total_count(aggregate as i32);
+        ui.set_catalog_count_is_filtered(false);
         ui.set_is_loading_more(false);
         ui.set_is_loading_catalog(false);
         ui.set_status("Ready".into());
@@ -655,6 +658,7 @@ pub(super) fn install_search_result_filter_handler(
                 _ => ui.get_search_all_total_count(),
             };
             ui.set_catalog_total_count(per_type_total.max(filtered.len() as i32));
+            ui.set_catalog_count_is_filtered(false);
             ui.set_is_loading_more(false);
             ui.set_focused_card_index(-1);
             set_catalog(&ui, cards.clone());

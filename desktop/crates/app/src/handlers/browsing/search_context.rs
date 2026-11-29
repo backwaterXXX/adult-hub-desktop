@@ -1,8 +1,13 @@
 //! Search-context labels, recent-search bookkeeping and result sectioning.
 use super::*;
 
+/// A response may only touch the UI when it belongs to the newest request.
+pub(super) fn is_current_response(request_id: u64, generation: u64) -> bool {
+    generation == request_id
+}
+
 pub(super) fn catalog_generation_is_current(generation: &AtomicU64, request_id: u64) -> bool {
-    generation.load(Ordering::SeqCst) == request_id
+    is_current_response(request_id, generation.load(Ordering::SeqCst))
 }
 
 pub(super) fn search_context(screen: &str, category: &str, drilldown: bool) -> &'static str {

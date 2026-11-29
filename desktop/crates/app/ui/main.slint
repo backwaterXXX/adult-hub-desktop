@@ -2419,6 +2419,9 @@ export component MainWindow inherits Window {
     in-out property <string> catalog-more-error: "";
     // First-page failure: keeps the tiles already loaded and offers a Retry.
     in-out property <string> catalog-page-error: "";
+    // A local facet (duration bucket, unwatched) is active, so the server total
+    // no longer describes the cards on screen and the counter must not claim it.
+    in-out property <bool> catalog-count-is-filtered: false;
     // Shared card zoom, persisted locally and loaded at application startup.
     in-out property <float> card-zoom: 1.0;
     callback card-zoom-changed(float);
@@ -4015,7 +4018,8 @@ export component MainWindow inherits Window {
                                 ? root.catalog-genre-query
                                 : root.active-category);
                         // Prefer "loaded of total" once the server total is
-                        // known; never surface an unknown total as zero.
+                        // known; never surface an unknown total as zero and
+                        // never print an "x of y" a local facet has invalidated.
                         metadata: (root.is-loading-catalog
                                 || (root.is-catalog-search-results && root.search-error-message != ""))
                             ? ""
@@ -4029,11 +4033,13 @@ export component MainWindow inherits Window {
                                         : (root.catalog-items.length == 1
                                             ? ("1 " + self.single-noun)
                                             : (root.catalog-items.length + " " + self.count-noun))))
-                                : (root.catalog-total-count > root.catalog-items.length
-                                    ? (root.catalog-items.length + " of " + root.catalog-total-count + " " + self.count-noun)
-                                    : (root.catalog-items.length == 1
-                                        ? ("1 " + self.single-noun)
-                                        : (root.catalog-items.length + " " + self.count-noun))));
+                                : (root.catalog-count-is-filtered && root.catalog-items.length > 0
+                                    ? (root.catalog-items.length + "+ " + self.count-noun + " (filters applied)")
+                                    : (root.catalog-total-count > root.catalog-items.length
+                                        ? (root.catalog-items.length + " of " + root.catalog-total-count + " " + self.count-noun)
+                                        : (root.catalog-items.length == 1
+                                            ? ("1 " + self.single-noun)
+                                            : (root.catalog-items.length + " " + self.count-noun)))));
                     }
 
                     if root.catalog-category-drilldown : TvSecondaryButton {

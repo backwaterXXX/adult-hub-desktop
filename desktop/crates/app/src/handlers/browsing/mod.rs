@@ -58,7 +58,9 @@ use items::{
     reported_catalog_total, resume_item_id,
 };
 #[cfg(test)]
-use search_context::{resolved_search_context, search_context, search_result_counts};
+use search_context::{
+    is_current_response, resolved_search_context, search_context, search_result_counts,
+};
 #[cfg(test)]
 use state::CatalogPageState;
 #[cfg(test)]
@@ -67,9 +69,9 @@ use view_cache::{catalog_view_key, clear_saved_view_queries};
 // Re-exported for `tests`, which reach these through `use super::*`.
 #[cfg(test)]
 pub(crate) use catalog_browse::{
-    LoadMoreGate, PagePublish, PageRetryGate, catalog_total_for_page, category_loading_message,
-    category_query, is_category_reclick_refresh, load_more_gate, merge_browse_page,
-    page_publish_action, page_retry_gate,
+    CatalogCount, LoadMoreGate, PagePublish, PageRetryGate, catalog_count_label,
+    catalog_total_for_page, category_loading_message, category_query, is_category_reclick_refresh,
+    load_more_gate, merge_browse_page, page_failure_outcome, page_publish_action, page_retry_gate,
 };
 
 pub(super) const CATALOG_PAGE_SIZE: usize = 50;

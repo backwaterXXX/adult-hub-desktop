@@ -111,6 +111,7 @@ pub(super) fn restore_catalog_view(
     search_generation.fetch_add(1, Ordering::SeqCst);
     let mut page = snapshot.page.clone();
     page.loading_more = false;
+    let local_facets = page.filters.duration != 0 || page.filters.unwatched;
     sync_catalog_filters_to_ui(ui, &page.category, &page.filters);
     ui.set_catalog_category_drilldown(page.drilldown);
     if page.category == "Performers" {
@@ -125,6 +126,7 @@ pub(super) fn restore_catalog_view(
 
     set_catalog(ui, snapshot.cards.clone());
     ui.set_catalog_total_count(snapshot.total_count);
+    ui.set_catalog_count_is_filtered(local_facets);
     ui.set_catalog_has_more(snapshot.has_more);
     ui.set_catalog_more_error(snapshot.more_error.into());
     ui.set_is_loading_catalog(false);

@@ -56,6 +56,11 @@ fn late_catalog_response_is_rejected_after_a_newer_request_starts() {
 
     assert!(!catalog_generation_is_current(&generation, first_request));
     assert!(catalog_generation_is_current(&generation, second_request));
+    // The same rule without the shared counter, so a worker can be tested on
+    // its own: only the answer of the newest request may be published.
+    let current = generation.load(Ordering::SeqCst);
+    assert!(!is_current_response(first_request, current));
+    assert!(is_current_response(second_request, current));
 }
 
 #[test]
@@ -1052,4 +1057,72 @@ fn catalog_view_key_separates_views_that_only_differ_in_state() {
     assert_ne!(key, catalog_view_key(&search), "search must take part");
 
     assert_eq!(key, catalog_view_key(&base.clone()));
+}
+
+#[test]
+fn catalog_count_without_local_facets_reports_the_server_total() {
+    // No local facet: "12 of 500" is the honest header.
+    assert_eq!(
+        catalog_count_label(12, 500, false),
+        CatalogCount::Exact {
+            loaded: 12,
+            total: 500
+        }
+    );
+}
+
+#[test]
+fn catalog_count_with_local_facets_only_reports_loaded_rows() {
+    // A duration bucket or "unwatched" drops rows the server counted, so the
+    // server total no longer describes the grid and must not be shown.
+    assert_eq!(
+        catalog_count_label(12, 500, true),
+        CatalogCount::Approximate { loaded: 12 }
+    );
+    assert!(catalog_count_label(12, 500, true).is_filtered());
+    assert!(!catalog_count_label(12, 500, false).is_filtered());
+    // The support log has to say which variant was on screen.
+    assert_eq!(catalog_count_label(12, 500, true).describe(), "12+");
+}
+
+#[test]
+fn catalog_count_never_reports_a_total_below_the_loaded_rows() {
+    // A stale server total must not render "12 of 5".
+    assert_eq!(
+        catalog_count_label(12, 5, false),
+        CatalogCount::Exact {
+            loaded: 12,
+            total: 12
+        }
+    );
+}
+
+#[test]
+fn catalog_count_of_an_empty_page_is_empty() {
+    assert_eq!(catalog_count_label(0, 500, false), CatalogCount::Empty);
+    assert_eq!(catalog_count_label(0, 500, true), CatalogCount::Empty);
+}
+
+#[test]
+fn failed_first_page_keeps_tiles_and_stops_every_spinner() {
+    // Keep must leave the previous tiles alone and clear both loading flags,
+    // otherwise the header keeps a spinner forever after an HTTP 500.
+    let outcome = page_failure_outcome();
+    assert!(outcome.keep_tiles, "a failed page must not blank the grid");
+    assert!(
+        !outcome.loading_catalog,
+        "the first page is not in flight any more"
+    );
+    assert!(!outcome.loading_more, "nothing is being appended");
+    assert!(
+        !outcome.has_more,
+        "a list that never loaded must not accept another page"
+    );
+}
+
+#[test]
+fn successful_retry_clears_the_page_error_banner() {
+    // Retry replaces the page; only a replacement may clear the banner.
+    assert!(page_publish_action(None).clears_page_error());
+    assert!(!page_publish_action(Some("api error (HTTP 500)")).clears_page_error());
 }

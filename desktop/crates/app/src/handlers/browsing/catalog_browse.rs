@@ -279,22 +279,25 @@ fn apply_category_page(
     if !catalog_generation_is_current(catalog_generation, request_id) {
         return;
     }
-    if let PagePublish::Keep { error } = page_publish_action(data.error_message.as_deref()) {
+    let publish = page_publish_action(data.error_message.as_deref());
+    if let PagePublish::Keep { error } = publish {
         // A failed first page keeps whatever is already on screen (grid, total
-        // and the paging state that belongs to it) and only clears the loading
-        // flags, so the user gets the banner's Retry instead of an empty list.
+        // and the paging state that belongs to it) and only installs the
+        // failure state below, so the user gets the banner's Retry instead of
+        // an empty list.
         let error = error.to_string();
+        let outcome = page_failure_outcome();
         {
             let mut paging = catalog_paging
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            paging.loading_more = false;
+            paging.loading_more = outcome.loading_more;
             // No further pages may be appended to a grid whose page failed:
             // scrolling stays inert until a page actually loads.
-            paging.has_more = false;
+            paging.has_more = outcome.has_more;
         }
-        ui.set_is_loading_more(false);
-        ui.set_is_loading_catalog(false);
+        ui.set_is_loading_more(outcome.loading_more);
+        ui.set_is_loading_catalog(outcome.loading_catalog);
         ui.set_catalog_page_error(error.clone().into());
         ui.set_status(format!("Catalog error: {error}").into());
         ui.set_status_color(slint::Color::from_rgb_u8(240, 100, 100));
@@ -308,7 +311,12 @@ fn apply_category_page(
         }
         return;
     }
-    ui.set_catalog_page_error("".into());
+    if publish.clears_page_error() {
+        ui.set_catalog_page_error("".into());
+    }
+    // A local facet drops rows the server counted, so the server total no
+    // longer describes the cards on screen and the counter must say so.
+    let local_facets = page_state.filters.duration != 0 || page_state.filters.unwatched;
     *cached_catalog
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = data.raw_items;
@@ -333,11 +341,14 @@ fn apply_category_page(
     ui.set_catalog_has_more(data.has_more);
     let reported_total = catalog_total_for_page(data.has_more, data.total_count, cards.len());
     ui.set_catalog_total_count(reported_total as i32);
+    let count = catalog_count_label(cards.len(), data.total_count, local_facets);
+    ui.set_catalog_count_is_filtered(count.is_filtered());
     ui.set_is_loading_more(false);
     ui.set_is_loading_catalog(false);
     crate::log_debug(&format!(
-        "catalog [{cat_label}]: {} card(s), {reported_total} reported total in {} ms",
+        "catalog [{cat_label}]: {} card(s), counter {} ({reported_total} reported total) in {} ms",
         cards.len(),
+        count.describe(),
         started.elapsed().as_millis()
     ));
     ui.set_status("Ready".into());
@@ -664,6 +675,7 @@ fn install_performer_match_handlers(ui: &MainWindow, deps: &CatalogBrowseDeps) {
                 .collect::<Vec<_>>();
             set_catalog(&ui, cards.clone());
             ui.set_catalog_total_count(cards.len() as i32);
+            ui.set_catalog_count_is_filtered(false);
 
             if let Some(session) = session {
                 refresh_catalog_thumbnails_async(
@@ -762,6 +774,14 @@ pub(crate) enum PagePublish<'a> {
     Keep { error: &'a str },
 }
 
+impl PagePublish<'_> {
+    /// A page that replaces the grid also retires the previous failure banner,
+    /// so a successful Retry clears it.
+    pub(crate) fn clears_page_error(&self) -> bool {
+        matches!(self, PagePublish::Replace)
+    }
+}
+
 /// A failed first page must not wipe the grid: the user keeps the previous
 /// tiles and gets the message plus a Retry instead of an empty list.
 pub(crate) fn page_publish_action(error: Option<&str>) -> PagePublish<'_> {
@@ -792,6 +812,78 @@ pub(crate) fn page_retry_gate(error: &str, force_retry: bool, loading: bool) -> 
         return PageRetryGate::InFlight;
     }
     PageRetryGate::Proceed
+}
+
+/// What the catalog header may truthfully say about the rows on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogCount {
+    /// The server total describes the same filter, so "x of y" is honest.
+    Exact { loaded: usize, total: usize },
+    /// A local facet dropped rows the server counted; only "x+" is truthful.
+    Approximate { loaded: usize },
+    /// Nothing loaded: no counter at all.
+    Empty,
+}
+
+impl CatalogCount {
+    /// True when the server total no longer describes the rows on screen.
+    pub(crate) fn is_filtered(&self) -> bool {
+        matches!(self, Self::Approximate { .. })
+    }
+
+    /// Counter as a support line: which variant the header showed, so a report
+    /// can be matched against a screenshot.
+    pub(crate) fn describe(&self) -> String {
+        match *self {
+            Self::Exact { loaded, total } => format!("{loaded} of {total}"),
+            Self::Approximate { loaded } => format!("{loaded}+"),
+            Self::Empty => "0".to_string(),
+        }
+    }
+}
+
+/// The counter must never claim knowledge the filter destroyed. With an active
+/// local facet the server total counts rows that were thrown away, so it is
+/// replaced by the loaded rows ("12+"). A server total below the loaded rows
+/// would otherwise render "12 of 5", so it is clamped.
+pub(crate) fn catalog_count_label(
+    loaded_visible: usize,
+    server_total: usize,
+    local_facets: bool,
+) -> CatalogCount {
+    if loaded_visible == 0 {
+        return CatalogCount::Empty;
+    }
+    if local_facets {
+        return CatalogCount::Approximate {
+            loaded: loaded_visible,
+        };
+    }
+    CatalogCount::Exact {
+        loaded: loaded_visible,
+        total: server_total.max(loaded_visible),
+    }
+}
+
+/// The view state a failed first page installs: the tiles stay on screen, but
+/// nothing may look in flight and no further page may be appended to a list
+/// that never loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PageFailureOutcome {
+    pub(crate) keep_tiles: bool,
+    pub(crate) loading_catalog: bool,
+    pub(crate) loading_more: bool,
+    pub(crate) has_more: bool,
+}
+
+/// Single source of truth for what a failed first page changes.
+pub(crate) fn page_failure_outcome() -> PageFailureOutcome {
+    PageFailureOutcome {
+        keep_tiles: true,
+        loading_catalog: false,
+        loading_more: false,
+        has_more: false,
+    }
 }
 
 /// Appends a fetched page to the browse cache, skipping records earlier pages
@@ -936,6 +1028,10 @@ fn install_catalog_paging_handlers(ui: &MainWindow, deps: &CatalogBrowseDeps) {
 
                             let is_studios = requested_page.category == "Studios";
                             let requested_query = requested_page.query.clone();
+                            // Same counter rule as the first page: a local
+                            // facet makes the server total meaningless.
+                            let appended_local_facets = requested_page.filters.duration != 0
+                                || requested_page.filters.unwatched;
                             *catalog_paging
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -1008,6 +1104,7 @@ fn install_catalog_paging_handlers(ui: &MainWindow, deps: &CatalogBrowseDeps) {
                             ui.set_catalog_has_more(page.has_more);
                             ui.set_catalog_more_error("".into());
                             ui.set_catalog_total_count(reported_total);
+                            ui.set_catalog_count_is_filtered(appended_local_facets);
                             ui.set_is_loading_more(false);
                             refresh_catalog_thumbnails_async(
                                 ui.as_weak(),
