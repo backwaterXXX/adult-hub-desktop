@@ -215,6 +215,9 @@ fn get_adult_hub_catalog_page(
         && studio_filter.is_none()
         && performer_filter.is_none()
         && filters.sort == 0
+        // A duration bucket has to go through the videos query below, which is
+        // the only variant that applies it locally.
+        && filters.duration == 0
     {
         let fav_resp = client
             .get_favorites(
@@ -258,9 +261,12 @@ fn get_adult_hub_catalog_page(
 
     let resp = client.get_videos(&req).map_err(CatalogError::from)?;
 
-    let items: Vec<TvItem> = resp.items.into_iter().map(TvItem::from).collect();
+    let server_count = resp.items.len();
+    let items = apply_duration_bucket(resp.items.into_iter().map(TvItem::from).collect(), &filters);
     let total_count = resp.total_count as usize;
-    let next_start = start_index + items.len();
+    // Paging follows the rows the server returned, not the rows this filter
+    // kept: otherwise a filtered page would re-request the same offset.
+    let next_start = start_index + server_count;
     let has_more = resp.has_more;
 
     Ok(CatalogPage {
@@ -270,6 +276,19 @@ fn get_adult_hub_catalog_page(
         has_more,
         supplemental_total: 0,
     })
+}
+
+/// The catalog list has no server-side duration parameter (one `min_duration`
+/// cannot express the buckets), so the chip is applied to the fetched page.
+/// Unknown runtimes stay visible; see `CatalogFilters::duration_accepts`.
+pub(super) fn apply_duration_bucket(items: Vec<TvItem>, filters: &CatalogFilters) -> Vec<TvItem> {
+    if filters.duration == 0 {
+        return items;
+    }
+    items
+        .into_iter()
+        .filter(|item| filters.duration_accepts(item))
+        .collect()
 }
 
 /// Random tab pages sample the catalog instead of walking it in order.

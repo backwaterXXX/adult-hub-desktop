@@ -165,20 +165,37 @@ impl CatalogFilters {
         count
     }
 
+    /// Duration bucket (0 = any, 1 = under 15 min, 2 = 15-40 min, 3 = over
+    /// 40 min).
+    ///
+    /// Unknown runtimes are kept: the catalog reports items whose duration the
+    /// server did not send (placeholders, freshly indexed rows), and failing
+    /// closed would hide them from every bucket, emptying the grid instead of
+    /// filtering it.
+    pub(super) fn duration_accepts(&self, item: &TvItem) -> bool {
+        if self.duration == 0 {
+            return true;
+        }
+        let Some(minutes) = item.runtime_ticks.map(|ticks| ticks / 10_000_000 / 60) else {
+            return true;
+        };
+        if minutes <= 0 {
+            // A zero-length runtime is a missing duration, not a short clip.
+            return true;
+        }
+        match self.duration {
+            1 => (1..=14).contains(&minutes),
+            2 => (15..=40).contains(&minutes),
+            _ => minutes > 40,
+        }
+    }
+
     pub(super) fn accepts(&self, item: &TvItem) -> bool {
         if self.favorites_only && !item.is_favorite {
             return false;
         }
-        let minutes = item.runtime_ticks.map(|ticks| ticks / 10_000_000 / 60);
-        if self.duration > 0 {
-            let Some(minutes) = minutes else { return false };
-            if match self.duration {
-                1 => !(1..=14).contains(&minutes),
-                2 => !(15..=40).contains(&minutes),
-                _ => minutes <= 40,
-            } {
-                return false;
-            }
+        if !self.duration_accepts(item) {
+            return false;
         }
         // Quality is resolved by the server (resolution or bitrate); deriving it
         // from the file size here is exactly the bug the server filter replaced.

@@ -675,6 +675,110 @@ fn studio_item(id: &str, title: &str) -> TvItem {
     item
 }
 
+/// Minutes -> ticks, the unit the server uses for `runtime_ticks`.
+fn runtime_minutes(minutes: i64) -> Option<i64> {
+    Some(minutes * 60 * 10_000_000)
+}
+
+#[test]
+fn duration_filter_keeps_items_whose_runtime_is_unknown() {
+    // Latest used to drop every item without a runtime, so the chip looked
+    // broken (or emptied the grid) instead of filtering it.
+    let mut unknown = catalog_item("unknown", "No runtime reported");
+    unknown.runtime_ticks = None;
+    let mut zero = catalog_item("zero", "Placeholder entry");
+    zero.runtime_ticks = Some(0);
+
+    for duration in 0..=3 {
+        let filters = CatalogFilters {
+            duration,
+            ..Default::default()
+        };
+        assert!(
+            filters.duration_accepts(&unknown),
+            "unknown runtime must stay visible with duration={duration}"
+        );
+        assert!(
+            filters.accepts(&unknown),
+            "unknown runtime must survive the full filter with duration={duration}"
+        );
+        assert!(
+            filters.duration_accepts(&zero),
+            "a zero runtime is a missing duration, not a short clip"
+        );
+    }
+}
+
+#[test]
+fn duration_filter_buckets_known_runtimes() {
+    let short = catalog_item("short", "10 min");
+    let short = TvItem {
+        runtime_ticks: runtime_minutes(10),
+        ..short
+    };
+    let medium = TvItem {
+        runtime_ticks: runtime_minutes(25),
+        ..catalog_item("medium", "25 min")
+    };
+    let long = TvItem {
+        runtime_ticks: runtime_minutes(55),
+        ..catalog_item("long", "55 min")
+    };
+
+    let accepts = |duration: u8, item: &TvItem| {
+        CatalogFilters {
+            duration,
+            ..Default::default()
+        }
+        .duration_accepts(item)
+    };
+
+    assert!(accepts(0, &short) && accepts(0, &medium) && accepts(0, &long));
+    assert!(accepts(1, &short) && !accepts(1, &medium) && !accepts(1, &long));
+    assert!(!accepts(2, &short) && accepts(2, &medium) && !accepts(2, &long));
+    assert!(!accepts(3, &short) && !accepts(3, &medium) && accepts(3, &long));
+}
+
+#[test]
+fn catalog_page_applies_the_duration_bucket() {
+    use super::fetch::apply_duration_bucket;
+
+    let items = vec![
+        TvItem {
+            runtime_ticks: runtime_minutes(10),
+            ..catalog_item("short", "10 min")
+        },
+        TvItem {
+            runtime_ticks: runtime_minutes(55),
+            ..catalog_item("long", "55 min")
+        },
+        catalog_item("unknown", "No runtime"),
+    ];
+
+    // No bucket selected: the page is passed through untouched.
+    let unfiltered = apply_duration_bucket(items.clone(), &CatalogFilters::default());
+    assert_eq!(unfiltered.len(), 3);
+
+    // The Latest page builder must drop out-of-bucket rows and keep unknowns.
+    let short_only = apply_duration_bucket(
+        items.clone(),
+        &CatalogFilters {
+            duration: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(catalog_ids(&short_only), vec!["short", "unknown"]);
+
+    let long_only = apply_duration_bucket(
+        items,
+        &CatalogFilters {
+            duration: 3,
+            ..Default::default()
+        },
+    );
+    assert_eq!(catalog_ids(&long_only), vec!["long", "unknown"]);
+}
+
 fn catalog_ids(items: &[TvItem]) -> Vec<&str> {
     items.iter().map(|item| item.id.as_str()).collect()
 }
