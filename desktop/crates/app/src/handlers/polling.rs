@@ -1,7 +1,9 @@
 use crate::MainWindow;
 use crate::context::AppContext;
 use crate::phash;
-use crate::playback::{format_time, show_error, stats_text, update_texture_size};
+use crate::playback::{
+    format_time, show_error, show_playback_error, stats_text, update_texture_size,
+};
 use adult_hub_player::{Player, PlayerEvent};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::path::Path;
@@ -10,6 +12,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_AUTOMATIC_RETRIES: u8 = 3;
+
+/// Window after a seek request in which mpv's `idle-active`, `eof-reached` and
+/// position readings are transitional: mpv tears the demuxer down and reopens
+/// the stream with a fresh range request, which flips those properties for a
+/// moment even though playback is fine.
+const SEEK_SETTLE_WINDOW: Duration = Duration::from_secs(5);
+/// Consecutive 100 ms ticks mpv may report `idle-active` before the drop is
+/// treated as a real failure.
+const IDLE_TICKS_BEFORE_FAILURE: u32 = 5;
+/// Ticks the load generation must stay unchanged before an idle streak counts.
+const GENERATION_STABLE_TICKS: u32 = 2;
+/// An EOF this close to the reported duration is the end of the movie.
+const END_OF_FILE_TOLERANCE: Duration = Duration::from_secs(15);
+/// A cut stream has to be at least this far from the end, and this fraction of
+/// the whole runtime, before its EOF is treated as a dropout instead of the end
+/// of the movie.
+const END_OF_FILE_MIN_MISMATCH: Duration = Duration::from_secs(60);
+const END_OF_FILE_MISMATCH_FRACTION: f64 = 0.1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StallCause {
@@ -87,6 +107,177 @@ pub fn classify_stall_cause(
     }
 }
 
+/// What one observation of mpv's transient state means for the current movie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackVerdict {
+    /// Nothing conclusive: a seek is still settling, or the idle streak is
+    /// shorter than the guard. Leave playback alone.
+    Undecided,
+    /// The movie really finished: checkpoint it and advance.
+    Ended,
+    /// mpv dropped the file without reaching the end: recover, never advance.
+    Dropped,
+}
+
+/// The raw readings a verdict is derived from. Free of player handles and
+/// clocks so the decision itself is pure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlaybackObservation {
+    idle_active: bool,
+    eof_reached: bool,
+    position: Option<f64>,
+    duration: Option<f64>,
+    /// A seek request is younger than `SEEK_SETTLE_WINDOW`.
+    seek_in_flight: bool,
+    /// Consecutive ticks that reported `idle-active`.
+    idle_ticks: u32,
+    /// Ticks the load generation has been unchanged.
+    generation_stable_ticks: u32,
+}
+
+/// Decide whether an EOF or an idle reading may end the movie or only means mpv
+/// lost the file. Seeking makes mpv report both states for a moment while it
+/// reopens the stream, so a settling seek never produces a verdict, and an idle
+/// streak needs a stable load generation before it counts.
+fn classify_playback_observation(obs: PlaybackObservation) -> PlaybackVerdict {
+    if obs.eof_reached {
+        if eof_ends_the_movie(obs.position, obs.duration) {
+            return PlaybackVerdict::Ended;
+        }
+        if obs.seek_in_flight {
+            // The stream was cut while mpv was settling a seek: wait for the
+            // window to close instead of reacting to a half-open stream.
+            return PlaybackVerdict::Undecided;
+        }
+        return PlaybackVerdict::Dropped;
+    }
+    if obs.seek_in_flight || !obs.idle_active {
+        return PlaybackVerdict::Undecided;
+    }
+    if obs.idle_ticks >= IDLE_TICKS_BEFORE_FAILURE
+        && obs.generation_stable_ticks >= GENERATION_STABLE_TICKS
+    {
+        PlaybackVerdict::Dropped
+    } else {
+        PlaybackVerdict::Undecided
+    }
+}
+
+/// An EOF only proves the movie finished when the position agrees with the
+/// duration. A stream that is cut short (the short read a seek can trigger)
+/// reports the same EOF while the position is still far from the end.
+fn eof_ends_the_movie(position: Option<f64>, duration: Option<f64>) -> bool {
+    let Some(duration) = duration.filter(|value| value.is_finite() && *value > 0.0) else {
+        // Unknown length (live or indeterminate): there is nothing to compare
+        // an EOF against, so keep trusting mpv as before.
+        return true;
+    };
+    let Some(position) = position.filter(|value| value.is_finite() && *value >= 0.0) else {
+        // mpv already released the position while unloading the file.
+        return true;
+    };
+    let remaining = duration - position;
+    let mismatch_floor =
+        (duration * END_OF_FILE_MISMATCH_FRACTION).max(END_OF_FILE_MIN_MISMATCH.as_secs_f64());
+    remaining <= END_OF_FILE_TOLERANCE.as_secs_f64() || remaining <= mismatch_floor
+}
+
+/// True while a seek request is younger than the settle window.
+fn seek_is_in_flight(last_seek_at: Option<Instant>, now: Instant) -> bool {
+    last_seek_at.is_some_and(|at| now.saturating_duration_since(at) < SEEK_SETTLE_WINDOW)
+}
+
+/// Tick counters behind `PlaybackObservation`.
+#[derive(Default)]
+struct DropoutTracker {
+    generation: u64,
+    generation_ticks: u32,
+    idle_ticks: u32,
+}
+
+impl DropoutTracker {
+    /// Fold one tick's readings in and return `(idle_ticks, generation_ticks)`.
+    fn observe(&mut self, player: &Player, idle_active: bool) -> (u32, u32) {
+        let generation = player.load_generation();
+        if generation == self.generation {
+            self.generation_ticks = self.generation_ticks.saturating_add(1);
+        } else {
+            self.generation = generation;
+            self.generation_ticks = 1;
+        }
+        if idle_active {
+            self.idle_ticks = self.idle_ticks.saturating_add(1);
+        } else {
+            self.idle_ticks = 0;
+        }
+        (self.idle_ticks, self.generation_ticks)
+    }
+}
+
+/// The position to judge an EOF by: mpv releases `time-pos` as soon as the file
+/// unloads, so fall back to the value the UI mirrored on the last tick.
+fn observed_position(player: &Player, ui: &MainWindow) -> Option<f64> {
+    if let Some(position) = player
+        .position()
+        .filter(|value| value.is_finite() && *value > 0.0)
+    {
+        return Some(position);
+    }
+    let mirrored = ui.get_position() as f64;
+    (mirrored.is_finite() && mirrored > 0.0).then_some(mirrored)
+}
+
+/// The duration to judge an EOF by, with the same fallback as the position.
+fn observed_duration(player: &Player, ui: &MainWindow) -> Option<f64> {
+    if let Some(duration) = player
+        .duration()
+        .filter(|value| value.is_finite() && *value > 0.0)
+    {
+        return Some(duration);
+    }
+    let mirrored = ui.get_duration() as f64;
+    (mirrored.is_finite() && mirrored > 0.0).then_some(mirrored)
+}
+
+/// Queue an automatic retry of the current source at `position_seconds` and
+/// mirror the retry state into the player panel. Returns false when the retry
+/// budget is exhausted, so the caller can surface the failure instead.
+fn schedule_automatic_retry(
+    ui: &MainWindow,
+    player: &Player,
+    recovery: &mut PlaybackRecovery,
+    reason: &str,
+    position_seconds: f64,
+) -> bool {
+    if recovery.retries >= MAX_AUTOMATIC_RETRIES {
+        return false;
+    }
+    recovery.retries += 1;
+    recovery.retry_in_flight = false;
+    recovery.position_seconds = position_seconds;
+    let delay_seconds = 1_u64 << (recovery.retries - 1);
+    crate::log_debug(&format!(
+        "playback: {reason}, retry {}/{} in {}s",
+        recovery.retries, MAX_AUTOMATIC_RETRIES, delay_seconds
+    ));
+    recovery.retry_at = Some(Instant::now() + Duration::from_secs(delay_seconds));
+    recovery.source_generation = player.load_generation();
+    recovery.loaded_at = None;
+    ui.set_player_state("loading".into());
+    ui.set_player_loading_message(
+        format!("Connection interrupted · retrying in {delay_seconds}s…").into(),
+    );
+    ui.set_status(
+        format!(
+            "Connection interrupted · retry {}/{} in {}s",
+            recovery.retries, MAX_AUTOMATIC_RETRIES, delay_seconds
+        )
+        .into(),
+    );
+    ui.set_status_color(slint::Color::from_rgb_u8(255, 180, 100));
+    true
+}
+
 #[derive(Default)]
 pub struct StallTracker {
     pub count: u32,
@@ -121,6 +312,7 @@ fn report_player_state(
     tick: &mut u64,
     recovery: &mut PlaybackRecovery,
     stall_tracker: &mut StallTracker,
+    dropouts: &mut DropoutTracker,
 ) -> bool {
     if ui.get_player_media_loaded() {
         let cur_gen = player.load_generation();
@@ -269,7 +461,23 @@ fn report_player_state(
     }
 
     let idle = player.get_string("idle-active").as_deref() == Some("yes");
-    let paused = player.is_paused() || idle;
+    let seek_in_flight = seek_is_in_flight(player.last_seek_time(), Instant::now());
+    let (idle_ticks, generation_ticks) = dropouts.observe(player, idle);
+    let observation = PlaybackObservation {
+        idle_active: idle,
+        eof_reached: player.get_string("eof-reached").as_deref() == Some("yes"),
+        position: observed_position(player, ui),
+        duration: observed_duration(player, ui),
+        seek_in_flight,
+        idle_ticks,
+        generation_stable_ticks: generation_ticks,
+    };
+    let verdict = classify_playback_observation(observation);
+
+    // mpv goes idle for a moment on every seek (it unloads the demuxer before
+    // reopening the stream), so the idle flag on its own must not be mirrored
+    // as "the user paused".
+    let paused = player.is_paused() || (idle && !seek_in_flight);
     if paused == ui.get_playing() {
         ui.set_playing(!paused);
     }
@@ -277,6 +485,32 @@ fn report_player_state(
     if ui.get_is_switching_movie() && ui.get_player_media_loaded() && ui.get_software_ui_renderer()
     {
         ui.set_is_switching_movie(false);
+    }
+
+    // A file that vanishes without an end file leaves mpv idle while the panel
+    // still claims playback. Recover instead of leaving an empty player.
+    if verdict == PlaybackVerdict::Dropped
+        && ui.get_player_media_loaded()
+        && ui.get_has_active_media()
+        && !ui.get_is_switching_movie()
+        && recovery.retry_at.is_none()
+        && !recovery.retry_in_flight
+    {
+        crate::diagnostics::GLOBAL_LOG.w(
+            "Player",
+            &format!("mpv stayed idle for {idle_ticks} ticks without an end file"),
+        );
+        let position = observation.position.unwrap_or(0.0);
+        if !schedule_automatic_retry(ui, player, recovery, "mpv dropped the media", position) {
+            recovery.retry_at = None;
+            recovery.retry_in_flight = false;
+            ui.set_player_state("failed".into());
+            show_playback_error(
+                ui,
+                "Playback stopped unexpectedly",
+                "The player lost the stream. Check the connection and retry.",
+            );
+        }
     }
 
     if !paused
@@ -460,6 +694,7 @@ fn make_poll_tick(
     let mut tick: u64 = 0;
     let mut recovery = PlaybackRecovery::default();
     let mut stall_tracker = StallTracker::default();
+    let mut dropouts = DropoutTracker::default();
     let mut toast_ticks: u32 = 0;
     move || {
         let Some(ui) = ui_weak.upgrade() else { return };
@@ -558,6 +793,7 @@ fn make_poll_tick(
             &mut tick,
             &mut recovery,
             &mut stall_tracker,
+            &mut dropouts,
         );
 
         // Update pHash video matching status in player overlay
@@ -780,35 +1016,17 @@ fn handle_event(
                     }
                 }
 
-                if is_transient_network_error(&error) && recovery.retries < MAX_AUTOMATIC_RETRIES {
-                    recovery.retries += 1;
-                    recovery.retry_in_flight = false;
-                    recovery.position_seconds = player
-                        .position()
-                        .filter(|position| *position > 0.0)
-                        .unwrap_or(ui.get_position() as f64)
-                        .max(0.0);
-                    let delay_seconds = 1_u64 << (recovery.retries - 1);
-                    crate::log_debug(&format!(
-                        "playback: transient network error, retry {}/{} in {}s",
-                        recovery.retries, MAX_AUTOMATIC_RETRIES, delay_seconds
-                    ));
-                    recovery.retry_at = Some(Instant::now() + Duration::from_secs(delay_seconds));
-                    recovery.source_generation = player.load_generation();
-                    recovery.loaded_at = None;
-                    ui.set_player_state("loading".into());
-                    ui.set_player_loading_message(
-                        format!("Connection interrupted · retrying in {}s…", delay_seconds).into(),
-                    );
-                    ui.set_status(
-                        format!(
-                            "Connection interrupted · retry {}/{} in {}s",
-                            recovery.retries, MAX_AUTOMATIC_RETRIES, delay_seconds
-                        )
-                        .into(),
-                    );
-                    ui.set_status_color(slint::Color::from_rgb_u8(255, 180, 100));
-                    return;
+                if is_transient_network_error(&error) {
+                    let position = observed_position(player, ui).unwrap_or(0.0);
+                    if schedule_automatic_retry(
+                        ui,
+                        player,
+                        recovery,
+                        "transient network error",
+                        position,
+                    ) {
+                        return;
+                    }
                 }
 
                 recovery.retry_at = None;
@@ -817,30 +1035,81 @@ fn handle_event(
                 ui.set_player_error_message(format!("Playback error: {error}").into());
                 show_error(ui, format!("Playback error: {error}"));
             } else if eof {
-                *recovery = PlaybackRecovery::default();
-                crate::diagnostics::GLOBAL_LOG.i("Player", "Playback completed EOF");
-                let pos_ms = (player.position().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
-                let dur_ms = (player.duration().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
-                let finished_item = current_item
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some(ref item) = finished_item {
-                    let is_completed =
-                        crate::session::PlaybackSessionController::is_playback_completed(
-                            pos_ms, dur_ms, true,
+                // mpv reports EOF whenever its demuxer stops reading, and a
+                // seek that reopens a stream and gets a short response looks
+                // exactly like the end of the movie. Only advance when the
+                // position agrees with the duration.
+                let observation = PlaybackObservation {
+                    idle_active: false,
+                    eof_reached: true,
+                    position: observed_position(player, ui),
+                    duration: observed_duration(player, ui),
+                    seek_in_flight: seek_is_in_flight(player.last_seek_time(), Instant::now()),
+                    idle_ticks: 0,
+                    generation_stable_ticks: 0,
+                };
+                match classify_playback_observation(observation) {
+                    PlaybackVerdict::Ended => {
+                        *recovery = PlaybackRecovery::default();
+                        crate::diagnostics::GLOBAL_LOG.i("Player", "Playback completed EOF");
+                        let pos_ms = (player.position().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
+                        let dur_ms = (player.duration().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
+                        let finished_item = current_item
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        if let Some(ref item) = finished_item {
+                            let is_completed =
+                                crate::session::PlaybackSessionController::is_playback_completed(
+                                    pos_ms, dur_ms, true,
+                                );
+                            session_ctrl.checkpoint_progress(item, pos_ms, dur_ms, is_completed);
+                            reporter.report_api_progress(&item.id, pos_ms, dur_ms, is_completed);
+                        }
+
+                        // User requirement:
+                        // - Do NOT display an end screen, card, or countdown dialog asking for confirmation.
+                        // - Automatically play the next contextual video.
+                        ui.set_playback_ended_visible(false);
+                        ui.set_autoplay_countdown_sec(0);
+
+                        ui.invoke_play_next();
+                    }
+                    PlaybackVerdict::Undecided => {
+                        // A seek is still settling: mpv unloaded the old
+                        // demuxer. The poll tick decides once the window closes.
+                        crate::log_debug(
+                            "playback: EOF while a seek settles, leaving it to the poll tick",
                         );
-                    session_ctrl.checkpoint_progress(item, pos_ms, dur_ms, is_completed);
-                    reporter.report_api_progress(&item.id, pos_ms, dur_ms, is_completed);
+                    }
+                    PlaybackVerdict::Dropped => {
+                        let position = observation.position.unwrap_or(0.0);
+                        crate::diagnostics::GLOBAL_LOG.w(
+                            "Player",
+                            &format!(
+                                "Stream ended at {position:.1}s of {:.1}s; retrying instead of advancing",
+                                observation.duration.unwrap_or(0.0)
+                            ),
+                        );
+                        if !schedule_automatic_retry(
+                            ui,
+                            player,
+                            recovery,
+                            "stream ended early",
+                            position,
+                        ) {
+                            recovery.retry_at = None;
+                            recovery.retry_in_flight = false;
+                            ui.set_player_state("failed".into());
+                            show_playback_error(
+                                ui,
+                                "Video stream ended before the end of the movie",
+                                "The connection delivered only part of the file. Retry to resume \
+                                 from the last position.",
+                            );
+                        }
+                    }
                 }
-
-                // User requirement:
-                // - Do NOT display an end screen, card, or countdown dialog asking for confirmation.
-                // - Automatically play the next contextual video.
-                ui.set_playback_ended_visible(false);
-                ui.set_autoplay_countdown_sec(0);
-
-                ui.invoke_play_next();
             } else {
                 recovery.retry_at = None;
                 recovery.retry_in_flight = false;
@@ -915,6 +1184,150 @@ mod tests {
     use super::*;
     use adult_hub_player::BufferProfile;
     use std::time::{Duration, Instant};
+
+    /// An observation of a healthy movie in the middle of its runtime; the
+    /// tests below override just what they are about.
+    fn playing_movie() -> PlaybackObservation {
+        PlaybackObservation {
+            idle_active: false,
+            eof_reached: false,
+            position: Some(120.0),
+            duration: Some(600.0),
+            seek_in_flight: false,
+            idle_ticks: 0,
+            generation_stable_ticks: 10,
+        }
+    }
+
+    #[test]
+    fn seek_in_flight_idle_is_not_a_failure() {
+        // mpv reports idle-active while it reopens the stream for a seek; that
+        // must never be escalated, no matter how long the streak already is.
+        let verdict = classify_playback_observation(PlaybackObservation {
+            idle_active: true,
+            seek_in_flight: true,
+            idle_ticks: IDLE_TICKS_BEFORE_FAILURE + 10,
+            ..playing_movie()
+        });
+        assert_eq!(verdict, PlaybackVerdict::Undecided);
+    }
+
+    #[test]
+    fn idle_active_stable_without_a_seek_is_a_failure() {
+        let idle = PlaybackObservation {
+            idle_active: true,
+            idle_ticks: IDLE_TICKS_BEFORE_FAILURE,
+            ..playing_movie()
+        };
+        assert_eq!(
+            classify_playback_observation(idle),
+            PlaybackVerdict::Dropped
+        );
+
+        // One tick short of the guard, or while the load generation is still
+        // settling, the drop is not declared yet.
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                idle_ticks: IDLE_TICKS_BEFORE_FAILURE - 1,
+                ..idle
+            }),
+            PlaybackVerdict::Undecided
+        );
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                generation_stable_ticks: GENERATION_STABLE_TICKS - 1,
+                ..idle
+            }),
+            PlaybackVerdict::Undecided
+        );
+    }
+
+    #[test]
+    fn eof_at_the_end_of_a_known_duration_is_an_end_not_a_stall() {
+        let verdict = classify_playback_observation(PlaybackObservation {
+            eof_reached: true,
+            position: Some(600.0),
+            duration: Some(600.0),
+            ..playing_movie()
+        });
+        assert_eq!(verdict, PlaybackVerdict::Ended);
+
+        // mpv releases time-pos while unloading, so a missing position is not
+        // evidence against the end.
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                eof_reached: true,
+                position: None,
+                ..playing_movie()
+            }),
+            PlaybackVerdict::Ended
+        );
+
+        // Dragging the bar to the end is a real end even inside the seek window.
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                eof_reached: true,
+                position: Some(598.0),
+                seek_in_flight: true,
+                ..playing_movie()
+            }),
+            PlaybackVerdict::Ended
+        );
+    }
+
+    #[test]
+    fn eof_far_from_the_duration_is_a_dropout_not_an_end() {
+        // A stream cut after a seek reports EOF at a fraction of the runtime.
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                eof_reached: true,
+                position: Some(120.0),
+                duration: Some(600.0),
+                ..playing_movie()
+            }),
+            PlaybackVerdict::Dropped
+        );
+    }
+
+    #[test]
+    fn eof_while_a_seek_settles_is_left_to_the_poll_tick() {
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                eof_reached: true,
+                position: Some(120.0),
+                duration: Some(600.0),
+                seek_in_flight: true,
+                ..playing_movie()
+            }),
+            PlaybackVerdict::Undecided
+        );
+    }
+
+    #[test]
+    fn eof_without_a_known_duration_keeps_advancing() {
+        // Live or indeterminate sources have nothing to compare against, so the
+        // old behaviour (trust mpv) is preserved.
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                eof_reached: true,
+                position: Some(120.0),
+                duration: None,
+                ..playing_movie()
+            }),
+            PlaybackVerdict::Ended
+        );
+    }
+
+    #[test]
+    fn seek_settle_window_closes_after_the_configured_delay() {
+        let now = Instant::now();
+        assert!(seek_is_in_flight(Some(now - SEEK_SETTLE_WINDOW / 2), now));
+        assert!(!seek_is_in_flight(
+            Some(now - SEEK_SETTLE_WINDOW - Duration::from_millis(1)),
+            now
+        ));
+        assert!(!seek_is_in_flight(None, now));
+    }
 
     #[test]
     fn test_classify_stall_cause_seek_reopen() {
