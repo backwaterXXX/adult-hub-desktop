@@ -2,6 +2,8 @@
 //! Shelf rendering and the shared catalog state stay in `super`.
 use super::*;
 
+use super::fetch::hydrate_missing_titles;
+
 /// Rebuilds Home from the network, dropping the cached shelves first.
 pub(super) fn install_home_refresh_handler(
     ui: &MainWindow,

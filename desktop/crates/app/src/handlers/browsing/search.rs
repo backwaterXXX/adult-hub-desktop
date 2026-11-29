@@ -2,6 +2,11 @@
 //! result-filter handler. Shared catalog state and helpers stay in `super`.
 use super::*;
 
+use super::fetch::{
+    SearchSupplements, fetch_search_supplements, get_search_movies_page_at,
+    merge_search_supplements, resolver_base_url_for,
+};
+
 pub(super) fn install_search_handlers(
     ui: &MainWindow,
     ctx: &AppContext,

@@ -2,6 +2,8 @@
 //! browse/paging/play installers. Shared catalog state stays in `super`.
 use super::*;
 
+use super::fetch::get_catalog_page_with_empty_page_fetch;
+
 /// The count the grid reports for a freshly fetched page. While more pages
 /// exist the server total is authoritative; on the last page only the loaded
 /// cards can be counted.
