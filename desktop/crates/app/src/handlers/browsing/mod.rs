@@ -109,10 +109,25 @@ impl std::fmt::Display for CatalogError {
 }
 
 fn catalog_filter_scope(ui: &MainWindow) -> String {
-    if ui.get_is_catalog_search_results() || ui.get_catalog_category_drilldown() {
+    filter_scope_for(
+        ui.get_is_catalog_search_results(),
+        ui.get_catalog_category_drilldown(),
+        &ui.get_active_category(),
+    )
+}
+
+/// The scope whose chips a screen edits: a search lists videos, and a
+/// drill-down is still the video list, so both edit the "Latest" set. Every
+/// other tab edits its own chips.
+pub(super) fn filter_scope_for(
+    is_search_results: bool,
+    drilldown: bool,
+    active_category: &str,
+) -> String {
+    if is_search_results || drilldown {
         "Latest".to_string()
     } else {
-        ui.get_active_category().to_string()
+        active_category.to_string()
     }
 }
 
@@ -659,6 +674,39 @@ fn install_catalog_text_filter_handlers(ui: &MainWindow, state: &BrowsingHandler
     }
 }
 
+/// Where a query typed on a specialized screen belongs. Those screens filter
+/// their own list instead of starting a global multi-source search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScopedSearch {
+    /// A drill-down list searches the flat video list.
+    LatestList,
+    /// A list screen re-filters itself with the query.
+    CurrentList,
+    /// Performers has its own search field.
+    Performers,
+}
+
+/// The screen a query is scoped to, or `None` when the regular catalog search
+/// should run.
+pub(super) fn scoped_search_target(
+    drilldown: bool,
+    current_category: &str,
+) -> Option<ScopedSearch> {
+    if drilldown {
+        return Some(ScopedSearch::LatestList);
+    }
+    if matches!(
+        current_category,
+        "Studios" | "Categories" | "Favorites" | "Watch History" | "Continue Watching" | "Resume"
+    ) {
+        return Some(ScopedSearch::CurrentList);
+    }
+    if current_category == "Performers" {
+        return Some(ScopedSearch::Performers);
+    }
+    None
+}
+
 /// A search issued inside a specialized screen stays scoped to that screen
 /// instead of starting a global multi-source search. Returns whether the query
 /// was handled here.
@@ -668,42 +716,41 @@ fn apply_scoped_search(
     local_store: &LocalStore,
     current_category: &str,
 ) -> bool {
-    if ui.get_catalog_category_drilldown() {
-        ui.set_search_query(query.into());
-        ui.set_search_applied_query(query.into());
-        let search_context = active_search_context(ui);
-        if !query.is_empty() {
-            let _ = local_store.add_search_query_context(&search_context, query);
+    match scoped_search_target(ui.get_catalog_category_drilldown(), current_category) {
+        Some(ScopedSearch::LatestList) => {
+            ui.set_search_query(query.into());
+            ui.set_search_applied_query(query.into());
+            let search_context = active_search_context(ui);
+            if !query.is_empty() {
+                let _ = local_store.add_search_query_context(&search_context, query);
+            }
+            refresh_recent_searches_for_context(ui, local_store);
+            ui.invoke_filter_category("Latest".into());
+            true
         }
-        refresh_recent_searches_for_context(ui, local_store);
-        ui.invoke_filter_category("Latest".into());
-        return true;
-    }
-    if matches!(
-        current_category,
-        "Studios" | "Categories" | "Favorites" | "Watch History" | "Continue Watching" | "Resume"
-    ) {
-        ui.set_search_query(query.into());
-        ui.set_search_applied_query(query.into());
-        let search_context = active_search_context(ui);
-        if !query.is_empty() {
-            let _ = local_store.add_search_query_context(&search_context, query);
+        Some(ScopedSearch::CurrentList) => {
+            ui.set_search_query(query.into());
+            ui.set_search_applied_query(query.into());
+            let search_context = active_search_context(ui);
+            if !query.is_empty() {
+                let _ = local_store.add_search_query_context(&search_context, query);
+            }
+            refresh_recent_searches_for_context(ui, local_store);
+            ui.invoke_filter_category(current_category.into());
+            true
         }
-        refresh_recent_searches_for_context(ui, local_store);
-        ui.invoke_filter_category(current_category.into());
-        return true;
-    }
-    if current_category == "Performers" {
-        ui.set_performer_search_query(query.into());
-        ui.set_search_applied_query(query.into());
-        if !query.is_empty() {
-            let _ = local_store.add_search_query_context("performers", query);
+        Some(ScopedSearch::Performers) => {
+            ui.set_performer_search_query(query.into());
+            ui.set_search_applied_query(query.into());
+            if !query.is_empty() {
+                let _ = local_store.add_search_query_context("performers", query);
+            }
+            refresh_recent_searches_for_context(ui, local_store);
+            ui.invoke_filter_category("Performers".into());
+            true
         }
-        refresh_recent_searches_for_context(ui, local_store);
-        ui.invoke_filter_category("Performers".into());
-        return true;
+        None => false,
     }
-    false
 }
 
 fn install_navigation_and_auth_handlers(ui: &MainWindow, ctx: &AppContext) {
@@ -792,6 +839,78 @@ fn install_home_category_handlers(ui: &MainWindow, ctx: &AppContext) {
             ui.invoke_refresh_home_categories();
             ui.invoke_refresh_home();
         });
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn filter_scope_follows_search_and_drilldown_into_the_video_tab() {
+        // A search lists videos whatever tab is behind it.
+        assert_eq!(filter_scope_for(true, false, "Studios"), "Latest");
+        // A drill-down is still the video list.
+        assert_eq!(filter_scope_for(false, true, "Studios"), "Latest");
+        assert_eq!(filter_scope_for(false, false, "Studios"), "Studios");
+        assert_eq!(filter_scope_for(false, false, "Performers"), "Performers");
+    }
+
+    #[test]
+    fn scoped_search_target_picks_the_screen_the_query_belongs_to() {
+        assert_eq!(
+            scoped_search_target(true, "Performers"),
+            Some(ScopedSearch::LatestList)
+        );
+        for category in [
+            "Studios",
+            "Categories",
+            "Favorites",
+            "Watch History",
+            "Continue Watching",
+            "Resume",
+        ] {
+            assert_eq!(
+                scoped_search_target(false, category),
+                Some(ScopedSearch::CurrentList),
+                "{category}"
+            );
+        }
+        assert_eq!(
+            scoped_search_target(false, "Performers"),
+            Some(ScopedSearch::Performers)
+        );
+        // Everything else runs the global search.
+        assert_eq!(scoped_search_target(false, "Latest"), None);
+        assert_eq!(scoped_search_target(false, "Channels"), None);
+    }
+
+    #[test]
+    fn catalog_error_maps_401_to_session_expired_and_keeps_other_messages() {
+        assert_eq!(CatalogError::Unauthorized.to_string(), "Session expired");
+        assert_eq!(CatalogError::Api("HTTP 500".into()).to_string(), "HTTP 500");
+        assert!(CatalogError::Unauthorized.is_unauthorized());
+        assert!(!CatalogError::Api("HTTP 403".into()).is_unauthorized());
+    }
+
+    #[test]
+    fn performer_filter_honours_letter_photos_and_query() {
+        let mut anna = TvItem::new("anna", "Anna");
+        anna.genres = vec!["__adult_hub_performer".into()];
+        anna.primary_image_tag = Some("tag".into());
+        let mut adam = TvItem::new("adam", "Adam");
+        adam.genres = vec!["__adult_hub_performer".into()];
+        let unrelated = TvItem::new("movie", "Anna Movie");
+        let items = vec![anna, adam, unrelated];
+
+        assert_eq!(filter_performer_results(&items, "", false, "").len(), 2);
+        assert_eq!(filter_performer_results(&items, "A", false, "").len(), 2);
+        let photo_only = filter_performer_results(&items, "", true, "");
+        assert_eq!(photo_only.len(), 1);
+        assert_eq!(photo_only[0].id, "anna");
+        let searched = filter_performer_results(&items, "", false, "ada");
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].id, "adam");
     }
 }
 

@@ -5,6 +5,21 @@ use super::*;
 use super::items::{CatalogPage, item_matches_query};
 use super::state::SearchTypeTotals;
 
+/// The rows whose title is still a raw provider reference, in list order and
+/// capped so a long resume list cannot fan out into hundreds of lookups.
+pub(super) fn hydration_indices(items: &[TvItem], limit: usize) -> Vec<usize> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| resume_title_needs_hydration(item))
+        .map(|(index, _)| index)
+        .take(limit)
+        .collect()
+}
+
 /// Replace raw Telegram references with real catalog metadata.
 ///
 /// Resume and history rows can predate canonical ids: the title is the bare
@@ -15,13 +30,7 @@ pub(super) fn hydrate_missing_titles(client: &AdultHubClient, items: &mut [TvIte
     if items.is_empty() || limit == 0 {
         return;
     }
-    let missing_indices = items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| resume_title_needs_hydration(item))
-        .map(|(index, _)| index)
-        .take(limit)
-        .collect::<Vec<_>>();
+    let missing_indices = hydration_indices(items, limit);
     if missing_indices.is_empty() {
         return;
     }
@@ -53,6 +62,69 @@ pub(super) fn hydrate_missing_titles(client: &AdultHubClient, items: &mut [TvIte
         entry.primary_image_tag = meta.primary_image_tag;
         entry.runtime_ticks = entry.runtime_ticks.or(meta.runtime_ticks);
         entry.source_provider = meta.source_provider;
+    }
+}
+
+/// Which facets a catalog page carries. The favorites shortcut is only safe
+/// while none of them is set.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CatalogPageFacets {
+    pub(super) query: bool,
+    pub(super) category: bool,
+    pub(super) studio: bool,
+    pub(super) performer: bool,
+    pub(super) sort: u8,
+    pub(super) duration: u8,
+    pub(super) unwatched: bool,
+}
+
+/// The Favorites tab can be served by the favourites endpoint only while no
+/// facet the videos query alone understands is active: those are applied by the
+/// videos query below, so taking the shortcut would silently ignore them.
+pub(super) fn favorites_fast_path(category: &str, facets: &CatalogPageFacets) -> bool {
+    category == "Favorites"
+        && !facets.query
+        && !facets.category
+        && !facets.studio
+        && !facets.performer
+        && facets.sort == 0
+        && facets.duration == 0
+        && !facets.unwatched
+}
+
+/// The facets the server understands. The duration bucket and "unwatched" are
+/// deliberately absent: they stay a local filter on top of the page.
+pub(super) struct VideosQueryFacets<'a> {
+    pub(super) sort: &'a str,
+    pub(super) direction: &'a str,
+    pub(super) q: Option<&'a str>,
+    pub(super) category: Option<&'a str>,
+    pub(super) studio: Option<&'a str>,
+    pub(super) performer: Option<&'a str>,
+    pub(super) favorite: bool,
+    pub(super) quality: Option<&'a str>,
+}
+
+/// One catalog page request for the videos endpoint.
+pub(super) fn build_videos_query<'a>(
+    offset: usize,
+    facets: &'a VideosQueryFacets<'a>,
+) -> adult_hub_client::CatalogVideosQuery<'a> {
+    adult_hub_client::CatalogVideosQuery {
+        offset: Some(offset as u64),
+        limit: Some(CATALOG_PAGE_SIZE as u64),
+        sort: Some(facets.sort),
+        direction: Some(facets.direction),
+        channel_id: None,
+        q: facets.q,
+        category: facets.category,
+        tag: None,
+        studio: facets.studio,
+        performer: facets.performer,
+        performer_id: None,
+        min_duration: None,
+        is_favorite: facets.favorite.then_some(true),
+        quality: facets.quality,
     }
 }
 
@@ -209,17 +281,17 @@ fn get_adult_hub_catalog_page(
     let is_favorites_category = category == "Favorites";
     let is_fav_filter = is_favorites_category || filters.favorites_only;
 
-    if is_favorites_category
-        && q_term.is_none()
-        && category_filter.is_none()
-        && studio_filter.is_none()
-        && performer_filter.is_none()
-        && filters.sort == 0
-        // The local facets (duration bucket, unwatched) are only applied by the
-        // videos query below, so they must not take this shortcut.
-        && filters.duration == 0
-        && !filters.unwatched
-    {
+    let facets = CatalogPageFacets {
+        query: q_term.is_some(),
+        category: category_filter.is_some(),
+        studio: studio_filter.is_some(),
+        performer: performer_filter.is_some(),
+        sort: filters.sort,
+        duration: filters.duration,
+        unwatched: filters.unwatched,
+    };
+
+    if favorites_fast_path(category, &facets) {
         let fav_resp = client
             .get_favorites(
                 Some(start_index as u64),
@@ -243,22 +315,17 @@ fn get_adult_hub_catalog_page(
         });
     }
 
-    let build_request = |offset: usize| adult_hub_client::CatalogVideosQuery {
-        offset: Some(offset as u64),
-        limit: Some(CATALOG_PAGE_SIZE as u64),
-        sort: Some(sort_str),
-        direction: Some(direction_str),
-        channel_id: None,
+    let query_facets = VideosQueryFacets {
+        sort: sort_str,
+        direction: direction_str,
         q: q_term,
         category: category_filter,
-        tag: None,
         studio: studio_filter,
         performer: performer_filter,
-        performer_id: None,
-        min_duration: None,
-        is_favorite: is_fav_filter.then_some(true),
+        favorite: is_fav_filter,
         quality: filters.quality.query(),
     };
+    let build_request = |offset: usize| build_videos_query(offset, &query_facets);
 
     let resp = client
         .get_videos(&build_request(start_index))
@@ -368,17 +435,23 @@ fn get_catalog_page(
 }
 
 pub(super) fn resolver_base_url_for(local_store: &LocalStore, session: &Session) -> String {
-    // An empty stored value is meaningful: settings clears both keys when the
-    // resolver shares the active server's origin, so it must fall back to the
-    // session URL instead of being used as a (relative) base.
-    local_store
+    let stored = local_store
         .get_setting("resolver_base_url")
         .ok()
         .flatten()
-        .or_else(|| local_store.get_setting("resolver_url").ok().flatten())
+        .or_else(|| local_store.get_setting("resolver_url").ok().flatten());
+    resolver_base_url(stored.as_deref(), &session.server_url)
+}
+
+/// The resolver base URL: the stored value while it is set, otherwise the
+/// session's server URL. An empty stored value is meaningful - settings clears
+/// both keys when the resolver shares the active server's origin - so it must
+/// not be used as a (relative) base.
+pub(super) fn resolver_base_url(stored: Option<&str>, session_url: &str) -> String {
+    stored
         .map(|value| value.trim().trim_end_matches('/').to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| session.server_url.clone())
+        .unwrap_or_else(|| session_url.to_string())
 }
 
 #[derive(Default)]
@@ -496,6 +569,25 @@ pub(super) fn fetch_search_supplements(client: &AdultHubClient, query: &str) -> 
     })
 }
 
+/// Keeps the first row for every id, so a source that repeats a reference
+/// cannot grow the grid.
+pub(super) fn dedupe_items_by_id(items: &mut Vec<TvItem>) {
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|item| seen.insert(item.id.clone()));
+}
+
+/// Channels are keyed by `<channel>:<message>:<file>`; a hidden channel drops
+/// every one of its videos before they reach the grid.
+pub(super) fn channel_is_hidden(provider_video_id: Option<&str>, hidden: &[String]) -> bool {
+    provider_video_id.is_some_and(|id| {
+        id.split(':').next().is_some_and(|channel| {
+            hidden
+                .iter()
+                .any(|hidden_channel| channel.eq_ignore_ascii_case(hidden_channel))
+        })
+    })
+}
+
 /// Appends marked performer/studio/tag/channel items after the movie page,
 /// mirroring the ordering and hidden-channel rules the combined search used
 /// before the two-stage split. Returns the number of items appended.
@@ -535,18 +627,10 @@ pub(super) fn merge_search_supplements(
     }
     if let Some(channel_items) = supplements.channels {
         let mut channel_items = channel_items;
-        let mut seen_channel_items = std::collections::HashSet::new();
-        channel_items.retain(|item| seen_channel_items.insert(item.id.clone()));
+        dedupe_items_by_id(&mut channel_items);
         let hidden_channels = local_store.get_hidden_channels().unwrap_or_default();
-        channel_items.retain(|item| {
-            !item.provider_video_id.as_ref().is_some_and(|id| {
-                id.split(':').next().is_some_and(|channel| {
-                    hidden_channels
-                        .iter()
-                        .any(|hidden| channel.eq_ignore_ascii_case(hidden))
-                })
-            })
-        });
+        channel_items
+            .retain(|item| !channel_is_hidden(item.provider_video_id.as_deref(), &hidden_channels));
         let channel_count = channel_items.len();
         added += channel_count;
         for channel_item in &mut channel_items {
@@ -678,4 +762,209 @@ pub(super) fn get_catalog_page_with_empty_page_fetch(
     }
 
     Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(items: Vec<TvItem>, total_record_count: usize) -> TvItemsPage {
+        TvItemsPage {
+            items,
+            total_record_count,
+            start_index: 0,
+        }
+    }
+
+    #[test]
+    fn favorites_fast_path_requires_the_favorites_tab_and_no_facets() {
+        let facets = CatalogPageFacets::default();
+        assert!(favorites_fast_path("Favorites", &facets));
+        // Every other tab goes through the videos query, which is the only
+        // place that understands the facets.
+        assert!(!favorites_fast_path("Latest", &facets));
+        assert!(!favorites_fast_path("Watch History", &facets));
+    }
+
+    #[test]
+    fn favorites_fast_path_refuses_when_a_local_facet_is_active() {
+        // The favourites endpoint cannot apply these, so taking it would
+        // silently show unfiltered rows.
+        let duration = CatalogPageFacets {
+            duration: 2,
+            ..Default::default()
+        };
+        assert!(!favorites_fast_path("Favorites", &duration));
+        let unwatched = CatalogPageFacets {
+            unwatched: true,
+            ..Default::default()
+        };
+        assert!(!favorites_fast_path("Favorites", &unwatched));
+    }
+
+    #[test]
+    fn favorites_fast_path_refuses_when_a_server_facet_is_set() {
+        for facets in [
+            CatalogPageFacets {
+                query: true,
+                ..Default::default()
+            },
+            CatalogPageFacets {
+                category: true,
+                ..Default::default()
+            },
+            CatalogPageFacets {
+                studio: true,
+                ..Default::default()
+            },
+            CatalogPageFacets {
+                performer: true,
+                ..Default::default()
+            },
+            CatalogPageFacets {
+                sort: 1,
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                !favorites_fast_path("Favorites", &facets),
+                "{facets:?} must not use the shortcut"
+            );
+        }
+    }
+
+    #[test]
+    fn build_videos_query_maps_every_server_facet() {
+        let facets = VideosQueryFacets {
+            sort: "duration",
+            direction: "desc",
+            q: Some("the query"),
+            category: Some("category-id"),
+            studio: Some("studio-id"),
+            performer: Some("performer-id"),
+            favorite: true,
+            quality: Some("1080p"),
+        };
+        let query = build_videos_query(120, &facets);
+        assert_eq!(query.offset, Some(120));
+        assert_eq!(query.limit, Some(CATALOG_PAGE_SIZE as u64));
+        assert_eq!(query.sort, Some("duration"));
+        assert_eq!(query.direction, Some("desc"));
+        assert_eq!(query.q, Some("the query"));
+        assert_eq!(query.category, Some("category-id"));
+        assert_eq!(query.studio, Some("studio-id"));
+        assert_eq!(query.performer, Some("performer-id"));
+        assert_eq!(query.is_favorite, Some(true));
+        assert_eq!(query.quality, Some("1080p"));
+        // The duration bucket and "unwatched" stay a local filter, and the
+        // channel/tag facets are not part of the catalog page path.
+        assert_eq!(query.min_duration, None);
+        assert_eq!(query.channel_id, None);
+        assert_eq!(query.tag, None);
+        assert_eq!(query.performer_id, None);
+    }
+
+    #[test]
+    fn build_videos_query_leaves_unset_facets_empty() {
+        let facets = VideosQueryFacets {
+            sort: "added",
+            direction: "desc",
+            q: None,
+            category: None,
+            studio: None,
+            performer: None,
+            favorite: false,
+            quality: None,
+        };
+        let query = build_videos_query(0, &facets);
+        assert_eq!(query.offset, Some(0));
+        assert_eq!(query.q, None);
+        assert_eq!(query.category, None);
+        assert_eq!(query.studio, None);
+        assert_eq!(query.performer, None);
+        assert_eq!(query.quality, None);
+        assert_eq!(query.is_favorite, None);
+    }
+
+    #[test]
+    fn hydration_only_targets_rows_with_raw_titles_and_respects_the_limit() {
+        let items = vec![
+            TvItem::new("telegram:room:1:2", "telegram:room:1:2"),
+            TvItem::new("resolved", "A real title"),
+            TvItem::new("legacy", "room:12:34"),
+        ];
+        assert_eq!(hydration_indices(&items, 10), vec![0, 2]);
+        // The cap keeps a long resume list from fanning out into lookups.
+        assert_eq!(hydration_indices(&items, 1), vec![0]);
+        assert!(hydration_indices(&items, 0).is_empty());
+        assert!(hydration_indices(&[], 5).is_empty());
+    }
+
+    #[test]
+    fn resolver_base_url_prefers_the_stored_value_and_falls_back_to_the_session() {
+        assert_eq!(
+            resolver_base_url(Some("https://resolver.example/"), "https://hub.example"),
+            "https://resolver.example"
+        );
+        // Settings clears the key when the resolver shares the server origin,
+        // and the cleared value must not be used as a relative base.
+        assert_eq!(
+            resolver_base_url(Some("   "), "https://hub.example"),
+            "https://hub.example"
+        );
+        assert_eq!(
+            resolver_base_url(None, "https://hub.example"),
+            "https://hub.example"
+        );
+    }
+
+    #[test]
+    fn channel_is_hidden_matches_the_channel_prefix_case_insensitively() {
+        let hidden = vec!["Blocked".to_string()];
+        assert!(channel_is_hidden(Some("blocked:12:34"), &hidden));
+        assert!(!channel_is_hidden(Some("allowed:12:34"), &hidden));
+        assert!(!channel_is_hidden(None, &hidden));
+        // Without a configured hidden list nothing is dropped.
+        assert!(!channel_is_hidden(Some("blocked:12:34"), &[]));
+    }
+
+    #[test]
+    fn dedupe_items_by_id_keeps_the_first_row_of_each_id() {
+        let mut items = vec![
+            TvItem::new("a", "First A"),
+            TvItem::new("b", "Only B"),
+            TvItem::new("a", "Second A"),
+        ];
+        dedupe_items_by_id(&mut items);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "First A");
+        assert_eq!(items[1].title, "Only B");
+    }
+
+    #[test]
+    fn supplement_totals_use_server_counts_and_leave_channels_to_the_merge() {
+        let supplements = SearchSupplements {
+            people: Some(page(vec![TvItem::new("p", "Performer")], 12)),
+            // Studios report loaded rows only, so their server total is not used.
+            studios: Some(page(
+                vec![TvItem::new("s1", "Studio 1"), TvItem::new("s2", "Studio 2")],
+                99,
+            )),
+            tags: Some(page(vec![TvItem::new("t", "Tag")], 7)),
+            channels: Some(vec![TvItem::new("c", "Channel")]),
+        };
+        let totals = supplements.totals();
+        assert_eq!(totals.performer, 12);
+        assert_eq!(totals.studio, 2);
+        assert_eq!(totals.tag, 7);
+        assert_eq!(totals.movie, 0);
+        assert_eq!(totals.channel, 0);
+
+        let empty = SearchSupplements::default().totals();
+        assert_eq!(empty.movie, 0);
+        assert_eq!(empty.performer, 0);
+        assert_eq!(empty.studio, 0);
+        assert_eq!(empty.tag, 0);
+        assert_eq!(empty.channel, 0);
+    }
 }

@@ -229,10 +229,7 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
     let Some(session) = session else {
         publish_search_page(
             &publish_deps,
-            SearchPublishPayload {
-                search_error_message: "Sign in to Adult Hub before searching the catalog.".into(),
-                ..Default::default()
-            },
+            search_payload_error("Sign in to Adult Hub before searching the catalog."),
         );
         return;
     };
@@ -275,10 +272,7 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
         Err(error) => {
             publish_search_page(
                 &publish_deps,
-                SearchPublishPayload {
-                    search_error_message: format!("Could not initialize Adult Hub client: {error}"),
-                    ..Default::default()
-                },
+                search_payload_error(format!("Could not initialize Adult Hub client: {error}")),
             );
             return;
         }
@@ -298,18 +292,12 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
     let movie_page = match stage_a_res {
         Ok(page) => page,
         Err(error) => {
-            let is_unauth = error.is_unauthorized();
-            let message: String = if is_unauth {
-                "Your Adult Hub session expired. Sign in again and retry."
-            } else {
-                "Could not reach Adult Hub. Check the connection and retry."
-            }
-            .into();
-            if is_unauth {
+            let failure = stage_a_failure(&error);
+            if failure.session_expired {
                 publish_search_page(
                     &publish_deps,
                     SearchPublishPayload {
-                        search_error_message: message,
+                        search_error_message: failure.message,
                         is_unauth: true,
                         ..Default::default()
                     },
@@ -318,7 +306,7 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
             }
             crate::diagnostics::GLOBAL_LOG
                 .w("Search", &format!("Adult Hub search failed: {error}"));
-            stage_a_error = message;
+            stage_a_error = failure.message;
             CatalogPage {
                 items: Vec::new(),
                 total_count: 0,
@@ -350,16 +338,17 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
     // and Channels shows the compact loading spinner at the bottom
     publish_search_page(
         &publish_deps,
-        SearchPublishPayload {
-            items: stage_a_merged.items.clone(),
-            next_start: movie_page.next_start,
-            totals,
-            has_more: movie_page.has_more,
-            supplemental_total,
-            search_error_message: stage_a_error.clone(),
-            channels_loading: true,
-            ..Default::default()
-        },
+        search_page_payload(
+            SearchStage::First,
+            SearchStagePage {
+                items: stage_a_merged.items.clone(),
+                next_start: movie_page.next_start,
+                has_more: movie_page.has_more,
+                totals,
+                supplemental_total,
+                error: stage_a_error.clone(),
+            },
+        ),
     );
 
     // Stage B: Wait for channel videos from Resolver
@@ -387,40 +376,182 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
 
             publish_search_page(
                 &publish_deps,
-                SearchPublishPayload {
-                    items: stage_a_merged.items,
-                    next_start: movie_page.next_start,
-                    totals,
-                    has_more: movie_page.has_more,
-                    supplemental_total,
-                    search_error_message: stage_a_error,
-                    preserve_scroll: true,
-                    ..Default::default()
-                },
+                search_page_payload(
+                    SearchStage::ChannelsLoaded,
+                    SearchStagePage {
+                        items: stage_a_merged.items,
+                        next_start: movie_page.next_start,
+                        has_more: movie_page.has_more,
+                        totals,
+                        supplemental_total,
+                        error: stage_a_error,
+                    },
+                ),
             );
         }
         Err(_) => {
             publish_search_page(
                 &publish_deps,
-                SearchPublishPayload {
-                    items: stage_a_merged.items,
-                    next_start: movie_page.next_start,
-                    totals,
-                    has_more: movie_page.has_more,
-                    supplemental_total,
-                    search_error_message: stage_a_error,
-                    channel_error: "Failed to load channel videos".into(),
-                    preserve_scroll: true,
-                    ..Default::default()
-                },
+                search_page_payload(
+                    SearchStage::ChannelsFailed,
+                    SearchStagePage {
+                        items: stage_a_merged.items,
+                        next_start: movie_page.next_start,
+                        has_more: movie_page.has_more,
+                        totals,
+                        supplemental_total,
+                        error: stage_a_error,
+                    },
+                ),
             );
         }
     }
 }
 
+/// What a failed stage A tells the user. A 401 is terminal for the session;
+/// every other failure keeps the page and must not lose its message.
+pub(super) struct StageAFailure {
+    pub(super) message: String,
+    pub(super) session_expired: bool,
+}
+
+pub(super) fn stage_a_failure(error: &CatalogError) -> StageAFailure {
+    if error.is_unauthorized() {
+        StageAFailure {
+            message: "Your Adult Hub session expired. Sign in again and retry.".into(),
+            session_expired: true,
+        }
+    } else {
+        StageAFailure {
+            message: "Could not reach Adult Hub. Check the connection and retry.".into(),
+            session_expired: false,
+        }
+    }
+}
+
+/// Which of the two search stages produced a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchStage {
+    /// Catalog and taxonomy sources; the channel request is still running.
+    First,
+    /// The channel request answered and its rows were merged.
+    ChannelsLoaded,
+    /// The channel request failed after stage A was published.
+    ChannelsFailed,
+}
+
+/// The merged page one stage publishes.
+pub(super) struct SearchStagePage {
+    pub(super) items: Vec<TvItem>,
+    pub(super) next_start: usize,
+    pub(super) has_more: bool,
+    pub(super) totals: SearchTypeTotals,
+    pub(super) supplemental_total: usize,
+    /// Stage A's error, carried into the channel stage so it stays on screen.
+    pub(super) error: String,
+}
+
+/// Builds what one search stage sends to the UI: stage A advertises the channel
+/// spinner, the channel stage keeps the scroll position and reports its own
+/// failure without dropping the stage A message.
+pub(super) fn search_page_payload(
+    stage: SearchStage,
+    page: SearchStagePage,
+) -> SearchPublishPayload {
+    let SearchStagePage {
+        items,
+        next_start,
+        has_more,
+        totals,
+        supplemental_total,
+        error,
+    } = page;
+    let mut payload = SearchPublishPayload {
+        items,
+        next_start,
+        totals,
+        has_more,
+        supplemental_total,
+        search_error_message: error,
+        ..Default::default()
+    };
+    match stage {
+        SearchStage::First => payload.channels_loading = true,
+        SearchStage::ChannelsLoaded => payload.preserve_scroll = true,
+        SearchStage::ChannelsFailed => {
+            payload.preserve_scroll = true;
+            payload.channel_error = "Failed to load channel videos".into();
+        }
+    }
+    payload
+}
+
+/// The payload for a search that stopped before any stage ran.
+pub(super) fn search_payload_error(message: impl Into<String>) -> SearchPublishPayload {
+    SearchPublishPayload {
+        search_error_message: message.into(),
+        ..Default::default()
+    }
+}
+
+/// The totals the header shows: the server total while it is larger, otherwise
+/// the rows actually on screen, so a count never contradicts the grid.
+pub(super) fn search_totals(
+    totals: SearchTypeTotals,
+    counts: (usize, usize, usize, usize, usize),
+) -> SearchTypeTotals {
+    let (movie, performer, studio, tag, channel) = counts;
+    SearchTypeTotals {
+        movie: totals.movie.max(movie),
+        performer: totals.performer.max(performer),
+        studio: totals.studio.max(studio),
+        tag: totals.tag.max(tag),
+        channel: totals.channel.max(channel),
+    }
+}
+
+/// Every match one search page reports, the number under the "All" tab.
+pub(super) fn search_total_count(totals: &SearchTypeTotals) -> usize {
+    totals.movie + totals.performer + totals.studio + totals.tag + totals.channel
+}
+
+/// The tab a search row belongs to. The Android client separates library items,
+/// performers and channel videos, so the desktop search marks every row with
+/// the source that produced it and narrows by that mark.
+pub(super) fn search_item_matches_kind(item: &TvItem, kind: &str) -> bool {
+    match kind {
+        "movies" => {
+            !item.is_telegram()
+                && !item.genres.iter().any(|tag| {
+                    tag == "__adult_hub_performer"
+                        || tag == "__adult_hub_studio"
+                        || tag == "__adult_hub_genre"
+                        || tag == "__adult_hub_channel_search"
+                })
+        }
+        "performers" => item.genres.iter().any(|tag| tag == "__adult_hub_performer"),
+        "studios" => item.genres.iter().any(|tag| tag == "__adult_hub_studio"),
+        "tags" => item.genres.iter().any(|tag| tag == "__adult_hub_genre"),
+        "channels" => {
+            item.is_telegram()
+                || item
+                    .genres
+                    .iter()
+                    .any(|tag| tag == "__adult_hub_channel_search")
+        }
+        _ => true,
+    }
+}
+
+/// The sectioned "All" view is a capped preview, so only the flat Movies tab
+/// pages.
+pub(super) fn search_kind_pages(kind: &str, all_has_more: bool) -> bool {
+    kind == "movies" && all_has_more
+}
+
 /// One search page on its way to the UI, plus the state that goes with it.
 #[derive(Default)]
-struct SearchPublishPayload {
+pub(super) struct SearchPublishPayload {
     items: Vec<TvItem>,
     next_start: usize,
     totals: SearchTypeTotals,
@@ -467,14 +598,17 @@ fn publish_search_page(deps: &SearchPublishDeps, payload: SearchPublishPayload) 
     let filtered = filter_catalog_items(items, &local_store);
     let (movie_count, performer_count, studio_count, tag_count, channel_count) =
         search_result_counts(&filtered);
-    let totals = SearchTypeTotals {
-        movie: totals.movie.max(movie_count),
-        performer: totals.performer.max(performer_count),
-        studio: totals.studio.max(studio_count),
-        tag: totals.tag.max(tag_count),
-        channel: totals.channel.max(channel_count),
-    };
-    let aggregate = totals.movie + totals.performer + totals.studio + totals.tag + totals.channel;
+    let totals = search_totals(
+        totals,
+        (
+            movie_count,
+            performer_count,
+            studio_count,
+            tag_count,
+            channel_count,
+        ),
+    );
+    let aggregate = search_total_count(&totals);
     let weak = deps.weak.clone();
     let query = deps.query.clone();
     let local_store = deps.local_store.clone();
@@ -602,28 +736,7 @@ pub(super) fn install_search_result_filter_handler(
                 .clone();
             let filtered = items
                 .into_iter()
-                .filter(|item| match kind.as_str() {
-                    "movies" => {
-                        !item.is_telegram()
-                            && !item.genres.iter().any(|tag| {
-                                tag == "__adult_hub_performer"
-                                    || tag == "__adult_hub_studio"
-                                    || tag == "__adult_hub_genre"
-                                    || tag == "__adult_hub_channel_search"
-                            })
-                    }
-                    "performers" => item.genres.iter().any(|tag| tag == "__adult_hub_performer"),
-                    "studios" => item.genres.iter().any(|tag| tag == "__adult_hub_studio"),
-                    "tags" => item.genres.iter().any(|tag| tag == "__adult_hub_genre"),
-                    "channels" => {
-                        item.is_telegram()
-                            || item
-                                .genres
-                                .iter()
-                                .any(|tag| tag == "__adult_hub_channel_search")
-                    }
-                    _ => true,
-                })
+                .filter(|item| search_item_matches_kind(item, kind.as_str()))
                 .collect::<Vec<_>>();
             let session = credential_store.get().ok().flatten();
             let cards = filtered
@@ -644,7 +757,7 @@ pub(super) fn install_search_result_filter_handler(
             // The sectioned "All" view is a capped preview, so it never pages;
             // the flat Movies tab owns pagination and filters each mixed page
             // down to movies on append.
-            paging.has_more = kind == "movies" && ui.get_search_all_has_more();
+            paging.has_more = search_kind_pages(kind.as_str(), ui.get_search_all_has_more());
             let has_more = paging.has_more;
             drop(paging);
 
@@ -683,5 +796,162 @@ pub(super) fn install_search_result_filter_handler(
                 );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage_page(items: Vec<TvItem>, error: &str) -> SearchStagePage {
+        SearchStagePage {
+            items,
+            next_start: 20,
+            has_more: true,
+            totals: SearchTypeTotals::default(),
+            supplemental_total: 3,
+            error: error.into(),
+        }
+    }
+
+    fn tagged(id: &str, tags: &[&str]) -> TvItem {
+        let mut item = TvItem::new(id, id);
+        item.genres = tags.iter().map(|tag| (*tag).to_string()).collect();
+        item
+    }
+
+    #[test]
+    fn the_first_search_stage_keeps_the_channel_spinner_running() {
+        let payload = search_page_payload(
+            SearchStage::First,
+            stage_page(vec![TvItem::new("a", "A")], ""),
+        );
+        assert!(payload.channels_loading);
+        assert!(!payload.preserve_scroll);
+        assert!(payload.channel_error.is_empty());
+        assert_eq!(payload.items.len(), 1);
+        assert_eq!(payload.next_start, 20);
+        assert!(payload.has_more);
+        assert_eq!(payload.supplemental_total, 3);
+    }
+
+    #[test]
+    fn the_channel_stage_preserves_the_scroll_position() {
+        let payload = search_page_payload(SearchStage::ChannelsLoaded, stage_page(Vec::new(), ""));
+        assert!(payload.preserve_scroll);
+        assert!(!payload.channels_loading);
+        assert!(payload.channel_error.is_empty());
+    }
+
+    #[test]
+    fn a_failed_channel_stage_reports_the_channel_error() {
+        let payload = search_page_payload(SearchStage::ChannelsFailed, stage_page(Vec::new(), ""));
+        assert!(payload.preserve_scroll);
+        assert!(!payload.channels_loading);
+        assert_eq!(payload.channel_error, "Failed to load channel videos");
+    }
+
+    #[test]
+    fn a_failed_first_page_still_carries_the_stage_a_message() {
+        // K3 from the code audit: a non-401 stage A failure used to lose its
+        // message once the channel stage published the page.
+        let message = "Could not reach Adult Hub. Check the connection and retry.";
+        for stage in [
+            SearchStage::First,
+            SearchStage::ChannelsLoaded,
+            SearchStage::ChannelsFailed,
+        ] {
+            let payload = search_page_payload(stage, stage_page(Vec::new(), message));
+            assert_eq!(payload.search_error_message, message, "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn stage_a_failure_marks_only_a_401_as_an_expired_session() {
+        let expired = stage_a_failure(&CatalogError::Unauthorized);
+        assert!(expired.session_expired);
+        assert!(expired.message.contains("session expired"));
+
+        let offline = stage_a_failure(&CatalogError::Api("HTTP 500".into()));
+        assert!(!offline.session_expired);
+        assert!(offline.message.starts_with("Could not reach Adult Hub"));
+    }
+
+    #[test]
+    fn an_aborted_search_reports_only_its_message() {
+        let payload = search_payload_error("Session expired. Sign in again and retry.");
+        assert_eq!(
+            payload.search_error_message,
+            "Session expired. Sign in again and retry."
+        );
+        assert!(payload.items.is_empty());
+        assert!(!payload.has_more);
+        assert!(!payload.channels_loading);
+        assert!(payload.channel_error.is_empty());
+        assert_eq!(payload.next_start, 0);
+    }
+
+    #[test]
+    fn search_totals_never_report_less_than_the_loaded_rows() {
+        let server = SearchTypeTotals {
+            movie: 500,
+            performer: 0,
+            studio: 3,
+            tag: 0,
+            channel: 0,
+        };
+        let merged = search_totals(server, (600, 4, 1, 2, 5));
+        // The larger number wins, so a count never contradicts the grid.
+        assert_eq!(merged.movie, 600);
+        assert_eq!(merged.performer, 4);
+        assert_eq!(merged.studio, 3);
+        assert_eq!(merged.tag, 2);
+        assert_eq!(merged.channel, 5);
+    }
+
+    #[test]
+    fn search_total_count_sums_every_type() {
+        let totals = SearchTypeTotals {
+            movie: 1,
+            performer: 2,
+            studio: 3,
+            tag: 4,
+            channel: 5,
+        };
+        assert_eq!(search_total_count(&totals), 15);
+        assert_eq!(search_total_count(&SearchTypeTotals::default()), 0);
+    }
+
+    #[test]
+    fn search_kind_matches_only_its_own_rows() {
+        let movie = TvItem::new("movie", "Movie");
+        let performer = tagged("p", &["__adult_hub_performer"]);
+        let studio = tagged("s", &["__adult_hub_studio"]);
+        let genre = tagged("t", &["__adult_hub_genre"]);
+        let channel_marker = tagged("c", &["__adult_hub_channel_search"]);
+        let telegram = TvItem::new("telegram:room:1:2", "Telegram row");
+
+        assert!(search_item_matches_kind(&movie, "movies"));
+        assert!(!search_item_matches_kind(&performer, "movies"));
+        assert!(!search_item_matches_kind(&telegram, "movies"));
+        assert!(search_item_matches_kind(&performer, "performers"));
+        assert!(!search_item_matches_kind(&studio, "performers"));
+        assert!(search_item_matches_kind(&studio, "studios"));
+        assert!(search_item_matches_kind(&genre, "tags"));
+        assert!(!search_item_matches_kind(&movie, "tags"));
+        assert!(search_item_matches_kind(&channel_marker, "channels"));
+        assert!(search_item_matches_kind(&telegram, "channels"));
+        // The sectioned view keeps every row.
+        assert!(search_item_matches_kind(&performer, "all"));
+        assert!(search_item_matches_kind(&telegram, "all"));
+    }
+
+    #[test]
+    fn only_the_movies_tab_pages() {
+        assert!(search_kind_pages("movies", true));
+        assert!(!search_kind_pages("movies", false));
+        for kind in ["all", "performers", "studios", "tags", "channels"] {
+            assert!(!search_kind_pages(kind, true), "{kind} must not page");
+        }
     }
 }
