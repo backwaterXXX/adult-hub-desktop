@@ -2417,6 +2417,8 @@ export component MainWindow inherits Window {
     in-out property <bool> catalog-has-more: false;
     in-out property <int> catalog-total-count: 0;
     in-out property <string> catalog-more-error: "";
+    // First-page failure: keeps the tiles already loaded and offers a Retry.
+    in-out property <string> catalog-page-error: "";
     // Shared card zoom, persisted locally and loaded at application startup.
     in-out property <float> card-zoom: 1.0;
     callback card-zoom-changed(float);
@@ -2705,6 +2707,7 @@ export component MainWindow inherits Window {
     callback request-performer-search();
     callback load-more-catalog();
     callback retry-load-more-catalog();
+    callback retry-catalog-page();
     callback update-catalog-filter(string);
     callback surprise-me();
     callback open-catalog-filter-picker(string);
@@ -4687,6 +4690,30 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                // First-page failure banner: the grid below keeps the tiles it
+                // already had, so the message needs its own Retry affordance.
+                if root.catalog-page-error != "" : HorizontalLayout {
+                    height: 44px;
+                    spacing: 12px;
+                    alignment: center;
+
+                    Text {
+                        text: root.catalog-page-error;
+                        color: #ff7676;
+                        font-size: 13px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+
+                    TvSecondaryButton {
+                        text: "Retry";
+                        custom-height: 32px;
+                        clicked => {
+                            root.retry-catalog-page();
+                        }
+                    }
+                }
+
                 // Video Catalog Cards (Android TV Leanback Grid)
                 if root.is-loading-catalog : LoadingState {
                     vertical-stretch: 1;
@@ -4710,7 +4737,7 @@ export component MainWindow inherits Window {
                     spacing: 12px;
 
                     // 1. Error state
-                    if (root.is-catalog-search-results && root.search-error-message != "") || (root.status != "" && root.catalog-total-count == 0 && (root.status-color == #FF6B6B || root.status-color == #F4B142)) : VerticalLayout {
+                    if ((root.is-catalog-search-results && root.search-error-message != "") || (root.status != "" && root.catalog-total-count == 0 && (root.status-color == #FF6B6B || root.status-color == #F4B142))) && root.catalog-page-error == "" : VerticalLayout {
                         alignment: center;
                         spacing: 8px;
                         Text {

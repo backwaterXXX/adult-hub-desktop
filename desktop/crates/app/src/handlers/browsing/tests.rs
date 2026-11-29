@@ -868,6 +868,57 @@ fn catalog_ids(items: &[TvItem]) -> Vec<&str> {
 }
 
 #[test]
+fn failed_catalog_page_keeps_the_existing_tiles() {
+    // A 500 on the first page must not empty the grid: the tiles already shown
+    // stay, and the message is what the banner offers a Retry for.
+    assert_eq!(
+        page_publish_action(Some("api error (HTTP 500): backend exploded")),
+        PagePublish::Keep {
+            error: "api error (HTTP 500): backend exploded"
+        }
+    );
+    assert_eq!(
+        page_publish_action(Some("  could not reach the server  ")),
+        PagePublish::Keep {
+            error: "could not reach the server"
+        }
+    );
+}
+
+#[test]
+fn successful_catalog_page_replaces_the_existing_tiles() {
+    // No error: the fetched page replaces the grid.
+    assert_eq!(page_publish_action(None), PagePublish::Replace);
+    // Blank messages are not errors.
+    assert_eq!(page_publish_action(Some("   ")), PagePublish::Replace);
+}
+
+#[test]
+fn page_retry_gate_requires_an_explicit_retry_click() {
+    // Scroll-driven or automatic callers never retry a failed page by
+    // themselves, even with the banner visible.
+    assert_eq!(
+        page_retry_gate("api error (HTTP 500)", false, false),
+        PageRetryGate::NoRetry
+    );
+    // The banner's Retry does.
+    assert_eq!(
+        page_retry_gate("api error (HTTP 500)", true, false),
+        PageRetryGate::Proceed
+    );
+    // Nothing to retry while no error is showing.
+    assert_eq!(page_retry_gate("", true, false), PageRetryGate::NoRetry);
+}
+
+#[test]
+fn page_retry_gate_blocks_while_a_page_is_in_flight() {
+    assert_eq!(
+        page_retry_gate("api error (HTTP 500)", true, true),
+        PageRetryGate::InFlight
+    );
+}
+
+#[test]
 fn load_more_catalog_gate_stops_scrolling_after_a_failure() {
     // A failure banner keeps the scroll-driven prefetch away from the endpoint.
     assert_eq!(

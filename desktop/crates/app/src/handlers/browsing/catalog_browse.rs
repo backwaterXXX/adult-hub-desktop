@@ -63,6 +63,7 @@ pub(super) fn install_catalog_browse_handlers(
     let deps = CatalogBrowseDeps::new(ctx, state);
     install_view_snapshot_handler(ui, &deps);
     install_category_selection_handlers(ui, &deps);
+    install_page_retry_handler(ui);
     install_performer_match_handlers(ui, &deps);
     install_catalog_paging_handlers(ui, &deps);
     install_play_item_handler(ui, &deps);
@@ -278,6 +279,36 @@ fn apply_category_page(
     if !catalog_generation_is_current(catalog_generation, request_id) {
         return;
     }
+    if let PagePublish::Keep { error } = page_publish_action(data.error_message.as_deref()) {
+        // A failed first page keeps whatever is already on screen (grid, total
+        // and the paging state that belongs to it) and only clears the loading
+        // flags, so the user gets the banner's Retry instead of an empty list.
+        let error = error.to_string();
+        {
+            let mut paging = catalog_paging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            paging.loading_more = false;
+            // No further pages may be appended to a grid whose page failed:
+            // scrolling stays inert until a page actually loads.
+            paging.has_more = false;
+        }
+        ui.set_is_loading_more(false);
+        ui.set_is_loading_catalog(false);
+        ui.set_catalog_page_error(error.clone().into());
+        ui.set_status(format!("Catalog error: {error}").into());
+        ui.set_status_color(slint::Color::from_rgb_u8(240, 100, 100));
+        crate::log_debug(&format!(
+            "catalog [{cat_label}]: first page failed in {} ms",
+            started.elapsed().as_millis()
+        ));
+        log_first_page_failure(&page_state, 0, &error);
+        if data.is_unauth {
+            crate::playback::show_session_expired_prompt(ui);
+        }
+        return;
+    }
+    ui.set_catalog_page_error("".into());
     *cached_catalog
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = data.raw_items;
@@ -309,13 +340,8 @@ fn apply_category_page(
         cards.len(),
         started.elapsed().as_millis()
     ));
-    if let Some(ref err_msg) = data.error_message {
-        ui.set_status(format!("Catalog error: {err_msg}").into());
-        ui.set_status_color(slint::Color::from_rgb_u8(240, 100, 100));
-    } else {
-        ui.set_status("Ready".into());
-        ui.set_status_color(slint::Color::from_rgb_u8(140, 200, 160));
-    }
+    ui.set_status("Ready".into());
+    ui.set_status_color(slint::Color::from_rgb_u8(140, 200, 160));
     if let Some(token) = data.token_for_refresh {
         refresh_catalog_thumbnails_async(
             ui.as_weak(),
@@ -328,6 +354,57 @@ fn apply_category_page(
     if data.is_unauth {
         crate::playback::show_session_expired_prompt(ui);
     }
+}
+
+/// Support-facing line for a failed first page: which tab, query, offset and
+/// facets were requested. Values are redacted (URLs, ids, titles) before they
+/// reach the startup log, and tokens/headers are never part of it.
+fn log_first_page_failure(page: &CatalogPageState, start_index: usize, error: &str) {
+    let facet = |value: &str| {
+        if value.trim().is_empty() {
+            "<none>".to_string()
+        } else {
+            value.trim().to_string()
+        }
+    };
+    let query = facet(&page.query);
+    let message = format!(
+        "catalog first page failed: category={}, query={query}, start_index={start_index}, \
+         sort={}, descending={}, quality={}, duration={}, unwatched={}, genre={}, studio={}, \
+         performer={}, error={error}",
+        page.category,
+        page.filters.sort,
+        page.filters.descending,
+        page.filters.quality.query().unwrap_or("all"),
+        page.filters.duration,
+        page.filters.unwatched,
+        facet(&page.filters.genre),
+        facet(&page.filters.studio),
+        facet(&page.filters.performer),
+    );
+    let redacted = crate::diagnostics::redact(&message);
+    log::error!(target: "catalog", "{redacted}");
+    // Always land in startup.log, not only under --debug: this is the line a
+    // bug report needs.
+    crate::log_startup(&redacted);
+}
+
+/// Retries a failed first page through the normal category switch, so query,
+/// filters, cache key and request generation behave like a fresh tab open.
+fn install_page_retry_handler(ui: &MainWindow) {
+    let weak = ui.as_weak();
+    ui.on_retry_catalog_page(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let gate = page_retry_gate(
+            ui.get_catalog_page_error().as_str(),
+            true,
+            ui.get_is_loading_catalog(),
+        );
+        if gate != PageRetryGate::Proceed {
+            return;
+        }
+        ui.invoke_filter_category(ui.get_active_category());
+    });
 }
 
 fn make_category_filter_handler(
@@ -376,6 +453,9 @@ fn make_category_filter_handler(
             }
             performer_search_generation.fetch_add(1, Ordering::SeqCst);
             search_debounce_generation.fetch_add(1, Ordering::SeqCst);
+            // Any (re)build starts without the previous failure banner: it is
+            // set again below only when this request fails.
+            ui.set_catalog_page_error("".into());
             if cat == "Channels" {
                 catalog_generation.fetch_add(1, Ordering::SeqCst);
                 ui.set_active_screen("channels".into());
@@ -456,10 +536,10 @@ fn make_category_filter_handler(
             ui.set_is_loading_catalog(true);
             ui.set_is_loading_more(false);
             ui.set_catalog_has_more(false);
-            ui.set_catalog_total_count(0);
             ui.set_catalog_more_error("".into());
-            set_catalog(&ui, Vec::new());
-            set_search_sections(&ui, &[]);
+            // The grid, its counter and the cached page are replaced only once
+            // the new page arrives: a failed first page must leave the previous
+            // tiles in place instead of wiping them.
             ui.set_status(category_loading_message(&cat).into());
             ui.set_status_color(slint::Color::from_rgb_u8(154, 160, 180));
             let weak = ui.as_weak();
@@ -671,6 +751,47 @@ pub(crate) fn load_more_gate(
         return LoadMoreGate::Exhausted;
     }
     LoadMoreGate::Proceed
+}
+
+/// What a finished first-page request does to the grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PagePublish<'a> {
+    /// Replace the grid with the fetched page.
+    Replace,
+    /// Keep the tiles already on screen and surface this message with a Retry.
+    Keep { error: &'a str },
+}
+
+/// A failed first page must not wipe the grid: the user keeps the previous
+/// tiles and gets the message plus a Retry instead of an empty list.
+pub(crate) fn page_publish_action(error: Option<&str>) -> PagePublish<'_> {
+    match error.map(str::trim) {
+        Some(message) if !message.is_empty() => PagePublish::Keep { error: message },
+        _ => PagePublish::Replace,
+    }
+}
+
+/// Outcome of a "retry the current catalog page" request before any work runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageRetryGate {
+    /// No first-page error is showing, or this was not an explicit Retry click.
+    NoRetry,
+    /// A page request is already in flight.
+    InFlight,
+    /// The current category may be refetched.
+    Proceed,
+}
+
+/// Only the banner's Retry refetches a failed page, and never while another
+/// page request is running: scroll-driven or automatic callers cannot retry.
+pub(crate) fn page_retry_gate(error: &str, force_retry: bool, loading: bool) -> PageRetryGate {
+    if error.trim().is_empty() || !force_retry {
+        return PageRetryGate::NoRetry;
+    }
+    if loading {
+        return PageRetryGate::InFlight;
+    }
+    PageRetryGate::Proceed
 }
 
 /// Appends a fetched page to the browse cache, skipping records earlier pages
