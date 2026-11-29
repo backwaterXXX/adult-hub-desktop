@@ -1,0 +1,29 @@
+//! Playback: resolving a catalogue row into a stream, driving mpv and the player UI.
+//!
+//! The `pub use` block below is the module's API: the rest of the crate keeps importing
+//! every item through `crate::playback::…`.
+
+mod descriptor;
+mod dialogs;
+mod end_screen;
+mod errors;
+mod load;
+mod quality;
+mod start;
+mod start_resume;
+mod state;
+mod text;
+mod texture;
+
+pub use descriptor::resolve_adult_hub_stream_target;
+pub(crate) use descriptor::{remap_stale_catalog_item, resolve_playback_descriptor};
+pub use dialogs::{export_file_dialog, pick_config_file, pick_media_file};
+pub use end_screen::show_finished_playback;
+pub(crate) use errors::show_session_expired_prompt;
+pub use errors::{format_safe_adult_hub_error, show_error, show_playback_error};
+pub use load::{load_media, stop_active_playback_for_navigation};
+pub use quality::switch_video_quality;
+pub use start::{start_item_playback, start_item_playback_ctx};
+pub use start_resume::start_item_playback_with_resume_ctx;
+pub use text::format_time;
+pub use texture::{stats_text, update_texture_size};
