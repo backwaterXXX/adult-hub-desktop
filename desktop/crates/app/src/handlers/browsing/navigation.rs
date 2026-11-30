@@ -182,6 +182,8 @@ pub(super) fn install_screen_navigation_handlers(ui: &MainWindow, ctx: &AppConte
         ui.on_switch_screen(move |screen| {
             let Some(ui) = weak.upgrade() else { return };
             let current_screen = ui.get_active_screen();
+            let returning_from_player =
+                current_screen == "player" && ui.get_active_category() == "Random";
             if current_screen != screen {
                 if current_screen == "browse" {
                     ui.invoke_cache_catalog_view();
@@ -233,7 +235,18 @@ pub(super) fn install_screen_navigation_handlers(ui: &MainWindow, ctx: &AppConte
                 ui.invoke_refresh_home();
             } else if is_browse {
                 if !ui.get_is_catalog_search_results() {
+                    let was_navigating_back = returning_from_player
+                        && ctx_switch
+                            .nav
+                            .is_navigating_back
+                            .swap(true, Ordering::SeqCst);
                     ui.invoke_filter_category(ui.get_active_category());
+                    if returning_from_player {
+                        ctx_switch
+                            .nav
+                            .is_navigating_back
+                            .store(was_navigating_back, Ordering::SeqCst);
+                    }
                 }
             } else if is_settings {
                 ui.invoke_refresh_home_categories();

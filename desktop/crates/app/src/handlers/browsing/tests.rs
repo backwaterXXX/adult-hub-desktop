@@ -618,27 +618,32 @@ fn filter_category_scopes_the_query_to_searchable_tabs() {
 
 #[test]
 fn filter_category_reclick_refreshes_instead_of_restoring_a_snapshot() {
-    // Random reshuffles wherever it is clicked from.
     assert!(is_category_reclick_refresh(
-        "Random", "home", "Latest", false, ""
+        "Random", "home", "Latest", false, "", false
+    ));
+    assert!(is_category_reclick_refresh(
+        "Random", "browse", "Random", false, "", false
+    ));
+    assert!(!is_category_reclick_refresh(
+        "Random", "browse", "Random", false, "", true
     ));
     // Clicking the tab already on screen drops its cached view...
     assert!(is_category_reclick_refresh(
-        "Latest", "browse", "Latest", false, ""
+        "Latest", "browse", "Latest", false, "", false
     ));
     // ...but a drilldown or an active search must keep the snapshot.
     assert!(!is_category_reclick_refresh(
-        "Latest", "browse", "Latest", true, ""
+        "Latest", "browse", "Latest", true, "", false
     ));
     assert!(!is_category_reclick_refresh(
-        "Latest", "browse", "Latest", false, "dragon"
+        "Latest", "browse", "Latest", false, "dragon", false
     ));
     // Choosing a different tab from another screen saves the outgoing view.
     assert!(!is_category_reclick_refresh(
-        "Studios", "browse", "Latest", false, ""
+        "Studios", "browse", "Latest", false, "", false
     ));
     assert!(!is_category_reclick_refresh(
-        "Latest", "settings", "Latest", false, ""
+        "Latest", "settings", "Latest", false, "", false
     ));
 }
 

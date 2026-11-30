@@ -82,18 +82,21 @@ pub(super) fn make_category_filter_handler(
                     }
                 }
             }
+            let restoring_random =
+                cat == "Random" && ctx.nav.is_navigating_back.load(Ordering::SeqCst);
             let is_reclick_refresh = is_category_reclick_refresh(
                 &cat,
                 &ui.get_active_screen(),
                 &ui.get_active_category(),
                 ui.get_catalog_category_drilldown(),
                 &ui.get_search_query(),
+                restoring_random,
             );
             if is_reclick_refresh {
                 catalog_views
                     .borrow_mut()
                     .retain(|k, _| !k.starts_with(cat.as_str()));
-            } else if save_current_view {
+            } else if save_current_view && !restoring_random {
                 save_catalog_view(&ui, &catalog_paging, &cached_catalog, &catalog_views);
             }
             performer_search_generation.fetch_add(1, Ordering::SeqCst);

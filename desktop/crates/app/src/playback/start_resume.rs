@@ -112,6 +112,9 @@ pub fn start_item_playback_with_resume_ctx(
     if ui.get_active_screen() != "player" {
         if ui.get_active_screen() == "browse" {
             ui.invoke_cache_catalog_view();
+            if ui.get_active_category() == "Random" {
+                ui.set_last_content_screen("browse".into());
+            }
         }
         ctx.push_nav_destination(crate::handlers::browsing::current_nav_destination(ui, ctx));
     }

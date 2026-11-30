@@ -21,19 +21,22 @@ pub(crate) fn category_query(
 }
 
 /// Clicking the tab that is already showing refreshes it instead of restoring
-/// the snapshot the click was meant to leave; "Random" always reshuffles.
+/// the snapshot the click was meant to leave. Random also reshuffles on
+/// explicit tab selection, but Back keeps the previous draw.
 pub(crate) fn is_category_reclick_refresh(
     category: &str,
     active_screen: &str,
     active_category: &str,
     drilldown: bool,
     search_query: &str,
+    restoring_random: bool,
 ) -> bool {
-    category == "Random"
-        || (active_screen == "browse"
-            && active_category == category
-            && !drilldown
-            && search_query.is_empty())
+    !restoring_random
+        && (category == "Random"
+            || (active_screen == "browse"
+                && active_category == category
+                && !drilldown
+                && search_query.is_empty()))
 }
 
 /// Status line shown while the first page of a tab is loading.

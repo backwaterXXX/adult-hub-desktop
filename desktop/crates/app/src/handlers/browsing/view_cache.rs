@@ -103,7 +103,11 @@ pub(super) fn restore_catalog_view(
     search_generation: &Arc<AtomicU64>,
 ) -> Option<(u64, Vec<VideoCardData>)> {
     let snapshot = views.borrow().get(key).cloned()?;
-    if !snapshot.is_search && snapshot.cached_at.elapsed() > CATALOG_CACHE_TTL {
+    // Random's saved draw should survive a whole playback session.
+    if !snapshot.is_search
+        && snapshot.page.category != "Random"
+        && snapshot.cached_at.elapsed() > CATALOG_CACHE_TTL
+    {
         views.borrow_mut().remove(key);
         return None;
     }
