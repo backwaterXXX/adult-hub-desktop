@@ -142,11 +142,22 @@ fn get_adult_hub_catalog_page(
 
     if category == "Watch History" {
         let query = query.trim().to_lowercase();
-        let mut history = local_store
-            .get_watch_history(100)
-            .unwrap_or_default()
+        let history = client.get_catalog_videos(&CatalogVideosQuery {
+            limit: Some(100),
+            sort: Some("last_watched"),
+            ..Default::default()
+        });
+        let history = match history {
+            Ok(page) => page.items.into_iter().map(TvItem::from).collect(),
+            Err(_) => local_store
+                .get_watch_history(100)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|json| serde_json::from_str::<TvItem>(&json).ok())
+                .collect::<Vec<_>>(),
+        };
+        let mut history = history
             .into_iter()
-            .filter_map(|json| serde_json::from_str::<TvItem>(&json).ok())
             .filter(|item| item_matches_query(item, &query) && filters.accepts(item))
             .collect::<Vec<_>>();
         if filters.sort == 1 {
@@ -163,9 +174,9 @@ fn get_adult_hub_catalog_page(
             .skip(start_index)
             .take(CATALOG_PAGE_SIZE)
             .collect::<Vec<_>>();
+        let next_start = start_index + items.len();
         hydrate_missing_titles(&client, &mut items, 20);
         items.retain(|item| !has_unresolved_raw_title(item));
-        let next_start = start_index + items.len();
         return Ok(CatalogPage {
             items,
             next_start,

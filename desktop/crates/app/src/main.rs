@@ -8,6 +8,7 @@ mod demo;
 mod diagnostics;
 mod download;
 mod handlers;
+mod handoff;
 mod logging;
 mod options;
 mod phash;
@@ -312,6 +313,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let _session_keepalive = install_session_keepalive(&ui, &ctx);
+    let _handoff = handoff::install(&ui, &ctx);
 
     // Deleting watch/search history leaves free pages behind; reclaim them off
     // the UI thread, and only when there is something worth rewriting.

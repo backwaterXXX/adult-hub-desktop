@@ -21,8 +21,22 @@ use super::text::resolve_media_input;
 pub fn start_item_playback_with_resume_ctx(
     ui: &MainWindow,
     ctx: &AppContext,
+    item: TvItem,
+    resume_choice: Option<bool>,
+) {
+    start(ui, ctx, item, resume_choice, None);
+}
+
+pub(crate) fn start_handoff(ui: &MainWindow, ctx: &AppContext, item: TvItem, seconds: u32) {
+    start(ui, ctx, item, Some(false), Some(seconds));
+}
+
+fn start(
+    ui: &MainWindow,
+    ctx: &AppContext,
     mut item: TvItem,
     resume_choice: Option<bool>,
+    handoff_seconds: Option<u32>,
 ) {
     let Some(player) = ctx.player.clone() else {
         show_error(ui, "libmpv is not available");
@@ -177,7 +191,9 @@ pub fn start_item_playback_with_resume_ctx(
                 }
             };
 
-            if let Ok(progress) = client.get_watch_progress(&item.id) {
+            if handoff_seconds.is_none()
+                && let Ok(progress) = client.get_watch_progress(&item.id)
+            {
                 server_progress = progress;
             }
 
@@ -358,6 +374,14 @@ pub fn start_item_playback_with_resume_ctx(
                         start_pos_secs = resume_ms as f64 / 1000.0;
                     }
                 }
+            }
+        }
+
+        if let Some(seconds) = handoff_seconds {
+            start_pos_secs = f64::from(seconds);
+            if duration_ms > 0 {
+                start_pos_secs =
+                    start_pos_secs.min(duration_ms.saturating_sub(1000) as f64 / 1000.0);
             }
         }
 

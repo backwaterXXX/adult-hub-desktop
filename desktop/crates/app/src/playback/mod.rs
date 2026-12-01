@@ -24,6 +24,7 @@ pub use errors::{format_safe_adult_hub_error, show_error, show_playback_error};
 pub use load::{load_media, stop_active_playback_for_navigation};
 pub use quality::switch_video_quality;
 pub use start::{start_item_playback, start_item_playback_ctx};
+pub(crate) use start_resume::start_handoff;
 pub use start_resume::start_item_playback_with_resume_ctx;
 pub use text::format_time;
 pub use texture::{stats_text, update_texture_size};

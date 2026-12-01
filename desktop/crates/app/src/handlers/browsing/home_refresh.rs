@@ -130,7 +130,7 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
 
     // Fetch the independent Home shelves concurrently; a slow
     // performers or taxonomy request must not delay Recently Added.
-    let (latest_res, random_res, performer_res, categories_result) = std::thread::scope(|scope| {
+    let home = std::thread::scope(|scope| {
         let latest_task = scope.spawn(|| {
             client.get_catalog_videos(&adult_hub_client::CatalogVideosQuery {
                 offset: Some(0),
@@ -159,6 +159,13 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             })
         });
         let categories_task = scope.spawn(|| cached_home_categories(&client, &session));
+        let history_task = scope.spawn(|| {
+            client.get_catalog_videos(&adult_hub_client::CatalogVideosQuery {
+                limit: Some(16),
+                sort: Some("last_watched"),
+                ..Default::default()
+            })
+        });
         let task_error = || adult_hub_client::AdultHubError::Api {
             status: 0,
             message: "home shelf worker panicked".into(),
@@ -171,8 +178,10 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             categories_task
                 .join()
                 .unwrap_or_else(|_| Err("category worker panicked".into())),
+            history_task.join().unwrap_or_else(|_| Err(task_error())),
         )
     });
+    let (latest_res, random_res, performer_res, categories_result, history_result) = home;
 
     let latest_items = match latest_res {
         Ok(resp) => resp.items.into_iter().map(TvItem::from).collect::<Vec<_>>(),
@@ -266,12 +275,15 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
     hydrate_missing_titles(&client, &mut resume, 12);
     resume.retain(|item| !has_unresolved_raw_title(item));
 
-    let mut history = local_store
-        .get_watch_history(16)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|json| serde_json::from_str::<TvItem>(&json).ok())
-        .collect::<Vec<_>>();
+    let mut history = match history_result {
+        Ok(page) => page.items.into_iter().map(TvItem::from).collect(),
+        Err(_) => local_store
+            .get_watch_history(16)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|json| serde_json::from_str::<TvItem>(&json).ok())
+            .collect::<Vec<_>>(),
+    };
     hydrate_missing_titles(&client, &mut history, 12);
     history.retain(|item| !has_unresolved_raw_title(item));
 

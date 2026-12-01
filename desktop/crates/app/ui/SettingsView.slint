@@ -670,6 +670,7 @@ export component SettingsView inherits Rectangle {
     callback clear-image-cache();
 
     callback clear-search-history();
+    in-out property <bool> handoff-enabled: false;
     callback clear-watch-history();
     callback clear-progress-history();
     callback panic-exit();
@@ -2122,6 +2123,21 @@ export component SettingsView inherits Rectangle {
 
                                 HorizontalLayout {
                                     spacing: 12px;
+                                    alignment: space-between;
+                                    Text {
+                                        text: "Receive playback from your account";
+                                        color: HubTheme.text-primary;
+                                        wrap: word-wrap;
+                                    }
+                                    SettingsToggle {
+                                        checked: root.handoff-enabled;
+                                        accessible-name: "Receive playback from your account";
+                                        toggled => { root.handoff-enabled = !root.handoff-enabled; }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
 
                                     SettingsButton {
                                         text: "Clear Search History";
@@ -2136,12 +2152,12 @@ export component SettingsView inherits Rectangle {
                                     }
 
                                     SettingsButton {
-                                        text: "Clear Watch History";
+                                        text: "Clear Local Watch History";
                                         custom-height: 40px;
                                         horizontal-stretch: 1;
                                         clicked => {
                                             root.confirm-dialog-action = "watch";
-                                            root.confirm-dialog-title = "Clear Watch History";
+                                            root.confirm-dialog-title = "Clear Local Watch History";
                                             root.confirm-dialog-message = "Clear the local watch history records?";
                                             root.confirm-dialog-visible = true;
                                         }

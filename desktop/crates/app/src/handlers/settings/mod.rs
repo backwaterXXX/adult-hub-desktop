@@ -1,5 +1,4 @@
 use crate::MainWindow;
-use crate::catalog::set_catalog;
 use crate::context::AppContext;
 use slint::ComponentHandle;
 use std::rc::Rc;
@@ -44,7 +43,6 @@ pub fn install_stage4_handlers(ui: &MainWindow, ctx: &AppContext) {
 /// The three "clear history" resets.
 fn install_settings_history_handlers(ui: &MainWindow, ctx: &AppContext) {
     let local_store = ctx.local_store.clone();
-    let cached_catalog = ctx.catalog.cached_catalog.clone();
 
     // Clear Search History
     {
@@ -93,7 +91,6 @@ fn install_settings_history_handlers(ui: &MainWindow, ctx: &AppContext) {
     {
         let weak = ui.as_weak();
         let local_store = local_store.clone();
-        let cached_catalog = cached_catalog.clone();
         ui.on_clear_watch_history(move || {
             let Some(ui) = weak.upgrade() else { return };
             if let Err(error) = local_store.clear_played_history() {
@@ -101,16 +98,11 @@ fn install_settings_history_handlers(ui: &MainWindow, ctx: &AppContext) {
                 ui.set_status_color(slint::Color::from_rgb_u8(244, 67, 54));
                 return;
             }
-            ui.set_status("Watch history cleared".into());
+            ui.set_status("Local watch history cleared".into());
             ui.set_status_color(slint::Color::from_rgb_u8(140, 200, 160));
-            if ui.get_last_content_screen() == "home" {
-                ui.invoke_refresh_home();
-            } else if ui.get_active_category() == "Watch History" {
-                set_catalog(&ui, Vec::new());
-                cached_catalog
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
+            if ui.get_last_content_screen() == "home" || ui.get_active_category() == "Watch History"
+            {
+                refresh_content_after_filter_change(&ui);
             }
         });
     }
