@@ -65,171 +65,171 @@ pub(super) fn make_category_filter_handler(
     let catalog_views = deps.catalog_views.clone();
     let catalog_filters = deps.catalog_filters.clone();
     let ctx = deps.ctx.clone();
-    let filter_category =
-        move |ui: MainWindow, cat: slint::SharedString, save_current_view: bool| {
-            let normalized = legacy_catalog_category(cat.as_str()).to_string();
-            if normalized != cat.as_str() {
-                ui.set_active_category(normalized.clone().into());
-            }
-            let cat = slint::SharedString::from(normalized);
-            if cat != "Latest" {
-                ui.set_catalog_category_drilldown(false);
-            } else if !ui.get_catalog_category_drilldown() {
-                ui.set_catalog_genre_query("".into());
-                if let Ok(mut map) = catalog_filters.lock() {
-                    if let Some(f) = map.get_mut("Latest") {
-                        f.genre.clear();
-                    }
+    let filter_category = move |ui: MainWindow,
+                                cat: slint::SharedString,
+                                save_current_view: bool| {
+        let normalized = legacy_catalog_category(cat.as_str()).to_string();
+        if normalized != cat.as_str() {
+            ui.set_active_category(normalized.clone().into());
+        }
+        let cat = slint::SharedString::from(normalized);
+        if cat != "Latest" {
+            ui.set_catalog_category_drilldown(false);
+        } else if !ui.get_catalog_category_drilldown() {
+            ui.set_catalog_genre_query("".into());
+            if let Ok(mut map) = catalog_filters.lock() {
+                if let Some(f) = map.get_mut("Latest") {
+                    f.genre.clear();
                 }
             }
-            let restoring_random =
-                cat == "Random" && ctx.nav.is_navigating_back.load(Ordering::SeqCst);
-            let is_reclick_refresh = is_category_reclick_refresh(
-                &cat,
-                &ui.get_active_screen(),
-                &ui.get_active_category(),
-                ui.get_catalog_category_drilldown(),
-                &ui.get_search_query(),
-                restoring_random,
-            );
-            if is_reclick_refresh {
-                catalog_views
-                    .borrow_mut()
-                    .retain(|k, _| !k.starts_with(cat.as_str()));
-            } else if save_current_view && !restoring_random {
-                save_catalog_view(&ui, &catalog_paging, &cached_catalog, &catalog_views);
+        }
+        let restoring_random = cat == "Random" && ctx.nav.is_navigating_back.load(Ordering::SeqCst);
+        let is_reclick_refresh = is_category_reclick_refresh(
+            &cat,
+            &ui.get_active_screen(),
+            &ui.get_active_category(),
+            ui.get_catalog_category_drilldown(),
+            &ui.get_search_query(),
+            restoring_random,
+        );
+        if is_reclick_refresh {
+            catalog_views
+                .borrow_mut()
+                .retain(|k, _| !k.starts_with(cat.as_str()));
+        } else if save_current_view && !restoring_random {
+            save_catalog_view(&ui, &catalog_paging, &cached_catalog, &catalog_views);
+        }
+        performer_search_generation.fetch_add(1, Ordering::SeqCst);
+        search_debounce_generation.fetch_add(1, Ordering::SeqCst);
+        // Any (re)build starts without the previous failure banner: it is
+        // set again below only when this request fails.
+        ui.set_catalog_page_error("".into());
+        if cat == "Channels" {
+            catalog_generation.fetch_add(1, Ordering::SeqCst);
+            ui.set_active_screen("channels".into());
+            let current_cat = ui.get_active_channel_category();
+            if !current_cat.is_empty() {
+                ui.invoke_select_channel_category(current_cat);
+            } else if let Ok(Some(saved)) = local_store.get_selected_channel() {
+                ui.invoke_select_channel_category(saved.into());
+            } else {
+                ui.invoke_refresh_channel_categories();
             }
-            performer_search_generation.fetch_add(1, Ordering::SeqCst);
-            search_debounce_generation.fetch_add(1, Ordering::SeqCst);
-            // Any (re)build starts without the previous failure banner: it is
-            // set again below only when this request fails.
-            ui.set_catalog_page_error("".into());
-            if cat == "Channels" {
-                catalog_generation.fetch_add(1, Ordering::SeqCst);
-                ui.set_active_screen("channels".into());
-                let current_cat = ui.get_active_channel_category();
-                if !current_cat.is_empty() {
-                    ui.invoke_select_channel_category(current_cat);
-                } else if let Ok(Some(saved)) = local_store.get_selected_channel() {
-                    ui.invoke_select_channel_category(saved.into());
-                } else {
-                    ui.invoke_refresh_channel_categories();
-                }
-                return;
+            return;
+        }
+        let performer_letter = ui.get_performer_letter().to_string();
+        let performers_photo_only = ui.get_performers_photo_only();
+        let query = category_query(
+            &cat,
+            ui.get_catalog_category_drilldown(),
+            &ui.get_performer_search_query(),
+            &ui.get_search_applied_query(),
+        );
+        ui.set_search_applied_query(query.clone().into());
+        let search_context = active_search_context(&ui);
+        let trimmed_q = query.trim();
+        if !trimmed_q.is_empty() {
+            let _ = local_store.add_search_query_context(&search_context, trimmed_q);
+        }
+        refresh_recent_searches_for_context(&ui, &local_store);
+        let cat = cat.to_string();
+        let mut filters = get_category_filters(&catalog_filters, &cat);
+        if cat == "Performers" {
+            filters.performer_letter = performer_letter.clone();
+            filters.performer_photo_only = performers_photo_only;
+            set_category_filters(&catalog_filters, &cat, filters.clone());
+        }
+        // The map is the single source of truth for every tab; persist it
+        // whenever a view is (re)built so the next launch restores it.
+        if let Ok(guard) = catalog_filters.lock() {
+            save_catalog_filters(&local_store, &guard);
+        }
+        let library_id = local_store
+            .get_setting("selected_library_id")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let target_page = CatalogPageState {
+            category: cat.clone(),
+            query: query.clone(),
+            drilldown: cat == "Latest" && ui.get_catalog_category_drilldown(),
+            library_id: library_id.clone(),
+            filters: filters.clone(),
+            ..CatalogPageState::default()
+        };
+        if let Some((request_id, cards)) = restore_catalog_view(
+            &ui,
+            &catalog_view_key(&target_page),
+            &catalog_paging,
+            &cached_catalog,
+            &catalog_views,
+            &catalog_generation,
+            &search_debounce_generation,
+        ) {
+            if let Some(session) = credential_store.get().ok().flatten() {
+                refresh_catalog_thumbnails_async(
+                    ui.as_weak(),
+                    cards,
+                    session.access_token,
+                    cached_catalog.clone(),
+                    Some((catalog_generation.clone(), request_id)),
+                );
             }
-            let performer_letter = ui.get_performer_letter().to_string();
-            let performers_photo_only = ui.get_performers_photo_only();
-            let query = category_query(
-                &cat,
-                ui.get_catalog_category_drilldown(),
-                &ui.get_performer_search_query(),
-                &ui.get_search_applied_query(),
-            );
-            ui.set_search_applied_query(query.clone().into());
-            let search_context = active_search_context(&ui);
-            let trimmed_q = query.trim();
-            if !trimmed_q.is_empty() {
-                let _ = local_store.add_search_query_context(&search_context, trimmed_q);
-            }
-            refresh_recent_searches_for_context(&ui, &local_store);
-            let cat = cat.to_string();
-            let mut filters = get_category_filters(&catalog_filters, &cat);
-            if cat == "Performers" {
-                filters.performer_letter = performer_letter.clone();
-                filters.performer_photo_only = performers_photo_only;
-                set_category_filters(&catalog_filters, &cat, filters.clone());
-            }
-            // The map is the single source of truth for every tab; persist it
-            // whenever a view is (re)built so the next launch restores it.
-            if let Ok(guard) = catalog_filters.lock() {
-                save_catalog_filters(&local_store, &guard);
-            }
-            let library_id = local_store
-                .get_setting("selected_library_id")
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let target_page = CatalogPageState {
-                category: cat.clone(),
-                query: query.clone(),
-                drilldown: cat == "Latest" && ui.get_catalog_category_drilldown(),
-                library_id: library_id.clone(),
-                filters: filters.clone(),
-                ..CatalogPageState::default()
-            };
-            if let Some((request_id, cards)) = restore_catalog_view(
-                &ui,
-                &catalog_view_key(&target_page),
-                &catalog_paging,
-                &cached_catalog,
-                &catalog_views,
-                &catalog_generation,
-                &search_debounce_generation,
-            ) {
-                if let Some(session) = credential_store.get().ok().flatten() {
-                    refresh_catalog_thumbnails_async(
-                        ui.as_weak(),
-                        cards,
-                        session.access_token,
-                        cached_catalog.clone(),
-                        Some((catalog_generation.clone(), request_id)),
+            return;
+        }
+        let request_id = catalog_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        ui.set_is_catalog_search_results(false);
+        ui.set_search_error_message("".into());
+        ui.set_search_results_filter("all".into());
+        ui.set_is_loading_catalog(true);
+        ui.set_is_loading_more(false);
+        ui.set_catalog_has_more(false);
+        ui.set_catalog_more_error("".into());
+        // The grid, its counter and the cached page are replaced only once
+        // the new page arrives: a failed first page must leave the previous
+        // tiles in place instead of wiping them.
+        ui.set_status(category_loading_message(&cat).into());
+        ui.set_status_color(slint::Color::from_rgb_u8(154, 160, 180));
+        let weak = ui.as_weak();
+        sync_catalog_filters_to_ui(&ui, &cat, &filters);
+        let request = CategoryPageRequest {
+            category: cat,
+            query,
+            filters,
+            performers_photo_only,
+            performer_letter,
+        };
+        let page_state = target_page;
+        // Clone per call: the worker consumes its own copies, which keeps the
+        // enclosing callback an `Fn` instead of `FnOnce`.
+        let ctx = ctx.clone();
+        let credential_store = credential_store.clone();
+        let local_store = local_store.clone();
+        let cached_catalog = cached_catalog.clone();
+        let catalog_paging = catalog_paging.clone();
+        let catalog_generation = catalog_generation.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let cat_label = request.category.clone();
+            let data = fetch_category_page(&ctx, &credential_store, &local_store, &request);
+            slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    apply_category_page(
+                        &ui,
+                        data,
+                        page_state,
+                        started,
+                        request_id,
+                        &catalog_generation,
+                        &catalog_paging,
+                        &cached_catalog,
+                        &cat_label,
                     );
                 }
-                return;
-            }
-            let request_id = catalog_generation.fetch_add(1, Ordering::SeqCst) + 1;
-            ui.set_is_catalog_search_results(false);
-            ui.set_search_error_message("".into());
-            ui.set_search_results_filter("all".into());
-            ui.set_is_loading_catalog(true);
-            ui.set_is_loading_more(false);
-            ui.set_catalog_has_more(false);
-            ui.set_catalog_more_error("".into());
-            // The grid, its counter and the cached page are replaced only once
-            // the new page arrives: a failed first page must leave the previous
-            // tiles in place instead of wiping them.
-            ui.set_status(category_loading_message(&cat).into());
-            ui.set_status_color(slint::Color::from_rgb_u8(154, 160, 180));
-            let weak = ui.as_weak();
-            sync_catalog_filters_to_ui(&ui, &cat, &filters);
-            let request = CategoryPageRequest {
-                category: cat,
-                query,
-                filters,
-                performers_photo_only,
-                performer_letter,
-            };
-            let page_state = target_page;
-            // Clone per call: the worker consumes its own copies, which keeps the
-            // enclosing callback an `Fn` instead of `FnOnce`.
-            let ctx = ctx.clone();
-            let credential_store = credential_store.clone();
-            let local_store = local_store.clone();
-            let cached_catalog = cached_catalog.clone();
-            let catalog_paging = catalog_paging.clone();
-            let catalog_generation = catalog_generation.clone();
-            std::thread::spawn(move || {
-                let started = std::time::Instant::now();
-                let cat_label = request.category.clone();
-                let data = fetch_category_page(&ctx, &credential_store, &local_store, &request);
-                slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = weak.upgrade() {
-                        apply_category_page(
-                            &ui,
-                            data,
-                            page_state,
-                            started,
-                            request_id,
-                            &catalog_generation,
-                            &catalog_paging,
-                            &cached_catalog,
-                            &cat_label,
-                        );
-                    }
-                })
-                .ok();
-            });
-        };
+            })
+            .ok();
+        });
+    };
     Rc::new(filter_category)
 }
 
