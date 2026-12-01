@@ -25,6 +25,10 @@ The backend issues an access token valid for **1 hour** and a refresh token for
   Name Z–A and Most videos. The dead Rating option is gone.
 - Quality chips SD / HD / HQ send the server-side `quality` parameter; the
   client never derives quality from file size.
+- The duration chips are a local filter: Short is under 15 minutes, Medium is
+  15–60 minutes and Long is over 60 minutes (`duration_bucket_accepts`). The
+  server exposes `min_duration`/`max_duration`, but the desktop does not send
+  them, so these boundaries live in the client.
 - Server-side category, tag, studio and performer matching is
   **case-insensitive**; the client sends the canonical value from the taxonomy.
 - **Continue Watching is removed.** Watch History is the only history surface;

@@ -731,8 +731,8 @@ fn duration_filter_buckets_known_runtimes() {
         ..catalog_item("medium", "25 min")
     };
     let long = TvItem {
-        runtime_ticks: runtime_minutes(55),
-        ..catalog_item("long", "55 min")
+        runtime_ticks: runtime_minutes(75),
+        ..catalog_item("long", "75 min")
     };
 
     let accepts = |duration: u8, item: &TvItem| {
@@ -759,8 +759,8 @@ fn catalog_page_applies_the_duration_bucket() {
             ..catalog_item("short", "10 min")
         },
         TvItem {
-            runtime_ticks: runtime_minutes(55),
-            ..catalog_item("long", "55 min")
+            runtime_ticks: runtime_minutes(75),
+            ..catalog_item("long", "75 min")
         },
         catalog_item("unknown", "No runtime"),
     ];
@@ -826,9 +826,9 @@ fn duration_bucket_rule_is_shared_and_fail_open() {
     assert!(duration_bucket_accepts(1, runtime_minutes(14)));
     assert!(!duration_bucket_accepts(1, runtime_minutes(15)));
     assert!(duration_bucket_accepts(2, runtime_minutes(15)));
-    assert!(duration_bucket_accepts(2, runtime_minutes(40)));
-    assert!(!duration_bucket_accepts(2, runtime_minutes(41)));
-    assert!(duration_bucket_accepts(3, runtime_minutes(41)));
+    assert!(duration_bucket_accepts(2, runtime_minutes(60)));
+    assert!(!duration_bucket_accepts(2, runtime_minutes(61)));
+    assert!(duration_bucket_accepts(3, runtime_minutes(61)));
     // A stale persisted value keeps the rows instead of hiding them.
     assert!(duration_bucket_accepts(9, runtime_minutes(5)));
 }

@@ -221,7 +221,7 @@ impl CatalogFilters {
 /// Bucket 0 keeps everything. Unknown or zero runtimes stay visible: the
 /// server does not always report a length, and failing closed hid those rows
 /// from every bucket, emptying the grid instead of filtering it. Otherwise
-/// 1 = under 15 minutes, 2 = 15-40 minutes, 3 = over 40 minutes; any other
+/// 1 = under 15 minutes, 2 = 15-60 minutes, 3 = over 60 minutes; any other
 /// value (a stale persisted filter) also keeps the row.
 pub(crate) fn duration_bucket_accepts(bucket: u8, runtime_ticks: Option<i64>) -> bool {
     if bucket == 0 {
@@ -236,8 +236,8 @@ pub(crate) fn duration_bucket_accepts(bucket: u8, runtime_ticks: Option<i64>) ->
     }
     match bucket {
         1 => (1..=14).contains(&minutes),
-        2 => (15..=40).contains(&minutes),
-        3 => minutes > 40,
+        2 => (15..=60).contains(&minutes),
+        3 => minutes > 60,
         _ => true,
     }
 }

@@ -159,7 +159,7 @@ mod tests {
         let v2 = TvItem {
             id: "2".into(),
             title: "Beta Long Movie".into(),
-            runtime_ticks: Some(60 * 60 * 10_000_000), // 60 mins -> long (>40)
+            runtime_ticks: Some(60 * 60 * 10_000_000), // 60 mins -> medium (15..=60)
             ..Default::default()
         };
         let v3 = TvItem {
