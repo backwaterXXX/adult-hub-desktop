@@ -6,9 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::manager::{CompletedDownloadItem, DownloadManager};
 use super::task::{DownloadStatus, DownloadTask, finalize_download};
-use super::{
-    RefreshSessionError, ffmpeg_hls_args, is_ffmpeg_available, refresh_adult_hub_session_if_current,
-};
+use super::{ffmpeg_hls_args, is_ffmpeg_available, refresh_adult_hub_session_if_current};
 
 /// Normalize container string or stream URL into a single valid file extension.
 /// Ensures that multi-format aliases like "mov,mp4,m4a,3gp,3g2,mj2" or "matroska,webm"
@@ -194,6 +192,7 @@ pub(super) struct ResolvedDownloadSource {
     pub(super) headers: Vec<(String, String)>,
     pub(super) is_local_file: bool,
     pub(super) identity: String,
+    pub(super) session: Option<adult_hub_storage::Session>,
 }
 
 /// Resolves the media URL and headers for a queued task, refreshing the token
@@ -208,6 +207,7 @@ pub(super) fn resolve_download_source(
     let mut download_headers = Vec::new();
     let mut is_local_file = false;
     let source_identity;
+    let mut download_session = None;
 
     if task.item_id == "sample" || task.item_id == "sample2" {
         let filename = if task.item_id == "sample2" {
@@ -242,22 +242,15 @@ pub(super) fn resolve_download_source(
 
         // Fetch playback descriptor, refreshing token if 401
         let mut descriptor_res = client.get_playback_descriptor(&task.item_id);
-        if let Err(ref err) = descriptor_res {
-            if err.is_unauthorized() {
-                match refresh_adult_hub_session_if_current(ctx, &active_session.access_token) {
-                    Ok(new_sess) => {
-                        active_session = new_sess;
-                        client.set_token(Some(active_session.access_token.clone()));
-                        descriptor_res = client.get_playback_descriptor(&task.item_id);
-                    }
-                    Err(RefreshSessionError::PersistenceFailed(msg)) => {
-                        return Err(format!(
-                            "Failed to persist refreshed session ({msg}). Please sign in again."
-                        ));
-                    }
-                    Err(_) => {}
-                }
-            }
+        if descriptor_res
+            .as_ref()
+            .err()
+            .is_some_and(|err| err.is_unauthorized())
+            && let Ok(new_session) = refresh_adult_hub_session_if_current(ctx, &active_session)
+        {
+            active_session = new_session;
+            client.set_token(Some(active_session.access_token.clone()));
+            descriptor_res = client.get_playback_descriptor(&task.item_id);
         }
 
         let descriptor = match descriptor_res {
@@ -322,12 +315,14 @@ pub(super) fn resolve_download_source(
             task.rendition_id.as_deref().unwrap_or("default"),
             stream_path
         );
+        download_session = Some(active_session);
     }
     Ok(ResolvedDownloadSource {
         url: download_url,
         headers: download_headers,
         is_local_file,
         identity: source_identity,
+        session: download_session,
     })
 }
 
@@ -349,6 +344,7 @@ pub(super) fn negotiate_stream(
     download_headers: &mut Vec<(String, String)>,
     mut resume_from: u64,
     download_started: Instant,
+    session: Option<&adult_hub_storage::Session>,
 ) -> Result<NegotiatedStream, String> {
     // A request that carries the account token may only follow redirects within
     // its own origin. reqwest does not strip custom credential headers on
@@ -398,33 +394,17 @@ pub(super) fn negotiate_stream(
         }
     };
 
-    // If 401 in Adult Hub mode, attempt token renewal and retry once
-    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        let failed_token = download_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-            .and_then(|(_, v)| {
-                v.strip_prefix("Bearer ")
-                    .or_else(|| v.strip_prefix("bearer "))
-            })
-            .unwrap_or("");
-        match refresh_adult_hub_session_if_current(ctx, failed_token) {
-            Ok(new_sess) => {
-                download_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
-                download_headers.push((
-                    "Authorization".to_string(),
-                    format!("Bearer {}", new_sess.access_token),
-                ));
-                if let Ok(retried) = send_stream_request(resume_from, download_headers) {
-                    response = retried;
-                }
-            }
-            Err(RefreshSessionError::PersistenceFailed(msg)) => {
-                return Err(format!(
-                    "Failed to persist refreshed session ({msg}). Please sign in again."
-                ));
-            }
-            Err(_) => {}
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        && let Some(session) = session
+        && let Ok(updated) = refresh_adult_hub_session_if_current(ctx, session)
+    {
+        download_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+        download_headers.push((
+            "Authorization".into(),
+            format!("Bearer {}", updated.access_token),
+        ));
+        if let Ok(retried) = send_stream_request(resume_from, download_headers) {
+            response = retried;
         }
     }
 

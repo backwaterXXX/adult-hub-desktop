@@ -196,7 +196,7 @@ pub(super) fn handle_event(
                     }
                 }
 
-                if is_transient_network_error(&error) {
+                if player.stream_credentials_changed() || is_transient_network_error(&error) {
                     let position = observed_position(player, ui).unwrap_or(0.0);
                     if schedule_automatic_retry(
                         ui,
@@ -308,6 +308,15 @@ pub(super) fn handle_event(
             } else {
                 recovery.retry_at = None;
                 recovery.retry_in_flight = false;
+                let seek_at = player.last_seek_time();
+                if seek_is_in_flight(seek_at, Instant::now())
+                    && seek_at
+                        .zip(player.last_load_time())
+                        .is_some_and(|(seek, load)| load >= seek)
+                {
+                    // Reopening with fresh credentials stops the outgoing mpv file.
+                    return;
+                }
                 // Software UI mode plays into mpv's own window; closing that
                 // window is a clean non-EOF stop the main UI cannot see any
                 // other way. Bring the application to the same consistent

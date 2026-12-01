@@ -51,6 +51,38 @@ impl CredentialStore {
         persist_platform_session(&self.session_file, &session)
     }
 
+    pub fn save_if_current(&self, expected_token: &str, updated: Session) -> Result<bool> {
+        let mut current = self
+            .in_memory
+            .write()
+            .map_err(|_| StorageError::Custom("lock error".into()))?;
+        if !current
+            .as_ref()
+            .is_some_and(|session| session.access_token == expected_token)
+        {
+            return Ok(false);
+        }
+        *current = Some(updated.clone());
+        persist_platform_session(&self.session_file, &updated)?;
+        Ok(true)
+    }
+
+    pub fn clear_if_current(&self, expected_token: &str) -> Result<bool> {
+        let mut current = self
+            .in_memory
+            .write()
+            .map_err(|_| StorageError::Custom("lock error".into()))?;
+        if !current
+            .as_ref()
+            .is_some_and(|session| session.access_token == expected_token)
+        {
+            return Ok(false);
+        }
+        *current = None;
+        clear_platform_session(&self.session_file)?;
+        Ok(true)
+    }
+
     pub fn get(&self) -> Result<Option<Session>> {
         let lock = self
             .in_memory

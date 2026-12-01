@@ -145,6 +145,30 @@ pub fn route_playback_headers(base_headers: &[String], required_headers: &[Strin
     stream_headers
 }
 
+/// A descriptor may finish resolving while the session's access token rotates.
+pub(super) fn use_current_stream_bearer(
+    ctx: &crate::context::AppContext,
+    owner: &adult_hub_storage::Session,
+    stream_url: &str,
+    headers: &mut [String],
+) {
+    let Some(current) = ctx.credential_store.get().ok().flatten() else {
+        return;
+    };
+    if crate::download::same_session_account(&current, owner)
+        && url::Url::parse(stream_url).is_ok_and(|url| {
+            url.path().contains("/api/v1/playback/stream/")
+                && url::Url::parse(&owner.server_url)
+                    .is_ok_and(|server| server.origin() == url.origin())
+        })
+        && let Some(auth) = headers
+            .iter_mut()
+            .find(|line| line.starts_with("Authorization: Bearer "))
+    {
+        *auth = format!("Authorization: Bearer {}", current.access_token);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

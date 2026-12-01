@@ -55,6 +55,7 @@ fn start_home_refresh(ui: &MainWindow, deps: &HomeRefreshDeps) {
         home_catalog,
         ctx_home: deps.ctx.clone(),
         random_unwatched_only,
+        retried: false,
     };
     std::thread::spawn(move || run_home_refresh_worker(job));
 }
@@ -67,6 +68,7 @@ struct HomeRefreshJob {
     home_catalog: Arc<Mutex<Vec<TvItem>>>,
     ctx_home: AppContext,
     random_unwatched_only: bool,
+    retried: bool,
 }
 
 /// Fetches every Home shelf, then publishes the assembled screen.
@@ -78,6 +80,7 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         home_catalog,
         ctx_home,
         random_unwatched_only,
+        retried,
     } = job;
 
     let Some(session) = credential_store.get().ok().flatten() else {
@@ -111,16 +114,12 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
     let client = match client_res {
         Ok(c) => c,
         Err(err) => {
-            let is_unauth = err.is_unauthorized();
             let msg = format!("Failed to initialize Adult Hub client: {err}");
             slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
                     ui.set_home_is_loading(false);
                     ui.set_home_error_message(msg.clone().into());
                     ui.set_home_latest_error(msg.into());
-                    if is_unauth {
-                        crate::playback::show_session_expired_prompt(&ui);
-                    }
                 }
             })
             .ok();
@@ -183,43 +182,54 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
     });
     let (latest_res, random_res, performer_res, categories_result, history_result) = home;
 
-    let latest_items = match latest_res {
-        Ok(resp) => resp.items.into_iter().map(TvItem::from).collect::<Vec<_>>(),
-        Err(err) => {
-            let is_unauth = err.is_unauthorized();
-            if is_unauth {
-                // Access tokens expire routinely; try the refresh
-                // token before forcing the user back to the login
-                // screen.
-                if crate::download::refresh_adult_hub_session_if_current(
-                    &ctx_home,
-                    &session.access_token,
-                )
-                .is_ok()
-                {
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = weak.upgrade() {
-                            ui.invoke_refresh_home();
+    let latest_items =
+        match latest_res {
+            Ok(resp) => resp.items.into_iter().map(TvItem::from).collect::<Vec<_>>(),
+            Err(err) => {
+                let mut is_unauth = false;
+                if err.is_unauthorized() && !retried {
+                    match crate::download::refresh_adult_hub_session_if_current(&ctx_home, &session)
+                    {
+                        Ok(_) => {
+                            run_home_refresh_worker(HomeRefreshJob {
+                                weak,
+                                credential_store,
+                                local_store,
+                                home_catalog,
+                                ctx_home,
+                                random_unwatched_only,
+                                retried: true,
+                            });
+                            return;
                         }
-                    });
-                    return;
-                }
-            }
-            let msg = format!("Failed to load latest videos: {err}");
-            slint::invoke_from_event_loop(move || {
-                if let Some(ui) = weak.upgrade() {
-                    ui.set_home_is_loading(false);
-                    ui.set_home_error_message(msg.clone().into());
-                    ui.set_home_latest_error(msg.into());
-                    if is_unauth {
-                        crate::playback::show_session_expired_prompt(&ui);
+                        Err(error) => {
+                            is_unauth =
+                                error.requires_sign_in()
+                                    && credential_store.get().ok().flatten().is_some_and(
+                                        |current| current.access_token == session.access_token,
+                                    );
+                        }
                     }
                 }
-            })
-            .ok();
-            return;
-        }
-    };
+                let msg = if err.is_unauthorized() && !is_unauth {
+                    "Could not renew the Adult Hub session. Check the connection and retry.".into()
+                } else {
+                    format!("Failed to load latest videos: {err}")
+                };
+                slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.set_home_is_loading(false);
+                        ui.set_home_error_message(msg.clone().into());
+                        ui.set_home_latest_error(msg.into());
+                        if is_unauth {
+                            crate::playback::show_session_expired_prompt(&ui);
+                        }
+                    }
+                })
+                .ok();
+                return;
+            }
+        };
 
     let (mut random_items, random_error) = match random_res {
         Ok(resp) => (

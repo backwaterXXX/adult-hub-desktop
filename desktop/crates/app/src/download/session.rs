@@ -1,6 +1,6 @@
-//! Keeping the saved Adult Hub session usable while downloads are queued.
-
 use super::start::safe_error_category;
+use adult_hub_client::{AdultHubClient, AdultHubError};
+use adult_hub_storage::Session;
 use std::sync::Mutex;
 
 static AH_TOKEN_REFRESH_MUTEX: Mutex<()> = Mutex::new(());
@@ -8,87 +8,104 @@ static AH_TOKEN_REFRESH_MUTEX: Mutex<()> = Mutex::new(());
 #[derive(Debug)]
 #[allow(dead_code)]
 pub(crate) enum RefreshSessionError {
-    NoSessionOrToken,
+    SessionChanged,
+    NoRefreshToken,
+    Rejected,
     ClientError(String),
     RefreshFailed(String),
-    PersistenceFailed(String),
 }
 
-/// Synchronously refreshes the Adult Hub session if the token has not already been refreshed
-/// by another task. Returns the active session on success.
+impl RefreshSessionError {
+    pub(crate) fn requires_sign_in(&self) -> bool {
+        matches!(self, Self::NoRefreshToken | Self::Rejected)
+    }
+}
+
+pub(crate) fn same_session_account(current: &Session, expected: &Session) -> bool {
+    current.server_url == expected.server_url
+        && current.user_id == expected.user_id
+        && current.username == expected.username
+}
+
+/// Serialize a refresh across workers so a single-use token cannot be replayed.
 pub(crate) fn refresh_adult_hub_session_if_current(
     ctx: &crate::context::AppContext,
-    failed_access_token: &str,
-) -> Result<adult_hub_storage::Session, RefreshSessionError> {
+    expected: &Session,
+) -> Result<Session, RefreshSessionError> {
     let _lock = AH_TOKEN_REFRESH_MUTEX
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    // Reread current session after acquiring lock (double-checked pattern)
-    let mut current_sess = ctx
+    let mut current = ctx
         .credential_store
         .get()
         .ok()
         .flatten()
-        .ok_or(RefreshSessionError::NoSessionOrToken)?;
-
-    // If another task already rotated the access token, adopt the new session
-    if current_sess.access_token != failed_access_token {
-        crate::log_debug(
-            "download: session token was already rotated by another task; reusing new token",
-        );
-        return Ok(current_sess);
+        .filter(|session| same_session_account(session, expected))
+        .ok_or(RefreshSessionError::SessionChanged)?;
+    if current.access_token != expected.access_token {
+        return Ok(current);
     }
 
-    let rt = current_sess
+    let refresh_token = current
         .refresh_token
-        .as_ref()
-        .ok_or(RefreshSessionError::NoSessionOrToken)?;
-    let hub_client = match adult_hub_client::AdultHubClient::new(&current_sess.server_url) {
-        Ok(c) => c,
-        Err(e) => {
-            crate::diagnostics::GLOBAL_LOG.w(
-                "Auth",
-                &format!("Cannot create client for token refresh: {e}"),
-            );
-            return Err(RefreshSessionError::ClientError(e.to_string()));
+        .as_deref()
+        .ok_or(RefreshSessionError::NoRefreshToken)?;
+    let client = AdultHubClient::new(&current.server_url)
+        .map_err(|err| RefreshSessionError::ClientError(safe_error_category(&err).into()))?;
+    let refreshed = client.refresh_token(refresh_token).map_err(|err| {
+        let category = safe_error_category(&err);
+        crate::diagnostics::GLOBAL_LOG.w(
+            "Auth",
+            &format!("Adult Hub token refresh failed: category={category}"),
+        );
+        if matches!(err, AdultHubError::Unauthorized { status: 401, .. }) {
+            RefreshSessionError::Rejected
+        } else {
+            RefreshSessionError::RefreshFailed(category.into())
         }
-    };
+    })?;
+    let previous = std::mem::replace(&mut current.access_token, refreshed.access_token);
+    current.refresh_token = Some(refreshed.refresh_token);
+    match ctx
+        .credential_store
+        .save_if_current(&previous, current.clone())
+    {
+        Ok(false) => return Err(RefreshSessionError::SessionChanged),
+        Err(_) => {
+            // The new token is active in memory even if writing the platform store failed.
+            crate::diagnostics::GLOBAL_LOG.w("Auth", "Could not persist the renewed session");
+        }
+        Ok(true) => {}
+    }
+    ctx.reporter.set_auth(
+        Some(current.server_url.clone()),
+        Some(current.access_token.clone()),
+    );
+    crate::thumbnails::set_resolver_auth_token(Some(&current.access_token));
+    ctx.phash_coord
+        .update_auth(&current.server_url, Some(&current.access_token));
 
-    match hub_client.refresh_token(rt) {
-        Ok(refreshed) => {
-            current_sess.access_token = refreshed.access_token.clone();
-            current_sess.refresh_token = Some(refreshed.refresh_token.clone());
-            if let Err(e) = ctx.credential_store.save(current_sess.clone()) {
-                crate::diagnostics::GLOBAL_LOG.e(
-                    "Auth",
-                    &format!("Failed to persist rotated credentials: {e}"),
-                );
-                return Err(RefreshSessionError::PersistenceFailed(format!(
-                    "Failed to save refreshed credentials: {e}"
-                )));
-            }
-            ctx.reporter.set_auth(
-                Some(current_sess.server_url.clone()),
-                Some(current_sess.access_token.clone()),
-            );
-            crate::thumbnails::set_resolver_auth_token(Some(&current_sess.access_token));
-            ctx.phash_coord
-                .update_auth(&current_sess.server_url, Some(&current_sess.access_token));
-            Ok(current_sess)
-        }
-        Err(e) => {
-            // Log refresh error category safely: no tokens
-            crate::diagnostics::GLOBAL_LOG.w(
-                "Auth",
-                &format!(
-                    "Adult Hub token refresh failed: category={}",
-                    safe_error_category(&e)
-                ),
-            );
-            Err(RefreshSessionError::RefreshFailed(
-                safe_error_category(&e).to_string(),
-            ))
-        }
+    if let Some(player) = &ctx.player {
+        player.rotate_stream_bearer(&previous, &current.access_token, |url| {
+            url::Url::parse(url).is_ok_and(|parsed| {
+                parsed.path().contains("/api/v1/playback/stream/")
+                    && client.resolve_stream_url(url).is_ok()
+            })
+        });
+    }
+    Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_definitive_refresh_failure_requires_sign_in() {
+        assert!(RefreshSessionError::NoRefreshToken.requires_sign_in());
+        assert!(RefreshSessionError::Rejected.requires_sign_in());
+        assert!(!RefreshSessionError::SessionChanged.requires_sign_in());
+        assert!(!RefreshSessionError::RefreshFailed("Http".into()).requires_sign_in());
+        assert!(!RefreshSessionError::RefreshFailed("Unauthorized".into()).requires_sign_in());
     }
 }

@@ -197,14 +197,32 @@ fn start(
                 server_progress = progress;
             }
 
-            let descriptor = match resolve_playback_descriptor(
-                &client,
-                &mut item,
-                &ctx_clone.local_store,
-            ) {
+            let mut descriptor =
+                resolve_playback_descriptor(&client, &mut item, &ctx_clone.local_store);
+            let mut refresh_rejected = false;
+            if descriptor
+                .as_ref()
+                .err()
+                .is_some_and(|err| err.is_unauthorized())
+            {
+                match crate::download::refresh_adult_hub_session_if_current(&ctx_clone, session) {
+                    Ok(updated) => {
+                        client.set_token(Some(updated.access_token));
+                        descriptor =
+                            resolve_playback_descriptor(&client, &mut item, &ctx_clone.local_store);
+                    }
+                    Err(error) => {
+                        refresh_rejected = error.requires_sign_in()
+                            && ctx_clone.credential_store.get().ok().flatten().is_some_and(
+                                |current| current.access_token == session.access_token,
+                            );
+                    }
+                }
+            }
+
+            let descriptor = match descriptor {
                 Ok(d) => d,
                 Err(err) => {
-                    let is_unauth = err.is_unauthorized();
                     let not_found = matches!(&err, adult_hub_client::AdultHubError::NotFound(_));
                     let failed_item_id = item.id.clone();
                     let safe_err = format_safe_adult_hub_error(&err);
@@ -223,7 +241,7 @@ fn start(
                             ui.set_is_changing_quality(false);
                             ui.set_is_switching_movie(false);
                             show_error(&ui, msg.clone());
-                            if is_unauth {
+                            if refresh_rejected {
                                 show_session_expired_prompt(&ui);
                             } else if not_found {
                                 ui.set_toast_remove_item_id(failed_item_id.into());
@@ -411,6 +429,15 @@ fn start(
                 crate::log_debug(&format!(
                     "playback req={request_id}: handing file to mpv, resume_pos={start_pos_secs:.1}s"
                 ));
+                let mut stream_headers = stream_headers;
+                if let Some(session) = session.as_ref() {
+                    super::descriptor::use_current_stream_bearer(
+                        &ctx_clone,
+                        session,
+                        &stream_url,
+                        &mut stream_headers,
+                    );
+                }
                 if let Err(e) = player.load_with_start(&path, &stream_headers, start_pos_opt) {
                     // mpv never accepted the file: drop the optimistic
                     // playback flags but keep the item so the error screen's

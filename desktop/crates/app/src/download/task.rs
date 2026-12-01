@@ -175,6 +175,7 @@ pub(super) fn run_download_task(
         &mut download_headers,
         existing_bytes,
         download_started,
+        source.session.as_ref(),
     ) {
         Ok(negotiated) => negotiated,
         Err(message) => {

@@ -464,6 +464,7 @@ pub(super) fn restore_saved_session(
             let local_store = local_store.clone();
             let server_url = session.server_url.clone();
             let access_token = session.access_token.clone();
+            let expected = session.clone();
             let ctx_refresh = ctx.clone();
             std::thread::spawn(move || {
                 let check = adult_hub_client::AdultHubClient::new(&server_url)
@@ -484,7 +485,7 @@ pub(super) fn restore_saved_session(
                         // out; a transient failure keeps the session.
                         match crate::download::refresh_adult_hub_session_if_current(
                             &ctx_refresh,
-                            &access_token,
+                            &expected,
                         ) {
                             Ok(_) => {
                                 let _ = slint::invoke_from_event_loop(move || {
@@ -494,7 +495,7 @@ pub(super) fn restore_saved_session(
                                 });
                                 return;
                             }
-                            Err(error) if refresh_failure_signs_out(&error) => {}
+                            Err(error) if error.requires_sign_in() => {}
                             Err(error) => {
                                 crate::log_debug(&format!(
                                     "auth: startup refresh kept the saved session: {error:?}"
@@ -505,7 +506,12 @@ pub(super) fn restore_saved_session(
                     }
                     SavedSessionAction::SignOut => {}
                 }
-                let _ = credential_store.clear();
+                if !credential_store
+                    .clear_if_current(&access_token)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 let _ = local_store.clear_session();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = weak.upgrade() {
@@ -753,20 +759,6 @@ enum SavedSessionAction {
     SignOut,
 }
 
-/// A failed refresh only signs the user out when the server definitively
-/// rejected the refresh token. Timeouts, connection errors, rate limits and
-/// persistence hiccups must keep the saved session for the next attempt.
-fn refresh_failure_signs_out(err: &crate::download::RefreshSessionError) -> bool {
-    use crate::download::RefreshSessionError;
-    match err {
-        RefreshSessionError::NoSessionOrToken => true,
-        RefreshSessionError::RefreshFailed(category) => {
-            matches!(category.as_str(), "Unauthorized" | "NotFound")
-        }
-        RefreshSessionError::ClientError(_) | RefreshSessionError::PersistenceFailed(_) => false,
-    }
-}
-
 fn saved_session_action<T>(
     check: &Result<T, adult_hub_client::AdultHubError>,
 ) -> SavedSessionAction {
@@ -817,33 +809,6 @@ fn activate_session(
 mod tests {
     use super::*;
     use adult_hub_client::AdultHubError;
-
-    #[test]
-    fn only_definitive_refresh_rejections_sign_out() {
-        use crate::download::RefreshSessionError;
-
-        assert!(refresh_failure_signs_out(
-            &RefreshSessionError::NoSessionOrToken
-        ));
-        assert!(refresh_failure_signs_out(
-            &RefreshSessionError::RefreshFailed("Unauthorized".into())
-        ));
-        assert!(refresh_failure_signs_out(
-            &RefreshSessionError::RefreshFailed("NotFound".into())
-        ));
-        assert!(!refresh_failure_signs_out(
-            &RefreshSessionError::RefreshFailed("Io".into())
-        ));
-        assert!(!refresh_failure_signs_out(
-            &RefreshSessionError::RefreshFailed("Api".into())
-        ));
-        assert!(!refresh_failure_signs_out(
-            &RefreshSessionError::ClientError("x".into())
-        ));
-        assert!(!refresh_failure_signs_out(
-            &RefreshSessionError::PersistenceFailed("x".into())
-        ));
-    }
 
     #[test]
     fn startup_session_decisions_keep_transient_failures_signed_in() {

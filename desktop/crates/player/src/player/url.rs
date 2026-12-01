@@ -30,6 +30,23 @@ pub struct LoadRequest {
     pub url: String,
     pub headers: Vec<String>,
     pub start_position: Option<f64>,
+    pub(super) credentials_changed: bool,
+}
+
+impl LoadRequest {
+    pub(super) fn replace_bearer(&mut self, previous: &str, updated: &str) -> bool {
+        let Some(header) = self.headers.iter_mut().find(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("authorization")
+                    && value.trim().strip_prefix("Bearer ") == Some(previous)
+            })
+        }) else {
+            return false;
+        };
+        *header = format!("Authorization: Bearer {updated}");
+        self.credentials_changed = true;
+        true
+    }
 }
 
 pub fn parse_header(value: &str) -> Result<String> {
@@ -40,4 +57,29 @@ pub fn parse_header(value: &str) -> Result<String> {
         )));
     }
     Ok(value.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaces_only_the_matching_stream_bearer_for_the_next_range_open() {
+        let mut request = LoadRequest {
+            headers: vec![
+                "authorization: Bearer before".into(),
+                "X-Test: before".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(!request.replace_bearer("different", "after"));
+        assert!(!request.credentials_changed);
+        assert!(request.replace_bearer("before", "after"));
+        assert!(request.credentials_changed);
+        assert_eq!(
+            request.headers,
+            ["Authorization: Bearer after", "X-Test: before"]
+        );
+        assert!(!request.replace_bearer("before", "older"));
+    }
 }

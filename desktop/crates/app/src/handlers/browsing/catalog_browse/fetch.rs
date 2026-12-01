@@ -103,27 +103,37 @@ pub(super) fn fetch_category_page(
                 request.filters.clone(),
                 performers_photo_only,
             );
-            // The access token lives 15 minutes. Refresh it once and retry
-            // before showing the login modal.
             if result
                 .as_ref()
                 .err()
                 .is_some_and(CatalogError::is_unauthorized)
-                && crate::download::refresh_adult_hub_session_if_current(ctx, &session.access_token)
-                    .is_ok()
-                && let Some(updated) = credential_store.get().ok().flatten()
             {
-                session = updated;
-                image_auth = Some((session.server_url.clone(), session.access_token.clone()));
-                result = get_catalog_page_with_empty_page_fetch(
-                    &session,
-                    local_store,
-                    cat,
-                    query,
-                    0,
-                    request.filters.clone(),
-                    performers_photo_only,
-                );
+                match crate::download::refresh_adult_hub_session_if_current(ctx, &session) {
+                    Ok(updated) => {
+                        session = updated;
+                        image_auth =
+                            Some((session.server_url.clone(), session.access_token.clone()));
+                        result = get_catalog_page_with_empty_page_fetch(
+                            &session,
+                            local_store,
+                            cat,
+                            query,
+                            0,
+                            request.filters.clone(),
+                            performers_photo_only,
+                        );
+                    }
+                    Err(error) => {
+                        is_unauth = error.requires_sign_in()
+                            && credential_store
+                                .get()
+                                .ok()
+                                .flatten()
+                                .is_some_and(|current| {
+                                    current.access_token == session.access_token
+                                });
+                    }
+                }
             }
             match result {
                 Ok(page) => (
@@ -134,8 +144,12 @@ pub(super) fn fetch_category_page(
                     page.supplemental_total,
                 ),
                 Err(error) => {
-                    is_unauth = error.is_unauthorized();
-                    error_message = Some(error.to_string());
+                    error_message = Some(if error.is_unauthorized() && !is_unauth {
+                        "Could not renew the Adult Hub session. Check the connection and retry."
+                            .into()
+                    } else {
+                        error.to_string()
+                    });
                     (Vec::new(), 0, 0, false, 0)
                 }
             }

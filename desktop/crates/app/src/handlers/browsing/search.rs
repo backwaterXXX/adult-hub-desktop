@@ -141,6 +141,7 @@ fn start_catalog_search(ui: &MainWindow, deps: &SearchHandlerDeps, raw_query: St
     set_search_sections(ui, &[]);
 
     let job = CatalogSearchJob {
+        ctx: deps.ctx.clone(),
         weak: ui.as_weak(),
         resolver,
         credential_store,
@@ -160,6 +161,7 @@ fn start_catalog_search(ui: &MainWindow, deps: &SearchHandlerDeps, raw_query: St
 
 /// One catalog search, owned by the thread that runs it.
 struct CatalogSearchJob {
+    ctx: AppContext,
     weak: slint::Weak<MainWindow>,
     resolver: Arc<adult_hub_client::ResolverClient>,
     credential_store: Arc<adult_hub_storage::CredentialStore>,
@@ -179,6 +181,7 @@ struct CatalogSearchJob {
 /// and stage B (resolver channels), publishing each stage as it lands.
 fn run_catalog_search_worker(job: CatalogSearchJob) {
     let CatalogSearchJob {
+        ctx,
         weak,
         resolver,
         credential_store,
@@ -212,7 +215,7 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
     // Two-stage publish: the first call renders the movie page as
     // soon as stage A lands; the second re-renders once the slower
     // performer/studio/tag/channel sources have appended.
-    let publish_deps = SearchPublishDeps {
+    let mut publish_deps = SearchPublishDeps {
         weak: weak.clone(),
         query: query.clone(),
         local_store: local_store.clone(),
@@ -278,7 +281,30 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
         }
     };
 
-    let stage_a_res = get_search_movies_page_at(&client, &query_str, &filters, 0);
+    let mut stage_a_res = get_search_movies_page_at(&client, &query_str, &filters, 0);
+    let mut refresh_rejected = false;
+    if stage_a_res
+        .as_ref()
+        .err()
+        .is_some_and(CatalogError::is_unauthorized)
+    {
+        match crate::download::refresh_adult_hub_session_if_current(&ctx, &session) {
+            Ok(updated) => {
+                client.set_token(Some(updated.access_token.clone()));
+                publish_deps.token_for_refresh = Some(updated.access_token);
+                stage_a_res = get_search_movies_page_at(&client, &query_str, &filters, 0);
+            }
+            Err(error) => {
+                refresh_rejected = error.requires_sign_in()
+                    && ctx
+                        .credential_store
+                        .get()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|current| current.access_token == session.access_token);
+            }
+        }
+    }
     let supplements = fetch_search_supplements(&client, &query_str);
     let people_opt = supplements.people;
     let studio_opt = supplements.studios;
@@ -292,7 +318,7 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
     let movie_page = match stage_a_res {
         Ok(page) => page,
         Err(error) => {
-            let failure = stage_a_failure(&error);
+            let failure = stage_a_failure(refresh_rejected);
             if failure.session_expired {
                 publish_search_page(
                     &publish_deps,
@@ -408,15 +434,14 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
     }
 }
 
-/// What a failed stage A tells the user. A 401 is terminal for the session;
-/// every other failure keeps the page and must not lose its message.
+/// Only a definitive refresh rejection asks the user to sign in again.
 pub(super) struct StageAFailure {
     pub(super) message: String,
     pub(super) session_expired: bool,
 }
 
-pub(super) fn stage_a_failure(error: &CatalogError) -> StageAFailure {
-    if error.is_unauthorized() {
+pub(super) fn stage_a_failure(refresh_rejected: bool) -> StageAFailure {
+    if refresh_rejected {
         StageAFailure {
             message: "Your Adult Hub session expired. Sign in again and retry.".into(),
             session_expired: true,
@@ -867,12 +892,12 @@ mod tests {
     }
 
     #[test]
-    fn stage_a_failure_marks_only_a_401_as_an_expired_session() {
-        let expired = stage_a_failure(&CatalogError::Unauthorized);
+    fn stage_a_failure_marks_only_a_refresh_rejection_as_an_expired_session() {
+        let expired = stage_a_failure(true);
         assert!(expired.session_expired);
         assert!(expired.message.contains("session expired"));
 
-        let offline = stage_a_failure(&CatalogError::Api("HTTP 500".into()));
+        let offline = stage_a_failure(false);
         assert!(!offline.session_expired);
         assert!(offline.message.starts_with("Could not reach Adult Hub"));
     }

@@ -382,10 +382,7 @@ pub(crate) fn install_session_keepalive(ui: &MainWindow, ctx: &AppContext) -> Rc
                 let Some(session) = ctx.credential_store.get().ok().flatten() else {
                     return;
                 };
-                match crate::download::refresh_adult_hub_session_if_current(
-                    &ctx,
-                    &session.access_token,
-                ) {
+                match crate::download::refresh_adult_hub_session_if_current(&ctx, &session) {
                     Ok(_) => crate::log_debug("auth: periodic token refresh ok"),
                     Err(error) => crate::log_debug(&format!(
                         "auth: periodic refresh kept the saved session: {error:?}"

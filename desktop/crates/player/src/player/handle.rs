@@ -211,12 +211,14 @@ impl Player {
             url: url.to_owned(),
             headers: headers.to_vec(),
             start_position,
+            credentials_changed: false,
         };
-        self.issue_load(&request)?;
-        *self
+        let mut last = self
             .last_load
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.issue_load(&request)?;
+        *last = Some(request);
         self.load_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -225,18 +227,70 @@ impl Player {
         self.load_generation.load(Ordering::SeqCst)
     }
 
-    /// Reload the current source with its original headers, resuming at the
-    /// supplied position. This deliberately does not replace the remembered
-    /// source request, so repeated retries keep the same URL and credentials.
-    pub fn retry_current_at(&self, position_seconds: f64) -> Result<()> {
-        let mut request = self
+    /// Update the remembered headers only for the authorized source and token.
+    pub fn rotate_stream_bearer(
+        &self,
+        previous: &str,
+        updated: &str,
+        allows_url: impl FnOnce(&str) -> bool,
+    ) {
+        let mut last = self
             .last_load
             .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(request) = last.as_mut()
+            && allows_url(&request.url)
+        {
+            request.replace_bearer(previous, updated);
+        }
+    }
+
+    pub fn stream_credentials_changed(&self) -> bool {
+        self.last_load
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .is_some_and(|request| request.credentials_changed)
+    }
+
+    /// Reopen the current media with its latest headers at a known position.
+    pub fn retry_current_at(&self, position_seconds: f64) -> Result<()> {
+        let mut last = self
+            .last_load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let source = last
+            .as_mut()
             .ok_or_else(|| PlayerError::InvalidArgument("no media source to retry".into()))?;
-        request.start_position = Some(position_seconds.max(0.0));
-        self.issue_load(&request)
+        self.reopen_at(source, position_seconds)
+    }
+
+    fn reopen_at(&self, source: &mut LoadRequest, position: f64) -> Result<()> {
+        let mut request = source.clone();
+        let limit = self
+            .duration()
+            .filter(|duration| *duration > 0.0)
+            .unwrap_or(f64::MAX);
+        request.start_position = Some(position.clamp(0.0, limit));
+        self.issue_load(&request)?;
+        source.credentials_changed = false;
+        Ok(())
+    }
+
+    fn reopen_with_rotated_credentials(&self, position: f64) -> Result<bool> {
+        let mut last = self
+            .last_load
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(source) = last.as_mut().filter(|request| request.credentials_changed) else {
+            return Ok(false);
+        };
+        let was_paused = self.is_paused();
+        self.reopen_at(source, position)?;
+        if was_paused {
+            self.set_pause(true)?;
+        }
+        Ok(true)
     }
 
     pub fn is_mpv_at_least_0_38(&self) -> bool {
@@ -280,14 +334,10 @@ impl Player {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = self.set_buffer_profile(active_prof);
-        if !request.headers.is_empty() {
-            if let Err(e) =
-                self.set_property_string("http-header-fields", &request.headers.join(","))
-            {
-                return Err(PlayerError::Mpv(format!(
-                    "operation: set http headers, stage: mpv_set_property_string, detail: {e}"
-                )));
-            }
+        if let Err(e) = self.set_property_string("http-header-fields", &request.headers.join(",")) {
+            return Err(PlayerError::Mpv(format!(
+                "operation: set http headers, stage: mpv_set_property_string, detail: {e}"
+            )));
         }
         let _ = self.set_pause(false);
         if let Some(seconds) = request.start_position {
@@ -353,6 +403,9 @@ impl Player {
             .last_seek
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        if self.reopen_with_rotated_credentials(seconds)? {
+            return Ok(());
+        }
         self.set_property_string("time-pos", &format!("{seconds:.3}"))
     }
 
@@ -361,6 +414,10 @@ impl Player {
             .last_seek
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        let target = self.position().unwrap_or(0.0) + seconds;
+        if self.reopen_with_rotated_credentials(target)? {
+            return Ok(());
+        }
         self.command(&["seek", &format!("{seconds:.3}"), "relative"])
     }
 

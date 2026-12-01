@@ -19,7 +19,7 @@ pub(crate) use paths::sanitize_filename;
 pub(crate) use paths::{build_suggested_filename, resolve_unique_path};
 pub(crate) use progress::{format_download_bytes, format_download_eta, format_download_speed};
 pub(crate) use save_dialog::prompt_save_file_destination;
-pub(crate) use session::{RefreshSessionError, refresh_adult_hub_session_if_current};
+pub(crate) use session::{refresh_adult_hub_session_if_current, same_session_account};
 #[cfg(test)]
 pub(crate) use start::safe_error_category;
 pub(crate) use start::{start_item_download, start_item_download_with_rendition};
