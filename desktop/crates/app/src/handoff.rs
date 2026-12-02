@@ -13,6 +13,7 @@ struct Pending {
     id: String,
     playback_request: u64,
     deadline: Instant,
+    result: Option<bool>,
 }
 
 pub(crate) fn install(ui: &MainWindow, ctx: &AppContext) -> Rc<slint::Timer> {
@@ -77,6 +78,9 @@ pub(crate) fn install(ui: &MainWindow, ctx: &AppContext) -> Rc<slint::Timer> {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let result = slot.as_ref().and_then(|command| {
+                    if let Some(result) = command.result {
+                        return Some(result);
+                    }
                     let current = ctx
                         .session_ctrl
                         .is_request_current(command.playback_request);
@@ -93,7 +97,16 @@ pub(crate) fn install(ui: &MainWindow, ctx: &AppContext) -> Rc<slint::Timer> {
                         None
                     }
                 });
-                result.and_then(|started| slot.take().map(|command| (command.id, started)))
+                if let (Some(started), Some(command)) = (result, slot.as_mut()) {
+                    command.result = Some(started);
+                    Some((
+                        command.id.clone(),
+                        started,
+                        command.deadline + Duration::from_secs(8),
+                    ))
+                } else {
+                    None
+                }
             };
 
             if enabled
@@ -105,7 +118,7 @@ pub(crate) fn install(ui: &MainWindow, ctx: &AppContext) -> Rc<slint::Timer> {
                 return;
             }
             last_poll.set(enabled.then(Instant::now));
-            if !enabled {
+            if !enabled && ack.is_none() {
                 enabled_owner.replace(None);
             }
             in_flight.store(true, Ordering::Release);
@@ -120,12 +133,22 @@ pub(crate) fn install(ui: &MainWindow, ctx: &AppContext) -> Rc<slint::Timer> {
                     let client = AdultHubClient::new(&session.server_url)
                         .map_err(|_| ())?
                         .with_token(&session.access_token);
+                    if let Some((id, started, expires)) = ack {
+                        if client.set_handoff_status(&id, started).is_err()
+                            && Instant::now() < expires
+                        {
+                            return Err(());
+                        }
+                        let mut slot = pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if slot.as_ref().is_some_and(|command| command.id == id) {
+                            slot.take();
+                        }
+                    }
                     if !enabled {
                         let _ = client.stop_receiving_playback();
                         return Ok(());
-                    }
-                    if let Some((id, started)) = ack {
-                        let _ = client.set_handoff_status(&id, started);
                     }
                     let Some(command) = client.receive_playback(&name, busy).map_err(|_| ())?
                     else {
@@ -170,6 +193,7 @@ pub(crate) fn install(ui: &MainWindow, ctx: &AppContext) -> Rc<slint::Timer> {
                             id: command.id,
                             playback_request: ctx.session_ctrl.current_request_id(),
                             deadline,
+                            result: None,
                         });
                     })
                     .map_err(|_| ())

@@ -350,6 +350,18 @@ pub(super) fn run_download_task(
     }
     drop(out_file);
 
+    if let Some(total) = current_source_total {
+        if downloaded_accum != total {
+            *task
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = DownloadStatus::Error(
+                format!("Incomplete download: {downloaded_accum} of {total} bytes"),
+            );
+            manager.advance_queue_if_idle(ctx);
+            return;
+        }
+    }
     finish_download(ctx, &task, &manager, download_started);
 }
 
@@ -448,9 +460,20 @@ pub(super) fn finalize_download(
 
     if let Err(e) = std::fs::rename(temp_path, &final_dest) {
         // Fallback to copy + remove if across filesystem boundary
-        if let Err(ce) = std::fs::copy(temp_path, &final_dest) {
-            let _ = std::fs::remove_file(temp_path);
-            adult_hub_client::PartFileMetadata::remove_sidecar(temp_path);
+        let copied = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&final_dest)
+            .and_then(|mut destination| {
+                let result = File::open(temp_path)
+                    .and_then(|mut source| std::io::copy(&mut source, &mut destination));
+                if result.is_err() {
+                    drop(destination);
+                    let _ = std::fs::remove_file(&final_dest);
+                }
+                result
+            });
+        if let Err(ce) = copied {
             *status
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =

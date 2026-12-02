@@ -6,6 +6,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn failed_finalization_preserves_partial_file_and_metadata() {
+    let dir = std::env::temp_dir().join(format!("ah-finalize-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = dir.join("video.part");
+    std::fs::write(&part, b"downloaded").unwrap();
+    let meta = adult_hub_client::PartFileMetadata::new("item", None, "source", Some(10));
+    meta.save_to_sidecar(&part).unwrap();
+    let status = Arc::new(Mutex::new(DownloadStatus::Downloading));
+    assert!(task::finalize_download(&part, &dir.join("missing/video.mp4"), &status).is_none());
+    assert_eq!(std::fs::read(&part).unwrap(), b"downloaded");
+    assert!(adult_hub_client::PartFileMetadata::read_from_sidecar(&part).is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn hls_ffmpeg_args_carry_headers_only_when_present() {
     let headers = vec![("Authorization".to_string(), "Bearer secret".to_string())];
     let args = ffmpeg_hls_args(
