@@ -29,7 +29,11 @@ impl AdultHubClient {
         let encoded_id = urlencoding(clean_id);
         let endpoint = format!(
             "/api/v1/playback/renditions/{encoded_id}{}",
-            if include_sources { "?include_sources=1" } else { "" }
+            if include_sources {
+                "?include_sources=1"
+            } else {
+                ""
+            }
         );
         let url = self.build_url(&endpoint)?;
         self.get_json_with_retry(url, true)

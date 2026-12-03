@@ -403,7 +403,10 @@ impl VideoVariantDto {
 
     pub fn display_label(&self, has_duplicate_resolution: bool) -> String {
         let res = self.resolution_label();
-        let source = self.source_label.as_deref().filter(|s| !s.trim().is_empty());
+        let source = self
+            .source_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
         let size_str = self.file_size.map(format_media_size);
         let codec_str = self.codec.as_deref().map(|c| c.to_uppercase());
 

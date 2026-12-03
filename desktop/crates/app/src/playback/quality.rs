@@ -145,7 +145,9 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
                                 return;
                             }
                             ui.set_is_changing_quality(false);
-                            ui.set_toast_message(format!("Could not change source or quality: {e}").into());
+                            ui.set_toast_message(
+                                format!("Could not change source or quality: {e}").into(),
+                            );
                             ui.set_toast_type("error".into());
                             ui.set_toast_action_text("".into());
                             ui.set_toast_visible(true);
@@ -269,7 +271,9 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
                         return;
                     }
                     ui.set_is_changing_quality(false);
-                    ui.set_toast_message(format!("Could not change source or quality: {err}").into());
+                    ui.set_toast_message(
+                        format!("Could not change source or quality: {err}").into(),
+                    );
                     ui.set_toast_type("error".into());
                     ui.set_toast_visible(true);
                 });

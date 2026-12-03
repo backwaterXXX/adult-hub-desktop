@@ -601,10 +601,12 @@ impl PlaybackDescriptorDto {
     }
 
     pub fn rendition_by_id(&self, id: &str) -> Option<&PlaybackRenditionDto> {
-        self.renditions
-            .iter()
-            .find(|r| r.id == id)
-            .or_else(|| self.sources.iter().flat_map(|source| &source.renditions).find(|r| r.id == id))
+        self.renditions.iter().find(|r| r.id == id).or_else(|| {
+            self.sources
+                .iter()
+                .flat_map(|source| &source.renditions)
+                .find(|r| r.id == id)
+        })
     }
 
     /// Resolves the stream path for a requested rendition ID or defaults to default stream path.

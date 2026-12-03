@@ -197,9 +197,8 @@ fn start(
                 server_progress = progress;
             }
 
-            let mut descriptor = resolve_playback_descriptor(
-                &client, &mut item, &ctx_clone.local_store, true,
-            );
+            let mut descriptor =
+                resolve_playback_descriptor(&client, &mut item, &ctx_clone.local_store, true);
             let mut refresh_rejected = false;
             if descriptor
                 .as_ref()
@@ -210,7 +209,10 @@ fn start(
                     Ok(updated) => {
                         client.set_token(Some(updated.access_token));
                         descriptor = resolve_playback_descriptor(
-                            &client, &mut item, &ctx_clone.local_store, true,
+                            &client,
+                            &mut item,
+                            &ctx_clone.local_store,
+                            true,
                         );
                     }
                     Err(error) => {
@@ -293,18 +295,21 @@ fn start(
                 })
                 .collect();
             variants.extend(descriptor.sources.iter().flat_map(|source| {
-                source.renditions.iter().map(|r| adult_hub_client::VideoVariantDto {
-                    id: r.id.clone(),
-                    source_label: Some(source.label.clone()),
-                    is_original: r.is_default,
-                    width: r.width,
-                    height: r.height,
-                    codec: None,
-                    mime_type: r.mime_type.clone(),
-                    file_size: r.file_size_bytes,
-                    duration: descriptor.duration_seconds,
-                    bitrate: None,
-                    estimated_average_bitrate: None,
+                source
+                    .renditions
+                    .iter()
+                    .map(|r| adult_hub_client::VideoVariantDto {
+                        id: r.id.clone(),
+                        source_label: Some(source.label.clone()),
+                        is_original: r.is_default,
+                        width: r.width,
+                        height: r.height,
+                        codec: None,
+                        mime_type: r.mime_type.clone(),
+                        file_size: r.file_size_bytes,
+                        duration: descriptor.duration_seconds,
+                        bitrate: None,
+                        estimated_average_bitrate: None,
                     })
             }));
 
