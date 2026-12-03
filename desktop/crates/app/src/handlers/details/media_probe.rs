@@ -167,6 +167,7 @@ pub(super) fn resolve_real_media_size(
                 &client,
                 &mut probe_item,
                 &ctx.local_store,
+                false,
             ) && let Ok((stream_url, _method, headers)) =
                 crate::playback::resolve_adult_hub_stream_target(&client, &descriptor, None)
                 && let Some(size) = probe_remote_media_size(&stream_url, &headers)

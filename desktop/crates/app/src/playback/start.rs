@@ -121,7 +121,7 @@ pub fn start_item_playback_with_resume(
                 return;
             }
         };
-        let descriptor = match resolve_playback_descriptor(&client, &mut item, local_store) {
+        let descriptor = match resolve_playback_descriptor(&client, &mut item, local_store, true) {
             Ok(d) => d,
             Err(err) => {
                 let not_found = matches!(&err, adult_hub_client::AdultHubError::NotFound(_));

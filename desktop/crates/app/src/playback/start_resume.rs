@@ -197,8 +197,9 @@ fn start(
                 server_progress = progress;
             }
 
-            let mut descriptor =
-                resolve_playback_descriptor(&client, &mut item, &ctx_clone.local_store);
+            let mut descriptor = resolve_playback_descriptor(
+                &client, &mut item, &ctx_clone.local_store, true,
+            );
             let mut refresh_rejected = false;
             if descriptor
                 .as_ref()
@@ -208,8 +209,9 @@ fn start(
                 match crate::download::refresh_adult_hub_session_if_current(&ctx_clone, session) {
                     Ok(updated) => {
                         client.set_token(Some(updated.access_token));
-                        descriptor =
-                            resolve_playback_descriptor(&client, &mut item, &ctx_clone.local_store);
+                        descriptor = resolve_playback_descriptor(
+                            &client, &mut item, &ctx_clone.local_store, true,
+                        );
                     }
                     Err(error) => {
                         refresh_rejected = error.requires_sign_in()
@@ -261,77 +263,95 @@ fn start(
                 }
             };
 
-            let renditions = descriptor.renditions.clone();
-            if !renditions.is_empty() {
-                let mut variants: Vec<adult_hub_client::VideoVariantDto> = renditions
-                    .iter()
-                    .map(|r| adult_hub_client::VideoVariantDto {
-                        id: r.id.clone(),
-                        source_label: (descriptor.sources.len() > 1).then(|| "Auto".to_string()),
-                        is_original: r.is_default,
-                        width: r.width,
-                        height: r.height,
-                        codec: None,
-                        mime_type: r.mime_type.clone(),
-                        file_size: r.file_size_bytes,
-                        duration: descriptor.duration_seconds,
-                        bitrate: None,
-                        estimated_average_bitrate: None,
+            let quality_fallback = selected_quality != "original"
+                && descriptor.rendition_by_id(&selected_quality).is_none();
+            let selected_quality = if quality_fallback {
+                *ctx_clone
+                    .playback
+                    .active_quality_id
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = "original".to_string();
+                "original".to_string()
+            } else {
+                selected_quality
+            };
+            let mut variants: Vec<adult_hub_client::VideoVariantDto> = descriptor
+                .renditions
+                .iter()
+                .map(|r| adult_hub_client::VideoVariantDto {
+                    id: r.id.clone(),
+                    source_label: (!descriptor.sources.is_empty()).then(|| "Auto".to_string()),
+                    is_original: r.is_default,
+                    width: r.width,
+                    height: r.height,
+                    codec: None,
+                    mime_type: r.mime_type.clone(),
+                    file_size: r.file_size_bytes,
+                    duration: descriptor.duration_seconds,
+                    bitrate: None,
+                    estimated_average_bitrate: None,
+                })
+                .collect();
+            variants.extend(descriptor.sources.iter().flat_map(|source| {
+                source.renditions.iter().map(|r| adult_hub_client::VideoVariantDto {
+                    id: r.id.clone(),
+                    source_label: Some(source.label.clone()),
+                    is_original: r.is_default,
+                    width: r.width,
+                    height: r.height,
+                    codec: None,
+                    mime_type: r.mime_type.clone(),
+                    file_size: r.file_size_bytes,
+                    duration: descriptor.duration_seconds,
+                    bitrate: None,
+                    estimated_average_bitrate: None,
                     })
-                    .collect();
-                if descriptor.sources.len() > 1 {
-                    variants.extend(descriptor.sources.iter().flat_map(|source| {
-                        source.renditions.iter().map(|r| adult_hub_client::VideoVariantDto {
-                            id: r.id.clone(),
-                            source_label: Some(source.label.clone()),
-                            is_original: r.is_default,
-                            width: r.width,
-                            height: r.height,
-                            codec: None,
-                            mime_type: r.mime_type.clone(),
-                            file_size: r.file_size_bytes,
-                            duration: descriptor.duration_seconds,
-                            bitrate: None,
-                            estimated_average_bitrate: None,
-                        })
-                    }));
+            }));
+
+            let weak_ui_q = weak_ui.clone();
+            let variants_q = variants.clone();
+            let active_q = selected_quality.clone();
+            let quality_fallback_q = quality_fallback;
+            let player_q = ctx_clone.player.clone();
+            let ctx_q = ctx_clone.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak_ui_q.upgrade() else {
+                    return;
+                };
+                if !ctx_q.session_ctrl.is_request_current(request_id) {
+                    return;
                 }
 
-                let weak_ui_q = weak_ui.clone();
-                let variants_q = variants.clone();
-                let active_q = selected_quality.clone();
-                let player_q = ctx_clone.player.clone();
-                let ctx_q = ctx_clone.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(ui) = weak_ui_q.upgrade() else {
-                        return;
-                    };
-                    if !ctx_q.session_ctrl.is_request_current(request_id) {
-                        return;
-                    }
+                *ctx_q
+                    .playback
+                    .current_video_variants
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = variants_q.clone();
 
-                    *ctx_q
-                        .playback
-                        .current_video_variants
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = variants_q.clone();
-
-                    if variants_q.len() > 1 {
-                        let opts = format_variant_options(&variants_q, &active_q);
-                        let active_label = opts
-                            .iter()
-                            .find(|o| o.id == active_q)
-                            .map(|o| o.label.to_string())
-                            .unwrap_or_else(|| "Original".to_string());
-                        ui.set_player_has_quality_alternatives(true);
-                        ui.set_player_selected_quality_label(active_label.clone().into());
-                        if let Some(p) = player_q {
-                            p.set_quality_variant(Some(active_label));
-                        }
-                        update_slint_quality_options(&ui, &opts);
+                ui.set_player_selected_quality_id(active_q.clone().into());
+                if quality_fallback_q {
+                    ui.set_toast_message(
+                        "The selected source or quality is unavailable. Using Auto.".into(),
+                    );
+                    ui.set_toast_type("warning".into());
+                    ui.set_toast_action_text("".into());
+                    ui.set_toast_visible(true);
+                }
+                if variants_q.len() > 1 {
+                    let opts = format_variant_options(&variants_q, &active_q);
+                    let active_label = opts
+                        .iter()
+                        .find(|o| o.id == active_q)
+                        .map(|o| o.label.to_string())
+                        .unwrap_or_else(|| "Original".to_string());
+                    ui.set_player_has_quality_alternatives(true);
+                    ui.set_player_selected_quality_label(active_label.clone().into());
+                    if let Some(p) = player_q {
+                        p.set_quality_variant(Some(active_label));
                     }
-                });
-            }
+                    update_slint_quality_options(&ui, &opts);
+                }
+            });
 
             resolve_adult_hub_stream_target(&client, &descriptor, Some(&selected_quality))
         };

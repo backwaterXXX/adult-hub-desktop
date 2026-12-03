@@ -14,12 +14,23 @@ impl AdultHubClient {
 
     /// Queries `GET /api/v1/playback/renditions/{video_id}` for playback descriptor and safe rendition choices.
     pub fn get_playback_descriptor(&self, video_id: &str) -> Result<PlaybackDescriptorDto> {
+        self.get_playback_descriptor_with_sources(video_id, false)
+    }
+
+    pub fn get_playback_descriptor_with_sources(
+        &self,
+        video_id: &str,
+        include_sources: bool,
+    ) -> Result<PlaybackDescriptorDto> {
         let clean_id = video_id.trim();
         if clean_id.is_empty() {
             return Err(AdultHubError::InvalidUrl("video_id cannot be empty".into()));
         }
         let encoded_id = urlencoding(clean_id);
-        let endpoint = format!("/api/v1/playback/renditions/{encoded_id}");
+        let endpoint = format!(
+            "/api/v1/playback/renditions/{encoded_id}{}",
+            if include_sources { "?include_sources=1" } else { "" }
+        );
         let url = self.build_url(&endpoint)?;
         self.get_json_with_retry(url, true)
     }

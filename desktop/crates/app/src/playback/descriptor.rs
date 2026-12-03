@@ -62,14 +62,18 @@ pub(crate) fn resolve_playback_descriptor(
     client: &adult_hub_client::AdultHubClient,
     item: &mut TvItem,
     local_store: &adult_hub_storage::LocalStore,
+    include_sources: bool,
 ) -> std::result::Result<adult_hub_client::PlaybackDescriptorDto, adult_hub_client::AdultHubError> {
-    match client.get_playback_descriptor(&item.id) {
+    let get_descriptor = |client: &adult_hub_client::AdultHubClient, item_id: &str| {
+        client.get_playback_descriptor_with_sources(item_id, include_sources)
+    };
+    match get_descriptor(client, &item.id) {
         Ok(descriptor) => Ok(descriptor),
         Err(err @ adult_hub_client::AdultHubError::NotFound(_)) => {
             if remap_stale_catalog_item(client, item, local_store).is_none() {
                 return Err(err);
             }
-            client.get_playback_descriptor(&item.id)
+            get_descriptor(client, &item.id)
         }
         Err(err) => Err(err),
     }
@@ -82,16 +86,14 @@ pub fn resolve_adult_hub_stream_target(
 ) -> std::result::Result<(String, adult_hub_client::PlayMethod, Vec<String>), String> {
     let active_id = selected_variant_id.unwrap_or("original");
     let stream_path = if active_id != "original" {
-        let rendition = descriptor.rendition_by_id(active_id).ok_or_else(|| {
-            format!("Selected rendition '{active_id}' not found in playback descriptor")
-        })?;
-        rendition
-            .stream_path
-            .as_deref()
+        descriptor
+            .rendition_by_id(active_id)
+            .and_then(|rendition| rendition.stream_path.as_deref())
             .map(str::trim)
             .filter(|p| !p.is_empty())
+            .or_else(|| descriptor.default_stream_path())
             .ok_or_else(|| {
-                format!("Selected rendition '{active_id}' does not have a stream path")
+                format!("Selected rendition '{active_id}' is unavailable and no automatic stream is available")
             })?
     } else {
         descriptor.default_stream_path().ok_or_else(|| {
@@ -244,11 +246,11 @@ mod tests {
             "http://127.0.0.1:8090/api/v1/playback/stream/telegram%3A-100123456%3A789%3A012?rendition=720p"
         );
 
-        // 3. Non-original rendition selection: if missing or empty stream path, returns error and never defaults
-        let missing_rendition_err =
+        // 3. A stale selection falls back to the automatic stream.
+        let (fallback_url, _, _) =
             resolve_adult_hub_stream_target(&client, &descriptor, Some("nonexistent_quality"))
-                .expect_err("must fail when selected non-original rendition is missing");
-        assert!(missing_rendition_err.contains("nonexistent_quality"));
+                .expect("automatic fallback succeeds");
+        assert_eq!(fallback_url, url);
 
         let empty_path_descriptor = PlaybackDescriptorDto {
             video_id: "empty_path_vid".into(),
@@ -423,7 +425,7 @@ mod remap_integration_tests {
         item.runtime_ticks = Some(120 * 10_000_000);
 
         let descriptor =
-            resolve_playback_descriptor(&client, &mut item, &store).expect("remap succeeds");
+            resolve_playback_descriptor(&client, &mut item, &store, false).expect("remap succeeds");
         assert_eq!(item.id, new_id);
         assert_eq!(
             descriptor.stream_path.as_deref(),

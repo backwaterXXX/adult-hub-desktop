@@ -154,7 +154,7 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
                     return;
                 }
             };
-            let descriptor = match client.get_playback_descriptor(&item.id) {
+            let descriptor = match client.get_playback_descriptor_with_sources(&item.id, true) {
                 Ok(d) => d,
                 Err(e) => {
                     let safe_msg = format!(
