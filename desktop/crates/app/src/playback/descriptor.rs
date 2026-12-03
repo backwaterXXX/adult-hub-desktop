@@ -272,13 +272,13 @@ mod tests {
                 stream_path: Some("   ".into()),
             }],
         };
-        let empty_path_err = resolve_adult_hub_stream_target(
+        let (empty_path_fallback, _, _) = resolve_adult_hub_stream_target(
             &client,
             &empty_path_descriptor,
             Some("empty_rendition"),
         )
-        .expect_err("must fail when non-original rendition stream path is whitespace");
-        assert!(empty_path_err.contains("empty_rendition"));
+        .expect("an unusable rendition falls back to the automatic stream");
+        assert_eq!(empty_path_fallback, url);
 
         // 4. Enforces single-origin client policy (rejects cross-origin stream path specifically)
         let hostile_descriptor = PlaybackDescriptorDto {
