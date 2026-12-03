@@ -36,10 +36,6 @@ pub struct TvItem {
     pub media_source_id: Option<String>,
     pub container: Option<String>,
     pub file_size_bytes: Option<i64>,
-    /// True when the library entry is a referral such as a `.strm` file. Its
-    /// own size is never the size of the media it points at.
-    #[serde(default)]
-    pub is_placeholder_source: bool,
     pub width: Option<u32>,
     pub height: Option<u32>,
     #[serde(default)]
@@ -66,9 +62,8 @@ pub fn format_media_size(bytes: u64) -> String {
 }
 
 impl TvItem {
-    /// Sizes below this are error documents, playlists or `.strm` referral
-    /// bodies, never the media itself. Shared by every surface that reports a
-    /// file size so Details, the player HUD and downloads agree.
+    /// Smaller responses are error documents or playlists, not video media.
+    /// Shared by every surface that reports a file size.
     pub const MIN_PLAUSIBLE_MEDIA_BYTES: u64 = 1024;
 
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
@@ -101,18 +96,10 @@ impl TvItem {
         self.runtime_ticks.map(|ticks| ticks / 10_000_000 / 60)
     }
 
-    /// Size of the actual media material. A placeholder entry (e.g. `.strm`)
-    /// reports its own tiny document size, which must never be shown as the
-    /// video's size. Anything below `MIN_PLAUSIBLE_MEDIA_BYTES` is an error
-    /// document, a playlist or a referral body — not media — even when the
-    /// server omitted the placeholder flag.
+    /// Return a plausible media size, filtering tiny error documents and playlists.
     pub fn media_size_bytes(&self) -> Option<i64> {
-        if self.is_placeholder_source {
-            None
-        } else {
-            let min = Self::MIN_PLAUSIBLE_MEDIA_BYTES as i64;
-            self.file_size_bytes.filter(|size| *size >= min)
-        }
+        let min = Self::MIN_PLAUSIBLE_MEDIA_BYTES as i64;
+        self.file_size_bytes.filter(|size| *size >= min)
     }
 
     pub fn format_media_size(&self) -> String {
@@ -305,7 +292,6 @@ impl From<VideoDto> for TvItem {
             media_source_id: None,
             container: Some("mp4".into()),
             file_size_bytes: v.file_size,
-            is_placeholder_source: false,
             width: None,
             height: None,
             community_rating: None,
@@ -385,6 +371,8 @@ pub struct PhashJobDto {
 pub struct VideoVariantDto {
     pub id: String,
     #[serde(default)]
+    pub source_label: Option<String>,
+    #[serde(default)]
     pub is_original: bool,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -415,10 +403,11 @@ impl VideoVariantDto {
 
     pub fn display_label(&self, has_duplicate_resolution: bool) -> String {
         let res = self.resolution_label();
+        let source = self.source_label.as_deref().filter(|s| !s.trim().is_empty());
         let size_str = self.file_size.map(format_media_size);
         let codec_str = self.codec.as_deref().map(|c| c.to_uppercase());
 
-        if self.is_original {
+        let quality = if self.is_original {
             if has_duplicate_resolution {
                 let mut extra = Vec::new();
                 if let Some(c) = codec_str {
@@ -454,6 +443,10 @@ impl VideoVariantDto {
             format!("{res} ({s})")
         } else {
             res
+        };
+        match source {
+            Some(label) => format!("{label} · {quality}"),
+            None => quality,
         }
     }
 }
@@ -556,13 +549,10 @@ mod tests {
     }
 
     #[test]
-    fn tiny_referral_size_is_never_shown_as_media_size() {
-        // Regression: "Doctors…" showed "102 B" in Details while the player and
-        // download reported ~109 MB — the `.strm` pointer size passed the old
-        // `> 0` guard when the server omitted IsPlaceHolder.
-        let mut item = TvItem::new("jf-guid", "Doctors");
+    fn tiny_response_size_is_never_shown_as_media_size() {
+        // Tiny error responses must not be presented as the video's size.
+        let mut item = TvItem::new("telegram:chan:123", "Example");
         item.file_size_bytes = Some(102);
-        item.is_placeholder_source = false;
         assert_eq!(item.media_size_bytes(), None);
         assert_eq!(item.format_media_size(), "Unavailable");
 

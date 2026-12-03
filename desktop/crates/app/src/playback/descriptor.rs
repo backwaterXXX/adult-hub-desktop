@@ -191,6 +191,7 @@ mod tests {
             file_size_bytes: Some(100_000_000),
             width: Some(1920),
             height: Some(1080),
+            sources: Vec::new(),
             renditions: vec![
                 PlaybackRenditionDto {
                     id: "1080p".into(),
@@ -257,6 +258,7 @@ mod tests {
             file_size_bytes: None,
             width: None,
             height: None,
+            sources: Vec::new(),
             renditions: vec![PlaybackRenditionDto {
                 id: "empty_rendition".into(),
                 label: "Empty Rendition".into(),
@@ -285,6 +287,7 @@ mod tests {
             file_size_bytes: None,
             width: None,
             height: None,
+            sources: Vec::new(),
             renditions: Vec::new(),
         };
         let hostile_err = resolve_adult_hub_stream_target(&client, &hostile_descriptor, None)
@@ -300,6 +303,7 @@ mod tests {
             file_size_bytes: None,
             width: None,
             height: None,
+            sources: Vec::new(),
             renditions: Vec::new(),
         };
         let proto_rel_err = resolve_adult_hub_stream_target(&client, &proto_rel_descriptor, None)
@@ -323,6 +327,7 @@ mod tests {
             file_size_bytes: None,
             width: None,
             height: None,
+            sources: Vec::new(),
             renditions: Vec::new(),
         };
         let (default_port_url, _, _) =

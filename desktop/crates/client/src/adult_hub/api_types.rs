@@ -270,7 +270,6 @@ impl From<CatalogVideoItem> for TvItem {
             media_source_id: None,
             container: Some("mp4".into()),
             file_size_bytes: item.file_size_bytes.map(|s| s as i64),
-            is_placeholder_source: false,
             width: item.width,
             height: item.height,
             community_rating: None,
@@ -546,6 +545,14 @@ pub struct PlaybackRenditionDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlaybackSourceDto {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub renditions: Vec<PlaybackRenditionDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackDescriptorDto {
     pub video_id: String,
     #[serde(default)]
@@ -562,6 +569,8 @@ pub struct PlaybackDescriptorDto {
     pub height: Option<u32>,
     #[serde(default)]
     pub renditions: Vec<PlaybackRenditionDto>,
+    #[serde(default)]
+    pub sources: Vec<PlaybackSourceDto>,
 }
 
 impl PlaybackDescriptorDto {
@@ -592,7 +601,10 @@ impl PlaybackDescriptorDto {
     }
 
     pub fn rendition_by_id(&self, id: &str) -> Option<&PlaybackRenditionDto> {
-        self.renditions.iter().find(|r| r.id == id)
+        self.renditions
+            .iter()
+            .find(|r| r.id == id)
+            .or_else(|| self.sources.iter().flat_map(|source| &source.renditions).find(|r| r.id == id))
     }
 
     /// Resolves the stream path for a requested rendition ID or defaults to default stream path.

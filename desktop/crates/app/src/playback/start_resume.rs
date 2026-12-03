@@ -263,10 +263,11 @@ fn start(
 
             let renditions = descriptor.renditions.clone();
             if !renditions.is_empty() {
-                let variants: Vec<adult_hub_client::VideoVariantDto> = renditions
+                let mut variants: Vec<adult_hub_client::VideoVariantDto> = renditions
                     .iter()
                     .map(|r| adult_hub_client::VideoVariantDto {
                         id: r.id.clone(),
+                        source_label: (descriptor.sources.len() > 1).then(|| "Auto".to_string()),
                         is_original: r.is_default,
                         width: r.width,
                         height: r.height,
@@ -278,6 +279,23 @@ fn start(
                         estimated_average_bitrate: None,
                     })
                     .collect();
+                if descriptor.sources.len() > 1 {
+                    variants.extend(descriptor.sources.iter().flat_map(|source| {
+                        source.renditions.iter().map(|r| adult_hub_client::VideoVariantDto {
+                            id: r.id.clone(),
+                            source_label: Some(source.label.clone()),
+                            is_original: r.is_default,
+                            width: r.width,
+                            height: r.height,
+                            codec: None,
+                            mime_type: r.mime_type.clone(),
+                            file_size: r.file_size_bytes,
+                            duration: descriptor.duration_seconds,
+                            bitrate: None,
+                            estimated_average_bitrate: None,
+                        })
+                    }));
+                }
 
                 let weak_ui_q = weak_ui.clone();
                 let variants_q = variants.clone();

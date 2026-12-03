@@ -108,7 +108,7 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
     ui.set_player_volume_flyout_open(false);
     ui.set_download_panel_open(false);
     ui.set_is_changing_quality(true);
-    ui.set_player_loading_message("Changing quality…".into());
+    ui.set_player_loading_message("Changing playback source or quality…".into());
 
     let quality_req_id = ctx.session_ctrl.next_request_id();
     let weak_ui = ui.as_weak();
@@ -145,7 +145,7 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
                                 return;
                             }
                             ui.set_is_changing_quality(false);
-                            ui.set_toast_message(format!("Could not switch quality: {e}").into());
+                            ui.set_toast_message(format!("Could not change source or quality: {e}").into());
                             ui.set_toast_type("error".into());
                             ui.set_toast_action_text("".into());
                             ui.set_toast_visible(true);
@@ -158,7 +158,7 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
                 Ok(d) => d,
                 Err(e) => {
                     let safe_msg = format!(
-                        "Could not switch quality: {}",
+                        "Could not change source or quality: {}",
                         format_safe_adult_hub_error(&e)
                     );
                     let _ = slint::invoke_from_event_loop(move || {
@@ -269,7 +269,7 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
                         return;
                     }
                     ui.set_is_changing_quality(false);
-                    ui.set_toast_message(format!("Could not switch quality: {err}").into());
+                    ui.set_toast_message(format!("Could not change source or quality: {err}").into());
                     ui.set_toast_type("error".into());
                     ui.set_toast_visible(true);
                 });
@@ -288,6 +288,7 @@ mod tests {
         let variants = vec![
             VideoVariantDto {
                 id: "original".into(),
+                source_label: None,
                 is_original: true,
                 width: Some(3840),
                 height: Some(2160),
@@ -300,6 +301,7 @@ mod tests {
             },
             VideoVariantDto {
                 id: "alt_1080".into(),
+                source_label: None,
                 is_original: false,
                 width: Some(1920),
                 height: Some(1080),
@@ -312,6 +314,7 @@ mod tests {
             },
             VideoVariantDto {
                 id: "alt_720".into(),
+                source_label: None,
                 is_original: false,
                 width: Some(1280),
                 height: Some(720),
@@ -351,6 +354,7 @@ mod tests {
         let variants = vec![
             VideoVariantDto {
                 id: "original".into(),
+                source_label: None,
                 is_original: true,
                 width: Some(1920),
                 height: Some(1080),
@@ -363,6 +367,7 @@ mod tests {
             },
             VideoVariantDto {
                 id: "alt_hevc".into(),
+                source_label: None,
                 is_original: false,
                 width: Some(1920),
                 height: Some(1080),

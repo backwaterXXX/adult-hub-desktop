@@ -111,9 +111,8 @@ fn open_item_detail(ui: &MainWindow, ctx: &AppContext, id: String) {
     let content = build_detail_content(&target_item, &local_store, &session_ctrl);
     fill_detail_fields(&ui, &target_item, &content, &artwork);
 
-    // The library entry size is unreliable for referrals (.strm) and is
-    // often absent entirely. Resolve the real media size off the UI
-    // thread from trusted sources, keeping "Unavailable" when unknown.
+    // The library size may be missing. Resolve it off the UI thread from
+    // trusted sources, keeping "Unavailable" when unknown.
     if target_item.media_size_bytes().is_none() {
         spawn_detail_size_probe(&weak, &target_item, &ctx_detail, artwork.session.as_ref());
     }

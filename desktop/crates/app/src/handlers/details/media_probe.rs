@@ -3,8 +3,7 @@
 use crate::context::AppContext;
 use adult_hub_client::TvItem;
 
-/// Sizes below this are error documents, playlists or `.strm` referral bodies,
-/// never the media itself. Same threshold the Details formatter uses.
+/// Sizes below this are error documents or playlists, not video media.
 const MIN_PLAUSIBLE_MEDIA_BYTES: u64 = adult_hub_client::TvItem::MIN_PLAUSIBLE_MEDIA_BYTES;
 
 fn content_range_total_bytes(value: &str) -> Option<u64> {

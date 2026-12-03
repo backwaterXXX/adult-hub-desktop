@@ -229,6 +229,7 @@ fn test_reject_empty_or_whitespace_stream_path_and_prevent_bearer_request() {
         file_size_bytes: Some(1024),
         width: Some(1920),
         height: Some(1080),
+        sources: Vec::new(),
         renditions: vec![
             PlaybackRenditionDto {
                 id: "empty_default".into(),
@@ -278,6 +279,7 @@ fn test_reject_empty_or_whitespace_stream_path_and_prevent_bearer_request() {
         file_size_bytes: None,
         width: None,
         height: None,
+        sources: Vec::new(),
         renditions: vec![PlaybackRenditionDto {
             id: "r1".into(),
             label: "R1".into(),
@@ -537,6 +539,7 @@ fn test_playback_descriptor_rendition_stream_path_resolution() {
         file_size_bytes: Some(10485760),
         width: Some(1920),
         height: Some(1080),
+        sources: Vec::new(),
         renditions: vec![
             PlaybackRenditionDto {
                 id: "original".into(),

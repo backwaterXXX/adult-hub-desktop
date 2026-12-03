@@ -5671,7 +5671,7 @@ export component MainWindow inherits Window {
 
                             Text {
                                 text: root.is-changing-quality
-                                    ? "Changing quality…"
+                                    ? "Changing playback source or quality…"
                                     : (root.is-switching-movie
                                         ? root.movie-switch-message
                                         : (root.player-loading-message != "" ? root.player-loading-message : "Loading next movie…"));
@@ -6499,7 +6499,7 @@ export component MainWindow inherits Window {
                                 border-color: HubTheme.focus-ring;
                                 forward-focus: ql-focus;
                                 accessible-role: button;
-                                accessible-label: "Quality";
+                                accessible-label: "Playback source and quality";
                                 accessible-action-default => {
                                     root.player-controls-visible = true;
                                     player-controls-hide-timer.restart();
@@ -7701,7 +7701,7 @@ export component MainWindow inherits Window {
                     y: max(8px, bottom-panel.y + controls-row.y + quality-btn.y - self.height - 8px);
 
                     ql-tooltip-text := Text {
-                        text: "Quality";
+                        text: "Source and quality";
                         font-size: 11px;
                         font-weight: 500;
                         color: HubTheme.text-primary;
@@ -7759,7 +7759,7 @@ export component MainWindow inherits Window {
                             padding-right: 12px;
                             alignment: start;
                             Text {
-                                text: "Quality";
+                                text: "Source and quality";
                                 font-size: 14px;
                                 font-weight: 600;
                                 color: #F4F4F5;

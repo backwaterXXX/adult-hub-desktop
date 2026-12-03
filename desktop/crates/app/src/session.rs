@@ -76,7 +76,7 @@ impl PlaybackSessionController {
     /// Every path to the same material (Home, Continue Watching, search, details,
     /// shuffle) must yield the same position, so ALL known sources are consulted
     /// and the most advanced one wins: server-reported ticks, server-reported
-    /// percentage (`.strm` items often carry only a percentage), the local
+    /// percentage (when the catalog omits runtime ticks), the local
     /// progress row keyed by `item.id`, and the Telegram progress row keyed by
     /// the provider id.
     pub fn resolve_item_resume_position(
@@ -382,14 +382,14 @@ mod tests {
         let store = Arc::new(LocalStore::open_in_memory().unwrap());
         let ctrl = PlaybackSessionController::new(store.clone());
 
-        // Percentage-only item (.strm without RunTimeTicks): fall back to the
-        // locally recorded duration instead of dropping resume entirely.
+        // Percentage-only item without runtime ticks: use the duration from
+        // the local progress row instead of dropping resume entirely.
         store
-            .save_progress("local", "strm-item", 20_000, 100_000)
+            .save_progress("local", "percentage-only-item", 20_000, 100_000)
             .unwrap();
         let item = TvItem {
             played_percentage: Some(60.0),
-            ..base_item("strm-item")
+            ..base_item("percentage-only-item")
         };
         assert_eq!(
             PlaybackSessionController::resolve_item_resume_position(&store, &ctrl, &item),
@@ -436,7 +436,6 @@ mod tests {
             media_source_id: None,
             container: None,
             file_size_bytes: None,
-            is_placeholder_source: false,
             width: None,
             height: None,
             community_rating: None,

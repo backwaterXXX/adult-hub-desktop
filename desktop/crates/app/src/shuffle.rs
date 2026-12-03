@@ -162,7 +162,6 @@ mod tests {
             media_source_id: None,
             container: None,
             file_size_bytes: None,
-            is_placeholder_source: false,
             width: None,
             height: None,
             community_rating: None,
