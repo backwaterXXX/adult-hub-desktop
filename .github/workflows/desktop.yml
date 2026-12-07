@@ -60,6 +60,13 @@ jobs:
       - name: Run unit & integration tests
         run: cargo test --locked --manifest-path desktop/Cargo.toml
 
+      - name: Install Windows cross-compile toolchain
+        # `ring` compiles C code from its build script even under `cargo check`,
+        # so the mingw compiler is required here, not just the Rust target.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64
+
       - name: Add Windows cross-compile target
         run: rustup target add x86_64-pc-windows-gnu
 
@@ -67,7 +74,7 @@ jobs:
         # cfg(windows) code is not compiled by the Linux clippy/test steps, and
         # the release cross-compile job only runs on tags; without this check a
         # Windows regression lands on main unnoticed and surfaces at release
-        # time. `cargo check` needs no Windows linker.
+        # time.
         run: cargo check --locked --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-gnu
 
   dependency-audit:
