@@ -1,11 +1,25 @@
 //! Key/value settings, HTTP consent, hidden channels and tag filters.
 
 use crate::{LocalStore, Result, StorageError};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
 impl LocalStore {
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
         let conn = self.conn()?;
+        Self::get_setting_on(&conn, key)
+    }
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn()?;
+        Self::set_setting_on(&conn, key, value)
+    }
+    pub fn remove_setting(&self, key: &str) -> Result<()> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+    /// Reads a setting while the caller already holds the store connection, so
+    /// a read-modify-write sequence can run under a single lock acquisition.
+    fn get_setting_on(conn: &Connection, key: &str) -> Result<Option<String>> {
         let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
         let mut rows = stmt.query(params![key])?;
         if let Some(row) = rows.next()? {
@@ -14,21 +28,18 @@ impl LocalStore {
             Ok(None)
         }
     }
-    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn()?;
+    /// Writes a setting while the caller already holds the store connection.
+    fn set_setting_on(conn: &Connection, key: &str, value: &str) -> Result<()> {
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
             params![key, value],
         )?;
         Ok(())
     }
-    pub fn remove_setting(&self, key: &str) -> Result<()> {
-        let conn = self.conn()?;
-        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
-        Ok(())
-    }
     pub fn approved_cleartext_origins(&self) -> Result<Vec<String>> {
-        let Some(raw) = self.get_setting("approved_cleartext_origins")? else {
+        let conn = self.conn()?;
+        let raw = Self::get_setting_on(&conn, "approved_cleartext_origins")?;
+        let Some(raw) = raw else {
             return Ok(Vec::new());
         };
         let mut origins = serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();
@@ -41,20 +52,32 @@ impl LocalStore {
         if origin.is_empty() {
             return Err(StorageError::Custom("HTTP origin cannot be empty".into()));
         }
-        let mut origins = self.approved_cleartext_origins()?;
+        // The whole list is read and rewritten under one connection guard so
+        // two concurrent approvals cannot drop each other's origin.
+        let conn = self.conn()?;
+        let mut origins = serde_json::from_str::<Vec<String>>(
+            &Self::get_setting_on(&conn, "approved_cleartext_origins")?.unwrap_or_default(),
+        )
+        .unwrap_or_default();
         if !origins.iter().any(|existing| existing == origin) {
             origins.push(origin.to_string());
             origins.sort();
         }
-        self.set_setting(
+        Self::set_setting_on(
+            &conn,
             "approved_cleartext_origins",
             &serde_json::to_string(&origins)?,
         )
     }
     pub fn revoke_cleartext_origin(&self, origin: &str) -> Result<()> {
-        let mut origins = self.approved_cleartext_origins()?;
+        let conn = self.conn()?;
+        let mut origins = serde_json::from_str::<Vec<String>>(
+            &Self::get_setting_on(&conn, "approved_cleartext_origins")?.unwrap_or_default(),
+        )
+        .unwrap_or_default();
         origins.retain(|existing| existing != origin);
-        self.set_setting(
+        Self::set_setting_on(
+            &conn,
             "approved_cleartext_origins",
             &serde_json::to_string(&origins)?,
         )
@@ -68,20 +91,30 @@ impl LocalStore {
         }
     }
     pub fn hide_channel(&self, channel_id: &str) -> Result<()> {
-        let mut ids = self.get_hidden_channels()?;
+        // One connection guard across the read and the write, so a concurrent
+        // hide/unhide cannot lose an update.
+        let conn = self.conn()?;
+        let mut ids = Self::hidden_channels_on(&conn)?;
         if !ids.iter().any(|i| i == channel_id) {
             ids.push(channel_id.to_string());
             let json = serde_json::to_string(&ids)?;
-            self.set_setting("hidden_channel_ids", &json)?;
+            Self::set_setting_on(&conn, "hidden_channel_ids", &json)?;
         }
         Ok(())
     }
     pub fn unhide_channel(&self, channel_id: &str) -> Result<()> {
-        let mut ids = self.get_hidden_channels()?;
+        let conn = self.conn()?;
+        let mut ids = Self::hidden_channels_on(&conn)?;
         ids.retain(|i| i != channel_id);
         let json = serde_json::to_string(&ids)?;
-        self.set_setting("hidden_channel_ids", &json)?;
-        Ok(())
+        Self::set_setting_on(&conn, "hidden_channel_ids", &json)
+    }
+    /// Reads the hidden-channel list while the caller holds the connection.
+    fn hidden_channels_on(conn: &Connection) -> Result<Vec<String>> {
+        Ok(serde_json::from_str(
+            &Self::get_setting_on(conn, "hidden_channel_ids")?.unwrap_or_default(),
+        )
+        .unwrap_or_default())
     }
     pub fn clear_hidden_channels(&self) -> Result<()> {
         let empty: Vec<String> = Vec::new();
@@ -117,20 +150,29 @@ impl LocalStore {
         if trimmed.is_empty() {
             return Ok(());
         }
-        let mut tags = self.get_excluded_tags()?;
+        // One connection guard across the read and the write.
+        let conn = self.conn()?;
+        let mut tags = Self::excluded_tags_on(&conn)?;
         if !tags.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
             tags.push(trimmed.to_string());
             let json = serde_json::to_string(&tags)?;
-            self.set_setting("excluded_tags", &json)?;
+            Self::set_setting_on(&conn, "excluded_tags", &json)?;
         }
         Ok(())
     }
     pub fn remove_excluded_tag(&self, tag: &str) -> Result<()> {
-        let mut tags = self.get_excluded_tags()?;
+        let conn = self.conn()?;
+        let mut tags = Self::excluded_tags_on(&conn)?;
         tags.retain(|t| !t.eq_ignore_ascii_case(tag.trim()));
         let json = serde_json::to_string(&tags)?;
-        self.set_setting("excluded_tags", &json)?;
-        Ok(())
+        Self::set_setting_on(&conn, "excluded_tags", &json)
+    }
+    /// Reads the excluded-tag list while the caller holds the connection.
+    fn excluded_tags_on(conn: &Connection) -> Result<Vec<String>> {
+        Ok(
+            serde_json::from_str(&Self::get_setting_on(conn, "excluded_tags")?.unwrap_or_default())
+                .unwrap_or_default(),
+        )
     }
     pub fn get_home_categories(&self) -> Result<Option<Vec<String>>> {
         if let Some(val) = self.get_setting("selected_home_category_ids")? {

@@ -22,6 +22,7 @@ jobs:
   lint-and-test:
     name: Check, Lint & Test
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -59,9 +60,20 @@ jobs:
       - name: Run unit & integration tests
         run: cargo test --locked --manifest-path desktop/Cargo.toml
 
+      - name: Add Windows cross-compile target
+        run: rustup target add x86_64-pc-windows-gnu
+
+      - name: Check Windows build
+        # cfg(windows) code is not compiled by the Linux clippy/test steps, and
+        # the release cross-compile job only runs on tags; without this check a
+        # Windows regression lands on main unnoticed and surfaces at release
+        # time. `cargo check` needs no Windows linker.
+        run: cargo check --locked --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-gnu
+
   dependency-audit:
     name: Dependency Audit
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -82,6 +94,7 @@ jobs:
   build-linux:
     name: Build Linux Packages (.deb & AppImage)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     if: startsWith(github.ref, 'refs/tags/desktop-v') || github.event_name == 'workflow_dispatch'
     needs: lint-and-test
     steps:
@@ -137,6 +150,7 @@ jobs:
   build-windows:
     name: Build Windows EXE and Runtime DLL
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     if: startsWith(github.ref, 'refs/tags/desktop-v') || github.event_name == 'workflow_dispatch'
     needs: lint-and-test
     steps:
@@ -174,6 +188,7 @@ jobs:
   release:
     name: Publish Release & Manifest
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     if: startsWith(github.ref, 'refs/tags/desktop-v')
     needs: [build-linux, build-windows, dependency-audit]
     permissions:
@@ -239,6 +254,7 @@ jobs:
   verify-release-channel:
     name: Verify Update Channel
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     if: startsWith(github.ref, 'refs/tags/desktop-v')
     needs: [release]
     steps:

@@ -6,11 +6,36 @@ use super::super::*;
 use super::predicates;
 use crate::MainWindow;
 use crate::catalog::{
-    filter_catalog_items, refresh_channel_thumbnails_async, set_channel_catalog, tv_item_to_card,
+    CatalogFilterSet, filter_catalog_items_with, refresh_channel_thumbnails_async,
+    set_channel_catalog, tv_item_to_card,
 };
+use crate::handlers::browsing::duration_bucket_accepts;
 use adult_hub_client::TvItem;
 use slint::ComponentHandle;
 use std::sync::atomic::Ordering;
+
+/// Filters one freshly fetched page into the accumulated results and counts
+/// how many of the kept items pass the duration bucket, so the fill loop can
+/// decide whether to fetch another page without re-filtering (or cloning) the
+/// whole accumulated vector.
+fn absorb_page(
+    filters: &CatalogFilterSet,
+    duration_filter: u8,
+    page: Vec<TvItem>,
+    filtered: &mut Vec<TvItem>,
+    fetched_any: &mut bool,
+    visible_count: &mut usize,
+) {
+    if !page.is_empty() {
+        *fetched_any = true;
+    }
+    let kept = filter_catalog_items_with(filters, page);
+    *visible_count += kept
+        .iter()
+        .filter(|item| duration_bucket_accepts(duration_filter, item.runtime_ticks))
+        .count();
+    filtered.extend(kept);
+}
 
 /// Category selection and paging for the channel grid.
 /// Channel-category fetch on a worker thread: resolver call, paging cursor
@@ -106,7 +131,10 @@ pub(crate) fn run_channel_category_worker(
             .filter(|category| !hidden.iter().any(|id| id == &category.id))
             .collect();
 
-        let mut items = Vec::new();
+        // The tag/channel filters are read once for the whole pass; every
+        // partial update filters only the freshly fetched items and appends.
+        let filters = CatalogFilterSet::from_store(&local_store);
+        let mut filtered: Vec<TvItem> = Vec::new();
         let mut seen_ids = std::collections::HashSet::new();
 
         // Stream results incrementally from each category
@@ -157,15 +185,17 @@ pub(crate) fn run_channel_category_worker(
                 fetched
             };
 
+            let mut fresh = Vec::new();
             for item in cat_videos {
                 if seen_ids.insert(item.id.clone()) {
-                    items.push(item);
+                    fresh.push(item);
                 }
             }
+            filtered.extend(filter_catalog_items_with(&filters, fresh));
 
             // Incremental update to UI as each channel finishes
             let partial_display = filter_sort_channel_items(
-                filter_catalog_items(items.clone(), &local_store),
+                filtered.clone(),
                 "",
                 *channel_duration_filter
                     .lock()
@@ -206,7 +236,8 @@ pub(crate) fn run_channel_category_worker(
             return;
         }
 
-        let filtered = filter_catalog_items(items, &local_store);
+        // `filtered` already carries the whole pass (incremental filtering
+        // above); no re-filter of the accumulated vector is needed.
         *channel_offset_id
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -305,17 +336,36 @@ pub(crate) fn run_channel_category_worker(
             }
         }
 
-        let mut items = Vec::new();
+        // Incremental fill state: `filtered` accumulates only the settings
+        // survivors of each fetched page, `visible_count` tracks how many of
+        // them pass the duration bucket, and `fetched_any` mirrors whether the
+        // Resolver produced anything at all (the stale-request cache insert
+        // below keys on that, not on the filtered result).
+        let mut filtered: Vec<TvItem> = Vec::new();
+        let mut visible_count = 0usize;
+        let mut fetched_any = false;
         let mut next_offset = None;
         let mut has_more = false;
         let mut error_kind = "";
         let mut error_message = None;
+        // The tag/channel filters are read once for the whole fill operation.
+        let filters = CatalogFilterSet::from_store(&local_store);
+        let duration_filter = *channel_duration_filter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         match resolver.get_channel_history(&res_url, &effective_channel_id, 20, None) {
             Ok(history) => {
                 next_offset = history.next_offset_id;
                 has_more = history.has_more;
-                items.extend(history.videos.into_iter().map(TvItem::from));
+                absorb_page(
+                    &filters,
+                    duration_filter,
+                    history.videos.into_iter().map(TvItem::from).collect(),
+                    &mut filtered,
+                    &mut fetched_any,
+                    &mut visible_count,
+                );
             }
             Err(history_error) => {
                 match resolver.get_category_videos(
@@ -325,7 +375,14 @@ pub(crate) fn run_channel_category_worker(
                     "recent",
                     None,
                 ) {
-                    Ok(videos) => items.extend(videos.into_iter().map(TvItem::from)),
+                    Ok(videos) => absorb_page(
+                        &filters,
+                        duration_filter,
+                        videos.into_iter().map(TvItem::from).collect(),
+                        &mut filtered,
+                        &mut fetched_any,
+                        &mut visible_count,
+                    ),
                     Err(fallback_error) => {
                         error_kind = resolver_error_kind(&history_error);
                         error_message = Some(format!(
@@ -338,21 +395,11 @@ pub(crate) fn run_channel_category_worker(
             }
         }
 
-        let duration_filter = *channel_duration_filter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sort_mode = *channel_sort_mode
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut empty_page_attempts = 0;
         loop {
-            let visible = filter_sort_channel_items(
-                filter_catalog_items(items.clone(), &local_store),
-                "",
-                duration_filter,
-                sort_mode,
-            );
-            if !predicates::channel_fill_should_fetch(visible.len(), has_more, empty_page_attempts)
+            // `visible_count` is maintained incrementally, so the growing
+            // filtered vector is neither cloned nor re-filtered per page.
+            if !predicates::channel_fill_should_fetch(visible_count, has_more, empty_page_attempts)
             {
                 break;
             }
@@ -365,7 +412,14 @@ pub(crate) fn run_channel_category_worker(
                     }
                     next_offset = history.next_offset_id;
                     has_more = history.has_more;
-                    items.extend(history.videos.into_iter().map(TvItem::from));
+                    absorb_page(
+                        &filters,
+                        duration_filter,
+                        history.videos.into_iter().map(TvItem::from).collect(),
+                        &mut filtered,
+                        &mut fetched_any,
+                        &mut visible_count,
+                    );
                 }
                 Err(error) => {
                     error_kind = resolver_error_kind(&error);
@@ -388,14 +442,14 @@ pub(crate) fn run_channel_category_worker(
                 != chan_id
         {
             // Cache the result for future visits, but do NOT touch the UI
-            if !items.is_empty() {
+            if fetched_any {
                 channel_cache_map
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(
                         chan_id,
                         ChannelCacheEntry {
-                            items: filter_catalog_items(items, &local_store),
+                            items: filtered,
                             next_offset,
                             has_more,
                         },
@@ -404,7 +458,6 @@ pub(crate) fn run_channel_category_worker(
             return;
         }
 
-        let filtered = filter_catalog_items(items, &local_store);
         *channel_offset_id
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next_offset;

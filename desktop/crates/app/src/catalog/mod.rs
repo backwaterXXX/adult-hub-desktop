@@ -490,24 +490,51 @@ pub fn reflow_grid(ui: &MainWindow, catalog_columns: usize, channel_columns: usi
     ui.set_channel_rows(channel_rows.into());
 }
 
-pub fn filter_catalog_items(items: Vec<TvItem>, local_store: &LocalStore) -> Vec<TvItem> {
-    let excluded_tags = local_store.get_excluded_tags().unwrap_or_default();
-    let hidden_channels = local_store.get_hidden_channels().unwrap_or_default();
+/// The settings `filter_catalog_items` runs on, read once so a paged or
+/// multi-category load filters every page against the same snapshot instead
+/// of querying the store per iteration.
+#[derive(Debug, Default, Clone)]
+pub struct CatalogFilterSet {
+    excluded_tags: Vec<String>,
+    excluded_tags_lower: Vec<String>,
+    hidden_channels: Vec<String>,
+}
 
-    if excluded_tags.is_empty() && hidden_channels.is_empty() {
-        return items;
+impl CatalogFilterSet {
+    pub fn from_store(local_store: &LocalStore) -> Self {
+        let excluded_tags = local_store.get_excluded_tags().unwrap_or_default();
+        let excluded_tags_lower = excluded_tags
+            .iter()
+            .map(|tag| tag.to_lowercase())
+            .collect::<Vec<_>>();
+        Self {
+            excluded_tags,
+            excluded_tags_lower,
+            hidden_channels: local_store.get_hidden_channels().unwrap_or_default(),
+        }
     }
 
-    let excluded_lower = excluded_tags
-        .iter()
-        .map(|tag| tag.to_lowercase())
-        .collect::<Vec<_>>();
+    /// True when no filtering is configured, so every item passes.
+    pub fn is_noop(&self) -> bool {
+        self.excluded_tags.is_empty() && self.hidden_channels.is_empty()
+    }
+}
+
+/// Filters items against a pre-read snapshot of the excluded tags and hidden
+/// channels. The predicate is the one `filter_catalog_items` applies.
+pub fn filter_catalog_items_with(set: &CatalogFilterSet, items: Vec<TvItem>) -> Vec<TvItem> {
+    if set.is_noop() {
+        return items;
+    }
     items
         .into_iter()
         .filter(|item| {
             let title_lower = item.title.to_lowercase();
-            let matches_excluded_tag = excluded_tags.iter().zip(excluded_lower.iter()).any(
-                |(excluded, excluded_lower)| {
+            let matches_excluded_tag = set
+                .excluded_tags
+                .iter()
+                .zip(set.excluded_tags_lower.iter())
+                .any(|(excluded, excluded_lower)| {
                     item.genres
                         .iter()
                         .chain(item.tags.iter())
@@ -517,14 +544,17 @@ pub fn filter_catalog_items(items: Vec<TvItem>, local_store: &LocalStore) -> Vec
                             .people
                             .iter()
                             .any(|person| person.name.eq_ignore_ascii_case(excluded))
-                },
-            );
+                });
             if matches_excluded_tag {
                 return false;
             }
             if let Some(prov_id) = &item.provider_video_id {
                 if let Some(ch) = prov_id.split(':').next() {
-                    if hidden_channels.iter().any(|h| h.eq_ignore_ascii_case(ch)) {
+                    if set
+                        .hidden_channels
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(ch))
+                    {
                         return false;
                     }
                 }
@@ -532,6 +562,10 @@ pub fn filter_catalog_items(items: Vec<TvItem>, local_store: &LocalStore) -> Vec
             true
         })
         .collect()
+}
+
+pub fn filter_catalog_items(items: Vec<TvItem>, local_store: &LocalStore) -> Vec<TvItem> {
+    filter_catalog_items_with(&CatalogFilterSet::from_store(local_store), items)
 }
 
 pub fn aggregate_studio_items(items: Vec<TvItem>) -> Vec<TvItem> {

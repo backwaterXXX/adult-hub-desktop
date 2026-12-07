@@ -318,6 +318,9 @@ pub(crate) fn install_window_close_handler(
             if let Some(player) = &player {
                 let _ = player.stop();
             }
+            // The final progress checkpoint is queued on the checkpoint
+            // worker; drain it before the event loop (and the process) exits.
+            session_ctrl.flush_pending_checkpoints();
             let _ = slint::quit_event_loop();
         }
         slint::CloseRequestResponse::HideWindow

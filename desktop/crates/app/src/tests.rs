@@ -368,10 +368,14 @@ fn test_resume_position_safeguard() {
 
     // Position 3s (< 5s threshold) should not overwrite or be saved
     session_ctrl.checkpoint_progress(&item, 3_000, 100_000, false);
+    // The periodic checkpoint lands on the checkpoint worker; drain it before
+    // reading the store back.
+    session_ctrl.flush_pending_checkpoints();
     assert_eq!(session_ctrl.get_telegram_resume_position("456"), None);
 
     // Position 23s should be saved
     session_ctrl.checkpoint_progress(&item, 23_000, 100_000, false);
+    session_ctrl.flush_pending_checkpoints();
     assert_eq!(
         session_ctrl.get_telegram_resume_position("456"),
         Some(23_000)

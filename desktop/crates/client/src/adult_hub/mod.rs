@@ -7,6 +7,7 @@ use crate::policy::{ServiceUrl, ServiceUrlPolicy, ServiceUrlValidation};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::AUTHORIZATION;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -103,6 +104,128 @@ pub struct AdultHubClient {
     device_id: Option<String>,
 }
 
+/// The blocking API and streaming clients shared by every `AdultHubClient`
+/// that targets the same origin.
+type ClientPair = (Client, Client);
+
+/// Bound on how many origins keep a client pair alive. Desktop use has one or
+/// two; the cap only stops long-lived test processes (one mock origin per
+/// test) from accumulating runtimes.
+const MAX_SHARED_CLIENT_ORIGINS: usize = 32;
+
+/// Returns the shared `(api, stream)` client pair for `origin`, building it on
+/// first use. On a poisoned pool lock a private pair is built instead of
+/// failing the request.
+fn shared_client_pair(origin: &str) -> Result<ClientPair> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<HashMap<String, ClientPair>>> =
+        std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let Ok(mut pool) = pool.lock() else {
+        return build_client_pair();
+    };
+    if let Some(pair) = pool.get(origin) {
+        return Ok(pair.clone());
+    }
+    let pair = build_client_pair()?;
+    if pool.len() >= MAX_SHARED_CLIENT_ORIGINS {
+        pool.clear();
+    }
+    pool.insert(origin.to_string(), pair.clone());
+    Ok(pair)
+}
+
+fn build_client_pair() -> Result<ClientPair> {
+    // Client for ordinary API calls (discovery, login, catalog) with safe timeouts.
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(AdultHubError::Http)?;
+
+    // Dedicated client for media streaming. Bounded connect_timeout (10s) and
+    // redirects disabled, but NO total timeout so that long media playback
+    // sessions and seeking are never terminated after 30 seconds.
+    let stream_client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(AdultHubError::Http)?;
+
+    Ok((client, stream_client))
+}
+
+/// Exponential backoff with jitter for retryable transport/server failures:
+/// 150 ms, 300 ms, 600 ms… capped at 2 s.
+fn retry_backoff(attempt: usize) -> Duration {
+    const BASE_MS: u64 = 150;
+    const MAX_BACKOFF: Duration = Duration::from_secs(2);
+    let exponential = BASE_MS.saturating_mul(1u64 << (attempt.saturating_sub(1)).min(4));
+    // Sub-millisecond clock jitter keeps concurrent workers from retrying in
+    // lockstep without pulling in a randomness dependency.
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos() % 250) as u64;
+    Duration::from_millis(exponential + jitter).min(MAX_BACKOFF)
+}
+
+/// Parses a `Retry-After` header value: delta-seconds or an HTTP-date
+/// (RFC 7231), as the remaining wait from now.
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let deadline = parse_http_date(value)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    deadline.checked_sub(now.as_secs()).map(Duration::from_secs)
+}
+
+/// Parses an IMF-fixdate such as `Sun, 06 Nov 1994 08:49:37 GMT` into a unix
+/// timestamp. Two-digit years from the obsolete formats are not handled.
+fn parse_http_date(value: &str) -> Option<u64> {
+    let mut parts = value.split_whitespace();
+    let _day_name = parts.next()?;
+    let day: u32 = parts.next()?.trim_end_matches(',').parse().ok()?;
+    let month = month_index(parts.next()?)? as u64;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut time_parts = parts.next()?.split(':');
+    let hour: u64 = time_parts.next()?.parse().ok()?;
+    let minute: u64 = time_parts.next()?.parse().ok()?;
+    let second: u64 = time_parts.next()?.parse().ok()?;
+    if !matches!(parts.next(), Some("GMT") | None) {
+        return None;
+    }
+    if !(1900..=9999).contains(&year) || day == 0 || day > 31 {
+        return None;
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month as i64, day as i64);
+    Some(days as u64 * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn month_index(name: &str) -> Option<u8> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    Some(MONTHS.iter().position(|m| m.eq_ignore_ascii_case(name))? as u8 + 1)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date
+/// (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 impl fmt::Debug for AdultHubClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let has_token = self.token.read().map(|t| t.is_some()).unwrap_or(false);
@@ -134,22 +257,13 @@ impl AdultHubClient {
         let parsed_base_url = Url::parse(&service_url.normalized)
             .map_err(|e| AdultHubError::InvalidUrl(e.to_string()))?;
 
-        // Client for ordinary API calls (discovery, login, catalog) with safe timeouts.
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(AdultHubError::Http)?;
-
-        // Dedicated client for media streaming. Bounded connect_timeout (10s) and redirects disabled,
-        // but NO total timeout so that long media playback sessions and seeking can continue
-        // indefinitely without being terminated after 30 seconds.
-        let stream_client = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(AdultHubError::Http)?;
+        // Blocking reqwest clients each own a tokio runtime, and every
+        // `AdultHubClient` used identical timeout and redirect settings, so
+        // building a fresh pair per request only threw away the connection
+        // pool (a new TCP + TLS handshake per navigation). One pair per origin
+        // is shared instead; bearer tokens are attached per request and are
+        // never part of the client itself.
+        let (client, stream_client) = shared_client_pair(&service_url.origin)?;
 
         Ok(Self {
             client,
@@ -367,6 +481,10 @@ impl AdultHubClient {
 
     fn get_json_with_retry<T: for<'de> Deserialize<'de>>(&self, url: Url, auth: bool) -> Result<T> {
         const MAX_ATTEMPTS: usize = 3;
+        // A server that asks for a long pause is honoured only up to this cap:
+        // the caller is a UI worker, so waiting minutes would be worse than
+        // surfacing the rate limit.
+        const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -374,14 +492,30 @@ impl AdultHubClient {
             if auth {
                 req = self.attach_auth(req);
             }
+            // `Retry-After` must be read before the response is consumed; it
+            // only steers the next sleep and never leaks into the error value
+            // callers match on.
+            let mut rate_limit_wait: Option<Duration> = None;
             let outcome = match req.send() {
-                Ok(res) => self.handle_response(res),
+                Ok(res) => {
+                    rate_limit_wait = res
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(parse_retry_after)
+                        .map(|delay| delay.min(MAX_RETRY_AFTER));
+                    self.handle_response(res)
+                }
                 Err(err) => Err(AdultHubError::Http(err)),
             };
             match outcome {
                 Ok(val) => return Ok(val),
                 Err(err) if attempt < MAX_ATTEMPTS && err.is_retryable() => {
-                    std::thread::sleep(Duration::from_millis(150 * attempt as u64));
+                    let delay = match (&err, rate_limit_wait) {
+                        (AdultHubError::RateLimited(_), Some(server_asked)) => server_asked,
+                        _ => retry_backoff(attempt),
+                    };
+                    std::thread::sleep(delay);
                 }
                 Err(err) => return Err(err),
             }

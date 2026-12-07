@@ -244,6 +244,8 @@ fn make_poll_tick(
     let mut stall_tracker = StallTracker::default();
     let mut dropouts = DropoutTracker::default();
     let mut toast_ticks: u32 = 0;
+    let mut last_queue_signature = String::new();
+    let mut last_history_signature = String::new();
     move || {
         let Some(ui) = ui_weak.upgrade() else { return };
         if frame_pending.swap(false, Ordering::AcqRel) {
@@ -304,34 +306,56 @@ fn make_poll_tick(
         // Periodic sync of download queue and history (every 500ms / 5 ticks)
         if tick % 5 == 0 {
             let queued = download_mgr.queued_tasks();
-            ui.set_download_queue_count(queued.len() as i32);
-            let queue_entries: Vec<crate::DownloadQueueEntry> = queued
-                .into_iter()
-                .map(|t| crate::DownloadQueueEntry {
-                    item_id: t.item_id.clone().into(),
-                    title: t.item_title.clone().into(),
-                    status_text: "Waiting".into(),
-                })
-                .collect();
-            ui.set_download_queue(std::rc::Rc::new(slint::VecModel::from(queue_entries)).into());
+            if ui.get_download_queue_count() != queued.len() as i32 {
+                ui.set_download_queue_count(queued.len() as i32);
+            }
+            // Rebuilding the models notifies the UI layer; skip the work while
+            // the queued item ids are unchanged (the queue is usually empty).
+            let queue_signature = queued
+                .iter()
+                .map(|t| t.item_id.as_str())
+                .collect::<Vec<_>>()
+                .join("\u{1}");
+            if queue_signature != last_queue_signature {
+                last_queue_signature = queue_signature;
+                let queue_entries: Vec<crate::DownloadQueueEntry> = queued
+                    .into_iter()
+                    .map(|t| crate::DownloadQueueEntry {
+                        item_id: t.item_id.clone().into(),
+                        title: t.item_title.clone().into(),
+                        status_text: "Waiting".into(),
+                    })
+                    .collect();
+                ui.set_download_queue(
+                    std::rc::Rc::new(slint::VecModel::from(queue_entries)).into(),
+                );
+            }
 
             let history = download_mgr.history_items();
-            let history_entries: Vec<crate::DownloadHistoryEntry> = history
-                .into_iter()
-                .map(|h| crate::DownloadHistoryEntry {
-                    item_id: h.item_id.into(),
-                    title: h.title.into(),
-                    file_path: h.file_path.to_string_lossy().to_string().into(),
-                    size_text: crate::download::format_download_bytes(
-                        h.file_size_bytes,
-                        h.file_size_bytes,
-                    )
-                    .into(),
-                })
-                .collect();
-            ui.set_download_history(
-                std::rc::Rc::new(slint::VecModel::from(history_entries)).into(),
-            );
+            let history_signature = history
+                .iter()
+                .map(|h| format!("{}\u{1}{}", h.item_id, h.file_size_bytes))
+                .collect::<Vec<_>>()
+                .join("\u{1}");
+            if history_signature != last_history_signature {
+                last_history_signature = history_signature;
+                let history_entries: Vec<crate::DownloadHistoryEntry> = history
+                    .into_iter()
+                    .map(|h| crate::DownloadHistoryEntry {
+                        item_id: h.item_id.into(),
+                        title: h.title.into(),
+                        file_path: h.file_path.to_string_lossy().to_string().into(),
+                        size_text: crate::download::format_download_bytes(
+                            h.file_size_bytes,
+                            h.file_size_bytes,
+                        )
+                        .into(),
+                    })
+                    .collect();
+                ui.set_download_history(
+                    std::rc::Rc::new(slint::VecModel::from(history_entries)).into(),
+                );
+            }
         }
 
         let idle = report_player_state(

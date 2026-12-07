@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::UNIX_EPOCH;
@@ -13,7 +15,19 @@ use super::{CARD_ARTWORK_WIDTH, DETAIL_ARTWORK_WIDTH};
 
 const DEFAULT_CACHE_LIMIT_MB: usize = 256;
 
+/// How many stored images trigger a prune check at the latest.
+const PRUNE_EVERY_STORES: usize = 64;
+
 static CACHE_LIMIT_MB: AtomicUsize = AtomicUsize::new(DEFAULT_CACHE_LIMIT_MB);
+
+/// Bytes currently in the cache dir, maintained in memory as images are
+/// written and removed; every prune re-syncs it with a directory scan. Zero
+/// until the first prune of the session, so the first store always scans once.
+static CACHE_SIZE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+static STORES_SINCE_PRUNE: AtomicUsize = AtomicUsize::new(0);
+
+static PRUNE_SYNCED: AtomicBool = AtomicBool::new(false);
 
 static CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -102,13 +116,26 @@ pub fn invalidate_cached_image(url: &str) {
     };
     for variant in cache_url_variants(url) {
         let path = url_to_cache_path_without_create(&variant);
-        let _ = std::fs::remove_file(path);
+        remove_cached_file(&path);
         // Fetches store the resolver derivative keyed by the `w` URL.
         for width in [CARD_ARTWORK_WIDTH, DETAIL_ARTWORK_WIDTH] {
             let widened = with_artwork_width(&variant, width);
             if widened != variant {
-                let _ = std::fs::remove_file(url_to_cache_path_without_create(&widened));
+                remove_cached_file(&url_to_cache_path_without_create(&widened));
             }
+        }
+    }
+}
+
+/// Deletes one cache entry and keeps the in-memory size accounting honest.
+fn remove_cached_file(path: &std::path::Path) {
+    let size = std::fs::metadata(path).map(|meta| meta.len()).ok();
+    if std::fs::remove_file(path).is_ok() {
+        if let Some(size) = size {
+            CACHE_SIZE_BYTES.fetch_sub(
+                size.min(CACHE_SIZE_BYTES.load(Ordering::Relaxed)),
+                Ordering::Relaxed,
+            );
         }
     }
 }
@@ -181,11 +208,18 @@ fn clear_cache_files() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+    CACHE_SIZE_BYTES.store(0, Ordering::Relaxed);
+    STORES_SINCE_PRUNE.store(0, Ordering::Relaxed);
+    PRUNE_SYNCED.store(true, Ordering::Relaxed);
 }
 
 fn prune_cache(limit_bytes: usize, keep: Option<&std::path::PathBuf>) {
     let dir = cache_dir();
     let Ok(entries) = std::fs::read_dir(dir) else {
+        // Nothing on disk: the accounting is a settled zero.
+        CACHE_SIZE_BYTES.store(0, Ordering::Relaxed);
+        STORES_SINCE_PRUNE.store(0, Ordering::Relaxed);
+        PRUNE_SYNCED.store(true, Ordering::Relaxed);
         return;
     };
 
@@ -205,21 +239,25 @@ fn prune_cache(limit_bytes: usize, keep: Option<&std::path::PathBuf>) {
         })
         .collect::<Vec<_>>();
     let mut total = files.iter().map(|(_, size, _)| *size).sum::<usize>();
-    if total <= limit_bytes {
-        return;
+    if total > limit_bytes {
+        files.sort_by_key(|(_, _, modified)| *modified);
+        for (path, size, _) in files {
+            if total <= limit_bytes {
+                break;
+            }
+            if keep.is_some_and(|keep| keep == &path) {
+                continue;
+            }
+            if std::fs::remove_file(path).is_ok() {
+                total = total.saturating_sub(size);
+            }
+        }
     }
-    files.sort_by_key(|(_, _, modified)| *modified);
-    for (path, size, _) in files {
-        if total <= limit_bytes {
-            break;
-        }
-        if keep.is_some_and(|keep| keep == &path) {
-            continue;
-        }
-        if std::fs::remove_file(path).is_ok() {
-            total = total.saturating_sub(size);
-        }
-    }
+    // One scan maintains the in-memory accounting instead of rescanning the
+    // directory on every stored image.
+    CACHE_SIZE_BYTES.store(total as u64, Ordering::Relaxed);
+    STORES_SINCE_PRUNE.store(0, Ordering::Relaxed);
+    PRUNE_SYNCED.store(true, Ordering::Relaxed);
 }
 
 pub fn url_to_cache_path(url: &str) -> PathBuf {
@@ -267,10 +305,19 @@ fn cache_temp_path(path: &std::path::Path) -> PathBuf {
 }
 
 pub(crate) fn discard_corrupt_cache_entry(url: &str, path: &std::path::Path) {
-    let removed = CACHE_WRITE_LOCK
-        .lock()
-        .ok()
-        .is_some_and(|_guard| std::fs::remove_file(path).is_ok());
+    let removed = CACHE_WRITE_LOCK.lock().ok().is_some_and(|_guard| {
+        let size = std::fs::metadata(path).map(|meta| meta.len()).ok();
+        std::fs::remove_file(path)
+            .map(|()| {
+                if let Some(size) = size {
+                    CACHE_SIZE_BYTES.fetch_sub(
+                        size.min(CACHE_SIZE_BYTES.load(Ordering::Relaxed)),
+                        Ordering::Relaxed,
+                    );
+                }
+            })
+            .is_ok()
+    });
     crate::diagnostics::GLOBAL_LOG.w(
         "Thumbnail",
         &format!(
@@ -301,8 +348,17 @@ pub(crate) fn store_cached_artwork(url: &str, image: &image::RgbaImage) {
         return;
     }
     let path = url_to_cache_path(url);
-    prune_cache(limit_bytes.saturating_sub(encoded.len()), Some(&path));
-    if write_cache_atomically(&path, &encoded) {
+    if !write_cache_atomically(&path, &encoded) {
+        return;
+    }
+    CACHE_SIZE_BYTES.fetch_add(encoded.len() as u64, Ordering::Relaxed);
+    let stores = STORES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
+    // Pruning is amortised: on the first store of the session (which resyncs
+    // the accounting with the directory), when the accounting crosses the
+    // limit, or every PRUNE_EVERY_STORES writes. The previous code scanned the
+    // whole cache directory twice per stored image.
+    let over_limit = CACHE_SIZE_BYTES.load(Ordering::Relaxed) > limit_bytes as u64;
+    if !PRUNE_SYNCED.load(Ordering::Relaxed) || over_limit || stores >= PRUNE_EVERY_STORES {
         prune_cache(limit_bytes, Some(&path));
     }
 }

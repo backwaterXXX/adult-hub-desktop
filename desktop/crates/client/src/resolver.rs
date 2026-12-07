@@ -29,13 +29,17 @@ impl ResolverError {
     pub fn is_retryable(&self) -> bool {
         match self {
             ResolverError::Http(e) => {
-                if e.is_timeout() || e.is_connect() {
+                // Transport failures worth another attempt are the ones that
+                // never produced a response (connect, timeout, send) or an
+                // explicit 429/5xx. Builder/decode/body failures are permanent
+                // and must fail fast instead of burning the retry budget.
+                if e.is_connect() || e.is_timeout() || e.is_request() {
                     return true;
                 }
                 if let Some(status) = e.status() {
                     status.as_u16() == 429 || status.is_server_error()
                 } else {
-                    true
+                    false
                 }
             }
             ResolverError::Status(code, _) => *code == 429 || *code >= 500,

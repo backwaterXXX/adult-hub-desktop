@@ -2,11 +2,13 @@
 
 use super::PhashCoordinator;
 use super::PhashUiStatus;
+use super::coordinator::PollQueue;
 use super::inputs::GenerationInputs;
 use super::status::{is_active_state, is_success_state, is_terminal_state, status_key};
 use crate::diagnostics::GLOBAL_LOG;
 use adult_hub_client::{PhashGenerationResponse, ResolverClient, ResolverError};
 use adult_hub_storage::{LocalStore, StoredPhashJob};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +26,11 @@ pub(super) struct PhashJobContext<'a> {
     pub(super) client: &'a ResolverClient,
     pub(super) statuses: &'a RwLock<HashMap<String, PhashUiStatus>>,
     pub(super) cancelled: &'a AtomicBool,
+    /// The shared status-poll queue the job hands active tasks to.
+    pub(super) poll_queue: &'a PollQueue,
+    /// Set when a poll task was queued, so the job thread knows the in-flight
+    /// key now belongs to the poller and must not be released on exit.
+    pub(super) poll_enqueued: &'a Cell<bool>,
 }
 
 pub(super) const SUPPORTED_DECODER_PROFILES: [&str; 2] =
@@ -71,17 +78,9 @@ pub(super) fn report_stored_job(
 
     if is_active_state(&st.state) {
         if let Some(ref job_id) = st.job_id {
-            PhashCoordinator::poll_status(
-                job.video_id,
-                job_id,
-                job.resolver_scope,
-                job.resolver_url,
-                job.token.unwrap_or_default(),
-                job.store,
-                job.client,
-                job.statuses,
-                job.cancelled,
-            );
+            // The shared poll dispatcher owns the polling from here; the job
+            // thread exits instead of sleeping in a poll loop.
+            PhashCoordinator::enqueue_poll(job, job_id);
             return true;
         }
     }
@@ -259,17 +258,7 @@ pub(super) fn record_accepted_generation(
         let _ = job.store.save_phash_job(&done_rec);
         publish_phash_message(job, "Video matching complete", true);
     } else if is_active_state(&state) || state.is_empty() {
-        PhashCoordinator::poll_status(
-            job.video_id,
-            &job_id,
-            job.resolver_scope,
-            job.resolver_url,
-            inputs.token,
-            job.store,
-            job.client,
-            job.statuses,
-            job.cancelled,
-        );
+        PhashCoordinator::enqueue_poll(job, &job_id);
     } else {
         publish_phash_status(job, PhashCoordinator::status_for(&rec));
     }

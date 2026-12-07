@@ -185,6 +185,54 @@ pub(super) fn download_hls_stream(
     false
 }
 
+/// The HTTP clients shared by every queued download. Building a client per
+/// task threw away the connection pool between sequential queue items; both
+/// live for the process and are cheap to reuse.
+struct DownloadClients {
+    /// Requests without credentials: default redirect handling.
+    plain: reqwest::blocking::Client,
+    /// Requests carrying the account token: redirects are followed only
+    /// within the origin of the original request, which the policy reads
+    /// from the redirect chain's first URL so one client serves every task.
+    credential_safe: reqwest::blocking::Client,
+}
+
+fn download_clients() -> Result<&'static DownloadClients, String> {
+    static CLIENTS: std::sync::OnceLock<Option<DownloadClients>> = std::sync::OnceLock::new();
+    CLIENTS
+        .get_or_init(|| {
+            let plain = reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .build()
+                .ok()?;
+            let credential_safe = reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    let original_origin = attempt
+                        .previous()
+                        .first()
+                        .map(|url| url.origin().ascii_serialization());
+                    if attempt.previous().len() >= 10 {
+                        attempt.error("too many redirects")
+                    } else if original_origin.is_some_and(|origin| {
+                        attempt.url().origin().ascii_serialization() == origin
+                    }) {
+                        attempt.follow()
+                    } else {
+                        attempt.stop()
+                    }
+                }))
+                .build()
+                .ok()?;
+            Some(DownloadClients {
+                plain,
+                credential_safe,
+            })
+        })
+        .as_ref()
+        .ok_or_else(|| "HTTP client error: could not build the download client".to_string())
+}
+
 /// Where a queued download actually reads from, plus the identity that lets a
 /// partial file be matched to its source.
 pub(super) struct ResolvedDownloadSource {
@@ -346,32 +394,15 @@ pub(super) fn negotiate_stream(
     download_started: Instant,
     session: Option<&adult_hub_storage::Session>,
 ) -> Result<NegotiatedStream, String> {
-    // A request that carries the account token may only follow redirects within
-    // its own origin. reqwest does not strip custom credential headers on
-    // cross-host redirects, so the default policy would leak the token.
-    let redirect_policy = if download_headers.is_empty() {
-        reqwest::redirect::Policy::default()
+    // A request that carries the account token may only follow redirects
+    // within its own origin. reqwest does not strip custom credential headers
+    // on cross-host redirects, so the default policy would leak the token.
+    let clients = download_clients()?;
+    let client = if download_headers.is_empty() {
+        &clients.plain
     } else {
-        let origin = url::Url::parse(download_url)
-            .ok()
-            .map(|url| url.origin().ascii_serialization())
-            .unwrap_or_default();
-        reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                attempt.error("too many redirects")
-            } else if attempt.url().origin().ascii_serialization() == origin {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        })
+        &clients.credential_safe
     };
-
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .redirect(redirect_policy)
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
 
     let send_stream_request = |range_offset: u64,
                                hdrs: &[(String, String)]|

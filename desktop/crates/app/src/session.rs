@@ -2,22 +2,73 @@ use adult_hub_client::{PlayMethod, TvItem};
 use adult_hub_storage::{LocalStore, TelegramProgressRecord};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Duration;
 
 pub const RESUME_THRESHOLD_MIN_MS: u64 = 15_000;
 pub const RESUME_EXCLUSION_END_MS: u64 = 30_000;
 pub const COMPLETION_FRACTION: f64 = 0.90;
 
+/// One queued progress checkpoint. The worker applies them in FIFO order, so
+/// writes land in exactly the order the UI thread issued them.
+enum CheckpointCommand {
+    Write {
+        item: Box<TvItem>,
+        position_ms: u64,
+        duration_ms: u64,
+        is_ended: bool,
+    },
+    /// Acknowledged once every earlier command has been applied.
+    Sync(Sender<()>),
+    Shutdown,
+}
+
 pub struct PlaybackSessionController {
     request_counter: AtomicU64,
     local_store: Arc<LocalStore>,
+    /// `None` when the worker thread could not be started; writes then run
+    /// inline exactly as they did before the worker existed.
+    checkpoint_tx: Option<Sender<CheckpointCommand>>,
+    checkpoint_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PlaybackSessionController {
     pub fn new(local_store: Arc<LocalStore>) -> Self {
+        let (checkpoint_tx, checkpoint_rx) = std::sync::mpsc::channel::<CheckpointCommand>();
+        let worker_store = local_store.clone();
+        // The SQLite writes move off the UI thread: the store's single
+        // connection can legally stall a caller for busy_timeout (5 s), which
+        // must never be the event loop.
+        let (checkpoint_tx, checkpoint_worker) = match std::thread::Builder::new()
+            .name("progress-checkpoint".into())
+            .spawn(move || checkpoint_worker_loop(worker_store, checkpoint_rx))
+        {
+            Ok(handle) => (Some(checkpoint_tx), Some(handle)),
+            Err(error) => {
+                log::warn!("progress checkpoint worker not started: {error}");
+                (None, None)
+            }
+        };
         Self {
             request_counter: AtomicU64::new(0),
             local_store,
+            checkpoint_tx,
+            checkpoint_worker,
         }
+    }
+
+    /// Blocks until every checkpoint queued so far has been written to the
+    /// store, so terminal paths (window close, EOF) stay durable.
+    pub fn flush_pending_checkpoints(&self) {
+        let Some(tx) = &self.checkpoint_tx else {
+            return;
+        };
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+        if tx.send(CheckpointCommand::Sync(ack_tx)).is_err() {
+            return;
+        }
+        // Never hang the caller if the worker died with queued work.
+        let _ = ack_rx.recv_timeout(Duration::from_secs(5));
     }
 
     pub fn next_request_id(&self) -> u64 {
@@ -150,12 +201,32 @@ impl PlaybackSessionController {
         duration_ms: u64,
         is_ended: bool,
     ) {
+        let Some(tx) = &self.checkpoint_tx else {
+            // No worker: apply inline, preserving the old synchronous path.
+            Self::apply_checkpoint(&self.local_store, item, position_ms, duration_ms, is_ended);
+            return;
+        };
+        let _ = tx.send(CheckpointCommand::Write {
+            item: Box::new(item.clone()),
+            position_ms,
+            duration_ms,
+            is_ended,
+        });
+    }
+
+    /// The store writes that back `checkpoint_progress`; runs on the worker
+    /// thread (or inline when the worker is unavailable).
+    fn apply_checkpoint(
+        local_store: &LocalStore,
+        item: &TvItem,
+        position_ms: u64,
+        duration_ms: u64,
+        is_ended: bool,
+    ) {
         // The local row keyed by item.id is written for EVERY item, so a
         // position saved on one surface is found by every other surface even
         // before the server reports progress back.
-        let _ = self
-            .local_store
-            .save_progress("local", &item.id, position_ms, duration_ms);
+        let _ = local_store.save_progress("local", &item.id, position_ms, duration_ms);
 
         let prov_id = item
             .provider_video_id
@@ -170,7 +241,7 @@ impl PlaybackSessionController {
         };
 
         if Self::is_playback_completed(position_ms, duration_ms, is_ended) {
-            let _ = self.local_store.mark_telegram_played(
+            let _ = local_store.mark_telegram_played(
                 prov_id,
                 true,
                 Some(&item.title),
@@ -188,7 +259,7 @@ impl PlaybackSessionController {
                 is_played: false,
                 updated_at: 0,
             };
-            let _ = self.local_store.save_telegram_progress(&rec);
+            let _ = local_store.save_telegram_progress(&rec);
         }
     }
 
@@ -232,6 +303,45 @@ impl PlaybackSessionController {
         }
 
         Err("Adult Hub playback descriptor is required for this item".into())
+    }
+}
+
+fn checkpoint_worker_loop(store: Arc<LocalStore>, rx: Receiver<CheckpointCommand>) {
+    loop {
+        let Ok(command) = rx.recv() else {
+            break;
+        };
+        match command {
+            CheckpointCommand::Write {
+                item,
+                position_ms,
+                duration_ms,
+                is_ended,
+            } => {
+                PlaybackSessionController::apply_checkpoint(
+                    &store,
+                    &item,
+                    position_ms,
+                    duration_ms,
+                    is_ended,
+                );
+            }
+            CheckpointCommand::Sync(ack) => {
+                let _ = ack.send(());
+            }
+            CheckpointCommand::Shutdown => break,
+        }
+    }
+}
+
+impl Drop for PlaybackSessionController {
+    fn drop(&mut self) {
+        if let Some(tx) = &self.checkpoint_tx {
+            let _ = tx.send(CheckpointCommand::Shutdown);
+        }
+        if let Some(worker) = self.checkpoint_worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -363,6 +473,9 @@ mod tests {
 
         for item in [&mut library_item, &mut tg_item] {
             ctrl.checkpoint_progress(item, 19_000, 600_000, false);
+            // The periodic checkpoint now lands on a worker thread; the
+            // resume assertions below read the store immediately.
+            ctrl.flush_pending_checkpoints();
             let resume =
                 PlaybackSessionController::resolve_item_resume_position(&store, &ctrl, item);
             assert_eq!(resume, Some(19_000), "resume lost for {}", item.id);

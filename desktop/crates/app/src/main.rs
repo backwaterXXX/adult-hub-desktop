@@ -103,7 +103,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "opening local store at {db_path:?} failed ({err}), falling back to in-memory store"
             );
             store_fallback_reason = Some(err.to_string());
-            Arc::new(LocalStore::open_in_memory().expect("in-memory sqlite store"))
+            match LocalStore::open_in_memory() {
+                Ok(store) => Arc::new(store),
+                Err(mem_err) => {
+                    // Without any store the app cannot start; fail through the
+                    // startup-error path instead of panicking in the fallback.
+                    let message = format!(
+                        "cannot open the local store at {db_path:?} ({err}) and the in-memory fallback failed ({mem_err})"
+                    );
+                    fatal_startup_error(&message);
+                    return Err(message.into());
+                }
+            }
         }
     };
 
