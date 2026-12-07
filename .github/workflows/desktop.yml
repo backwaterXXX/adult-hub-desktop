@@ -114,7 +114,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libmpv-dev libsqlite3-dev libssl-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libegl1-mesa-dev libx11-dev \
-            libxcursor-dev libxrandr-dev libxi-dev libasound2-dev libpulse-dev dpkg-dev
+            libxcursor-dev libxrandr-dev libxi-dev libasound2-dev libpulse-dev dpkg-dev \
+            lld
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -127,6 +128,10 @@ jobs:
           workspaces: "desktop -> desktop/target"
 
       - name: Build Linux release binary
+        env:
+          # Release artifacts link with lld: faster links under thin LTO and a
+          # slightly smaller binary. Local builds keep the default linker.
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
         run: |
           cargo build --locked --manifest-path desktop/Cargo.toml --release
           mkdir -p bin
