@@ -41,10 +41,10 @@ impl BufferProfile {
                 "Quick startup with 48 MB buffer & 15s readahead. Best for rapid browsing on high-speed connections."
             }
             Self::Standard => {
-                "Balanced 160 MB buffer & 45s readahead (3.5s resume wait). Smooth 1080p and general 4K streaming."
+                "Balanced 160 MB buffer & 45s readahead (1.5s resume wait). Smooth 1080p and general 4K streaming."
             }
             Self::Large => {
-                "Deep 384 MB buffer & 90s readahead with 5.5s resume threshold. Resilient against bandwidth dips and 4K seek stalls."
+                "Deep 384 MB buffer & 90s readahead with 2.5s resume threshold. Resilient against bandwidth dips and 4K seek stalls."
             }
             Self::LowMemory => {
                 "Minimal 24 MB RAM footprint & 8s readahead. Conserves memory on low-spec systems."
@@ -91,8 +91,8 @@ impl BufferProfile {
     pub fn cache_pause_wait(&self) -> &'static str {
         match self {
             Self::FastStart => "1.5",
-            Self::Standard => "3.5",
-            Self::Large => "5.5",
+            Self::Standard => "1.5",
+            Self::Large => "2.5",
             Self::LowMemory => "1.5",
         }
     }

@@ -95,7 +95,7 @@ fn buffer_profile_parameters() {
             "160M",
             "45",
             "45",
-            "3.5",
+            "1.5",
         ),
         (
             BufferProfile::Large,
@@ -104,7 +104,7 @@ fn buffer_profile_parameters() {
             "384M",
             "90",
             "90",
-            "5.5",
+            "2.5",
         ),
         (
             BufferProfile::LowMemory,
