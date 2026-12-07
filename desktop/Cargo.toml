@@ -47,3 +47,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = 0
 
+# Release binaries ship to users: thin LTO across crates and symbol stripping
+# shrink the executables. Backtraces keep source locations through the panic
+# message even without a symbol table, and the update packages carry their own
+# SHA-256, so stripped symbols do not affect verification.
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
