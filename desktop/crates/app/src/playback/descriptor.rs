@@ -278,7 +278,10 @@ mod tests {
             Some("empty_rendition"),
         )
         .expect("an unusable rendition falls back to the automatic stream");
-        assert_eq!(empty_path_fallback, url);
+        assert_eq!(
+            empty_path_fallback,
+            "http://127.0.0.1:8090/api/v1/playback/stream/default"
+        );
 
         // 4. Enforces single-origin client policy (rejects cross-origin stream path specifically)
         let hostile_descriptor = PlaybackDescriptorDto {
