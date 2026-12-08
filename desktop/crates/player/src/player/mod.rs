@@ -26,7 +26,7 @@ pub use errors::{PlayerError, Result};
 pub use events::PlayerEvent;
 pub use handle::{Player, Track, TrackKind};
 pub use render::{ProcAddressFn, RenderContext};
-pub use stats::{PlaybackStats, StallSummary, format_file_size};
+pub use stats::{PlaybackStats, SeekResumeSummary, StallSummary, format_file_size};
 pub use url::{LoadRequest, parse_header, sanitize_media_url};
 
 pub const CLIENT_API_VERSION: u64 = 2 << 16;

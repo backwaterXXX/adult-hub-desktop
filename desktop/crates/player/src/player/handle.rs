@@ -40,6 +40,7 @@ pub struct Player {
     pub(super) last_seek: Mutex<Option<Instant>>,
     pub(super) last_load_time: Mutex<Option<Instant>>,
     pub(super) stall_summary: Mutex<StallSummary>,
+    pub(super) seek_resume_summary: Mutex<SeekResumeSummary>,
     pub(super) transfer_sampler: Mutex<Option<(Instant, u64, Option<f64>)>>,
     pub(super) current_quality: Mutex<Option<String>>,
 }
@@ -185,6 +186,7 @@ impl Player {
             last_seek: Mutex::new(None),
             last_load_time: Mutex::new(None),
             stall_summary: Mutex::new(StallSummary::default()),
+            seek_resume_summary: Mutex::new(SeekResumeSummary::default()),
             transfer_sampler: Mutex::new(None),
             current_quality: Mutex::new(None),
         })
@@ -326,6 +328,10 @@ impl Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
         self.reset_stall_stats();
         *self
+            .seek_resume_summary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = SeekResumeSummary::default();
+        *self
             .transfer_sampler
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -443,6 +449,16 @@ impl Player {
         s.stall_count = count;
         s.total_stalled_duration_secs = total_dur;
         s.last_stall_diagnosis = diag;
+    }
+
+    pub fn update_seek_resume_summary(&self, count: u32, total_ms: f64, last_ms: Option<f64>) {
+        let mut s = self
+            .seek_resume_summary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.count = count;
+        s.total_ms = total_ms;
+        s.last_ms = last_ms;
     }
 
     pub fn reset_stall_stats(&self) {

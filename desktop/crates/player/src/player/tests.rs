@@ -54,6 +54,9 @@ fn stats_hud_text_formatting() {
         stall_count: 1,
         total_stalled_duration_secs: 2.1,
         last_stall_diagnosis: Some("TransientBandwidthDrop".into()),
+        seek_resume_ms: Some(420.0),
+        seek_resume_avg_ms: Some(380.0),
+        seek_resume_count: 12,
         file_size: Some(104_857_600),
         quality_variant: Some("1080p (Original)".into()),
     };
@@ -70,6 +73,7 @@ fn stats_hud_text_formatting() {
     assert!(hud.contains("Video Bitrate: 5.00 Mbit/s (5000 kbit/s)"));
     assert!(hud.contains("Download Rate: 40.00 Mbit/s (4.77 MB/s)"));
     assert!(hud.contains("Stalls: 1 (2.1 s total) - TransientBandwidthDrop"));
+    assert!(hud.contains("Seek Resume: 420 ms · avg 380 ms (12)"));
     assert!(hud.contains("Dropped Frames: 2"));
     assert!(hud.contains("Pixel format: yuv420p"));
     assert!(hud.contains("Color: bt709 / bt709 (SDR mapped)"));

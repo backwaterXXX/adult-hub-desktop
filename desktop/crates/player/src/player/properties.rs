@@ -195,6 +195,17 @@ impl Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
 
+        let seek_resume = self
+            .seek_resume_summary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let seek_resume_avg_ms = if seek_resume.count > 0 {
+            Some(seek_resume.total_ms / seek_resume.count as f64)
+        } else {
+            None
+        };
+
         PlaybackStats {
             video_codec: video_codec.clone(),
             audio_codec,
@@ -228,6 +239,9 @@ impl Player {
             stall_count: stall.stall_count,
             total_stalled_duration_secs: stall.total_stalled_duration_secs,
             last_stall_diagnosis: stall.last_stall_diagnosis,
+            seek_resume_ms: seek_resume.last_ms,
+            seek_resume_avg_ms,
+            seek_resume_count: seek_resume.count,
             file_size: self.get_u64("file-size"),
             quality_variant: self
                 .current_quality

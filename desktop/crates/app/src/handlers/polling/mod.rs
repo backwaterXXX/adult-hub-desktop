@@ -16,7 +16,7 @@ mod player_state;
 mod recovery;
 
 use events::handle_event;
-use player_state::{PlaybackRecovery, StallTracker, report_player_state};
+use player_state::{PlaybackRecovery, SeekResumeTracker, StallTracker, report_player_state};
 use recovery::DropoutTracker;
 
 const MAX_AUTOMATIC_RETRIES: u8 = 3;
@@ -242,6 +242,7 @@ fn make_poll_tick(
     let mut tick: u64 = 0;
     let mut recovery = PlaybackRecovery::default();
     let mut stall_tracker = StallTracker::default();
+    let mut seek_tracker = SeekResumeTracker::default();
     let mut dropouts = DropoutTracker::default();
     let mut toast_ticks: u32 = 0;
     let mut last_queue_signature = String::new();
@@ -365,6 +366,7 @@ fn make_poll_tick(
             &mut tick,
             &mut recovery,
             &mut stall_tracker,
+            &mut seek_tracker,
             &mut dropouts,
         );
 

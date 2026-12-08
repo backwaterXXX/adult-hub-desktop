@@ -27,6 +27,9 @@ pub struct PlaybackStats {
     pub stall_count: u32,
     pub total_stalled_duration_secs: f64,
     pub last_stall_diagnosis: Option<String>,
+    pub seek_resume_ms: Option<f64>,
+    pub seek_resume_avg_ms: Option<f64>,
+    pub seek_resume_count: u32,
     pub file_size: Option<u64>,
     pub quality_variant: Option<String>,
 }
@@ -160,6 +163,15 @@ impl PlaybackStats {
             ));
         }
 
+        if self.seek_resume_count > 0 {
+            let last = self.seek_resume_ms.unwrap_or(0.0);
+            let avg = self.seek_resume_avg_ms.unwrap_or(0.0);
+            lines.push(format!(
+                "Seek Resume: {last:.0} ms · avg {avg:.0} ms ({})",
+                self.seek_resume_count
+            ));
+        }
+
         if let (Some(primaries), Some(gamma)) = (&self.color_primaries, &self.gamma) {
             lines.push(format!("Color: {primaries} / {gamma} (SDR mapped)"));
         }
@@ -180,4 +192,11 @@ pub struct StallSummary {
     pub stall_count: u32,
     pub total_stalled_duration_secs: f64,
     pub last_stall_diagnosis: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SeekResumeSummary {
+    pub count: u32,
+    pub total_ms: f64,
+    pub last_ms: Option<f64>,
 }

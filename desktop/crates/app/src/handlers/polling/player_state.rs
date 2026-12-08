@@ -88,6 +88,63 @@ pub struct StallTracker {
     pub active_generation: u64,
 }
 
+/// Measures the user-felt cost of a seek: from the seek command until the
+/// demuxer is delivering data at the new position again.
+#[derive(Default)]
+pub struct SeekResumeTracker {
+    /// The seek currently being timed, if any.
+    started: Option<Instant>,
+    /// The seek whose measurement already finished; prevents re-arming on the
+    /// still-remembered `last_seek` value of an already measured seek.
+    measured_seek: Option<Instant>,
+    count: u32,
+    total_ms: f64,
+    last_ms: Option<f64>,
+}
+
+/// One tick of seek-resume accounting: arm on a fresh seek, finish once the
+/// player is flowing at the target position again.
+fn poll_seek_resume(player: &Player, ui: &MainWindow, tracker: &mut SeekResumeTracker) {
+    if let Some(seek_time) = player
+        .last_seek_time()
+        .filter(|time| tracker.measured_seek != Some(*time))
+        && tracker.started != Some(seek_time)
+    {
+        tracker.started = Some(seek_time);
+    }
+    let Some(start) = tracker.started else { return };
+
+    let paused_for_cache = player.get_string("paused-for-cache").as_deref() == Some("yes");
+    let user_paused = player.is_paused() && !paused_for_cache;
+    if user_paused {
+        // A seek while paused is not a resume-latency sample.
+        tracker.measured_seek = player.last_seek_time();
+        tracker.started = None;
+        return;
+    }
+
+    let idle = player.get_string("idle-active").as_deref() == Some("yes");
+    let seeking = player.get_string("seeking").as_deref() == Some("yes");
+    let cache_secs = player.get_f64("demuxer-cache-duration").unwrap_or(0.0);
+    let flowing =
+        ui.get_player_media_loaded() && !idle && !seeking && !paused_for_cache && cache_secs > 0.05;
+    if !flowing {
+        return;
+    }
+
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    tracker.started = None;
+    tracker.measured_seek = player.last_seek_time();
+    tracker.count += 1;
+    tracker.total_ms += elapsed_ms;
+    tracker.last_ms = Some(elapsed_ms);
+    player.update_seek_resume_summary(tracker.count, tracker.total_ms, tracker.last_ms);
+    crate::log_debug(&format!(
+        "playback: seek #{} resumed in {elapsed_ms:.0} ms",
+        tracker.count
+    ));
+}
+
 #[derive(Default)]
 pub(super) struct PlaybackRecovery {
     pub(super) retries: u8,
@@ -109,6 +166,7 @@ pub(super) fn report_player_state(
     tick: &mut u64,
     recovery: &mut PlaybackRecovery,
     stall_tracker: &mut StallTracker,
+    seek_tracker: &mut SeekResumeTracker,
     dropouts: &mut DropoutTracker,
 ) -> bool {
     if ui.get_player_media_loaded() {
@@ -118,6 +176,7 @@ pub(super) fn report_player_state(
                 active_generation: cur_gen,
                 ..Default::default()
             };
+            *seek_tracker = SeekResumeTracker::default();
         }
 
         let paused_for_cache = player.get_string("paused-for-cache").as_deref() == Some("yes");
@@ -278,6 +337,8 @@ pub(super) fn report_player_state(
     if paused == ui.get_playing() {
         ui.set_playing(!paused);
     }
+
+    poll_seek_resume(player, ui, seek_tracker);
 
     if ui.get_is_switching_movie() && ui.get_player_media_loaded() && ui.get_software_ui_renderer()
     {
