@@ -4,6 +4,9 @@ use super::checks::{CHECK_PARTIAL, Check};
 use super::redact::redact_diagnostics;
 use adult_hub_client::AdultHubClient;
 
+/// How many resolver thumbnails the artwork sample tries before giving up.
+const RESOLVER_IMAGE_SAMPLE_LIMIT: usize = 5;
+
 /// Run a probe on its own thread and give up after `secs`, so a stalled socket
 /// can never leave Settings hanging on "Checking…".
 pub(super) fn timed<T: Send + 'static>(
@@ -192,19 +195,45 @@ pub(super) fn resolver_probe(
             );
         }
     };
-    let Some(image_url) = videos
+    // The admin listing starts at the channel's newest raw messages, which
+    // the catalog sync may not have ingested yet; such items legitimately
+    // have no artwork. Sampling a handful keeps the check from flipping to
+    // "partially working" whenever the single newest message is un-ingested.
+    let image_urls = videos
         .iter()
         .filter_map(|video| video.thumbnail.as_deref())
-        .find_map(crate::thumbnails::resolve_resolver_thumbnail_url)
-    else {
+        .filter_map(crate::thumbnails::resolve_resolver_thumbnail_url)
+        .take(RESOLVER_IMAGE_SAMPLE_LIMIT)
+        .collect::<Vec<_>>();
+    if image_urls.is_empty() {
         return (
             connection,
             Check::skipped("Resolver image sample: no thumbnail in sample"),
         );
-    };
-    match crate::thumbnails::probe_image(&image_url, None) {
-        Ok(()) => (connection, Check::connected("Resolver image sample: OK")),
-        Err(failure) => (
+    }
+    let mut loaded = 0usize;
+    let mut last = None;
+    for url in &image_urls {
+        match crate::thumbnails::probe_image(url, None) {
+            Ok(()) => loaded += 1,
+            Err(failure) => last = Some(failure),
+        }
+    }
+    if loaded > 0 {
+        return (
+            connection,
+            Check::connected(format!(
+                "Resolver image sample: loaded {loaded}/{}",
+                image_urls.len()
+            )),
+        );
+    }
+    match last {
+        None => (
+            connection,
+            Check::skipped("Resolver image sample: no thumbnail in sample"),
+        ),
+        Some(failure) => (
             connection,
             Check::error(format!(
                 "Resolver image sample: {stage} failed — {detail}",
