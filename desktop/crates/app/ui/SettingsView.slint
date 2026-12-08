@@ -1619,11 +1619,21 @@ export component SettingsView inherits Rectangle {
                                             spacing: 8px;
                                             alignment: center;
 
+                                            // A fixed-height child of a layout pins to
+                                            // the cross-axis start, which put the dot
+                                            // at the top border of the status bar. The
+                                            // wrapper stretches to the row height and
+                                            // the dot centres inside it, mirroring the
+                                            // icon-centring idiom used across the UI.
                                             Rectangle {
                                                 width: 8px;
-                                                height: 8px;
-                                                border-radius: 4px;
-                                                background: checkColor(root.resolver-connection-state);
+                                                Rectangle {
+                                                    y: (parent.height - self.height) / 2;
+                                                    width: 8px;
+                                                    height: 8px;
+                                                    border-radius: 4px;
+                                                    background: checkColor(root.resolver-connection-state);
+                                                }
                                             }
 
                                             Text {
@@ -1631,7 +1641,6 @@ export component SettingsView inherits Rectangle {
                                                 color: checkColor(root.resolver-connection-state);
                                                 font-size: HubTheme.metadata-size;
                                                 vertical-alignment: center;
-                                                horizontal-stretch: 1;
                                                 overflow: elide;
                                             }
                                         }
@@ -1719,11 +1728,17 @@ export component SettingsView inherits Rectangle {
                                         for check in root.connection-checks : HorizontalLayout {
                                             spacing: 8px;
 
+                                            // Wrapper keeps the fixed-height dot
+                                            // vertically centred in the check row.
                                             Rectangle {
                                                 width: 8px;
-                                                height: 8px;
-                                                border-radius: 4px;
-                                                background: checkColor(check.state);
+                                                Rectangle {
+                                                    y: (parent.height - self.height) / 2;
+                                                    width: 8px;
+                                                    height: 8px;
+                                                    border-radius: 4px;
+                                                    background: checkColor(check.state);
+                                                }
                                             }
 
                                             Text {
