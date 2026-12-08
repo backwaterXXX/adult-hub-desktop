@@ -604,3 +604,34 @@ fn test_playback_descriptor_rendition_stream_path_resolution() {
         Some("/api/v1/playback/stream/telegram:-100123:456:789")
     );
 }
+
+#[test]
+fn test_wire_prewarm_playback_stream() {
+    let (server_url, handle) = spawn_mock_server(|line, headers, _body| {
+        assert!(line.starts_with("POST /api/v1/playback/prewarm/telegram%3Avid_1 HTTP/1.1"));
+        assert!(headers.contains("authorization: Bearer ah_tok_stream_secret"));
+        (
+            202,
+            vec![("Content-Type", "application/json")],
+            r#"{"status":"started","video_id":"telegram:vid_1"}"#.to_string(),
+        )
+    });
+
+    let client = AdultHubClient::new(&server_url)
+        .expect("init client")
+        .with_token("ah_tok_stream_secret");
+
+    client
+        .prewarm_playback_stream("telegram:vid_1")
+        .expect("prewarm accepted");
+    handle.join().unwrap();
+}
+
+#[test]
+fn test_prewarm_rejects_blank_video_id() {
+    let client = AdultHubClient::new("http://localhost:8090").expect("client init");
+    assert!(matches!(
+        client.prewarm_playback_stream("  "),
+        Err(AdultHubError::InvalidUrl(_))
+    ));
+}

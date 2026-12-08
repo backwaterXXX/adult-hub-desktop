@@ -111,6 +111,13 @@ fn open_item_detail(ui: &MainWindow, ctx: &AppContext, id: String) {
     let content = build_detail_content(&target_item, &local_store, &session_ctrl);
     fill_detail_fields(&ui, &target_item, &content, &artwork);
 
+    // Warm the Telegram resolve chain while the user reads the details, so
+    // the play click does not pay for it. Fire-and-forget; failures are
+    // only logged because playback retries the resolve anyway.
+    if target_item.is_telegram() {
+        spawn_prewarm_stream(&target_item, artwork.session.as_ref());
+    }
+
     // The library size may be missing. Resolve it off the UI thread from
     // trusted sources, keeping "Unavailable" when unknown.
     if target_item.media_size_bytes().is_none() {
@@ -159,6 +166,24 @@ fn open_item_detail(ui: &MainWindow, ctx: &AppContext, id: String) {
             artwork.performer_image_jobs.clone(),
         );
     }
+}
+
+/// Asks the resolver to warm the Telegram resolve chain for this video in the
+/// background. The endpoint is deduped server-side (repeat calls within the
+/// warm TTL are free), so overlapping details opens cost nothing.
+fn spawn_prewarm_stream(item: &TvItem, session: Option<&adult_hub_storage::Session>) {
+    let Some(session) = session else { return };
+    let item_id = item.id.clone();
+    let server_url = session.server_url.clone();
+    let token = session.access_token.clone();
+    std::thread::spawn(move || {
+        let Ok(client) = adult_hub_client::AdultHubClient::new(&server_url) else {
+            return;
+        };
+        if let Err(error) = client.with_token(&token).prewarm_playback_stream(&item_id) {
+            log::debug!("Playback prewarm for {item_id} skipped: {error}");
+        }
+    });
 }
 
 /// Looks the record up (or synthesizes it from the id) and marks it active.

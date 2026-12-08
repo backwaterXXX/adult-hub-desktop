@@ -39,6 +39,24 @@ impl AdultHubClient {
         self.get_json_with_retry(url, true)
     }
 
+    /// Fires `POST /api/v1/playback/prewarm/{video_id}` so the resolver warms
+    /// the Telegram resolve chain while the user is still deciding whether to
+    /// play. Fire-and-forget by design: callers log failures instead of
+    /// surfacing them, and the endpoint is deduped server-side.
+    pub fn prewarm_playback_stream(&self, video_id: &str) -> Result<()> {
+        let clean_id = video_id.trim();
+        if clean_id.is_empty() {
+            return Err(AdultHubError::InvalidUrl("video_id cannot be empty".into()));
+        }
+        let endpoint = format!("/api/v1/playback/prewarm/{}", urlencoding(clean_id));
+        let response = self
+            .attach_auth(self.client.post(self.build_url(&endpoint)?))
+            .timeout(Duration::from_secs(8))
+            .send()?;
+        self.handle_response::<serde_json::Value>(response)?;
+        Ok(())
+    }
+
     /// Resolves and validates a stream path or absolute stream URL strictly enforcing single-origin policy.
     ///
     /// Rejects empty or whitespace paths with `AdultHubError::InvalidUrl`.

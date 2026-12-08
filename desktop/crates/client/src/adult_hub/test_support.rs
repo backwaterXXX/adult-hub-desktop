@@ -68,6 +68,7 @@ where
         let (status, headers, response_body) = handler(&first_line, &headers_part, &body);
         let status_text = match status {
             200 => "200 OK",
+            202 => "202 Accepted",
             206 => "206 Partial Content",
             302 => "302 Found",
             307 => "307 Temporary Redirect",
