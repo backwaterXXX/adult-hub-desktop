@@ -41,13 +41,18 @@ pub(super) fn install_auth_handlers(ui: &MainWindow, ctx: &AppContext) {
                     let normalized = service_url.normalized;
                     let weak = weak.clone();
                     let credential_store = credential_store.clone();
+                    let local_store = local_store.clone();
                     let reporter = reporter.clone();
                     let phash_coord = phash_coord.clone();
                     ui.set_status("Connecting to server...".into());
                     ui.set_status_color(slint::Color::from_rgb_u8(154, 160, 180));
                     std::thread::spawn(move || {
-                        match AdultHubClient::new(&normalized)
-                            .and_then(|client| client.login(&username, &password))
+                        let device_id = local_store.get_or_create_device_id().ok();
+                        match AdultHubClient::new(&normalized).and_then(|client| {
+                            client.login_with_device(
+                                &username, &password, Some("Desktop"), device_id.as_deref(),
+                            )
+                        })
                         {
                             Ok(auth) => {
                                 let session = Session {
