@@ -328,6 +328,10 @@ impl Player {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
         self.reset_stall_stats();
         *self
+            .last_seek
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
             .seek_resume_summary
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = SeekResumeSummary::default();
