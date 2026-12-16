@@ -165,9 +165,17 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             })
         });
         let categories_task = scope.spawn(|| cached_home_categories(&client, &session));
-        // Cheap, unauthenticated and cached by the server: it only runs until
-        // the capability cache is filled for this session.
-        let version_task = scope.spawn(|| client.discover_version());
+        // Cheap and unauthenticated, and asked only until the capability cache
+        // holds this session's answer: no refresh repeats it afterwards.
+        let needs_version =
+            capabilities::cached_capabilities(&ctx_home.catalog_capabilities).is_none();
+        // A cloned handle, so the other tasks keep borrowing the same client.
+        let version_client = client.clone();
+        let version_task = scope.spawn(move || {
+            needs_version
+                .then(|| version_client.discover_version().ok())
+                .flatten()
+        });
         let history_task = scope.spawn(|| {
             client.get_catalog_videos(&adult_hub_client::CatalogVideosQuery {
                 limit: Some(16),
@@ -182,7 +190,7 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         };
         (
             discovery_task.join().unwrap_or_else(|_| Err(task_error())),
-            version_task.join().unwrap_or_else(|_| Err(task_error())),
+            version_task.join().unwrap_or(None),
             random_task.join().unwrap_or_else(|_| Err(task_error())),
             performer_task.join().unwrap_or_else(|_| Err(task_error())),
             categories_task
@@ -198,7 +206,7 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
     // reports. A failed probe leaves the cache empty instead of guessing.
     let caps_cache = ctx_home.catalog_capabilities.clone();
     if capabilities::cached_capabilities(&caps_cache).is_none() {
-        if let Ok(version) = version_res {
+        if let Some(version) = version_res {
             capabilities::remember_capabilities(
                 &caps_cache,
                 capabilities::capabilities_for_version(&version.server_version),

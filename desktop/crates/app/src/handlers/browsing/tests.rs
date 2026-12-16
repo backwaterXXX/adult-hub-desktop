@@ -960,20 +960,26 @@ fn metadata_filters_keep_rows_whose_metadata_cannot_answer_them() {
     item.height = Some(1080);
     let unknown = TvItem::new("b", "B");
 
-    let mut year = CatalogFilters::default();
-    year.year = Some(2024);
+    let year = CatalogFilters {
+        year: Some(2024),
+        ..Default::default()
+    };
     assert!(year.accepts(&item));
     assert!(year.accepts(&unknown), "a missing year is not a wrong year");
 
-    let mut wrong_year = CatalogFilters::default();
-    wrong_year.year = Some(2019);
+    let wrong_year = CatalogFilters {
+        year: Some(2019),
+        ..Default::default()
+    };
     assert!(
         !wrong_year.accepts(&item),
         "a known, wrong year is excluded"
     );
 
-    let mut height = CatalogFilters::default();
-    height.min_height = Some(2160);
+    let height = CatalogFilters {
+        min_height: Some(2160),
+        ..Default::default()
+    };
     assert!(!height.accepts(&item));
     assert!(height.accepts(&unknown));
 
