@@ -24,7 +24,7 @@ impl AdultHubClient {
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let dto: WatchProgressDto = self.handle_response(res)?;
+        let dto: WatchProgressDto = self.handle_response(res, None)?;
         Ok(Some(dto))
     }
 
@@ -52,7 +52,7 @@ impl AdultHubClient {
 
         let req = self.attach_auth(self.client.put(url).json(request));
         let res = req.send()?;
-        self.handle_response(res)
+        self.handle_response(res, None)
     }
 
     /// Alias for `put_watch_progress`.
@@ -77,7 +77,7 @@ impl AdultHubClient {
 
         let req = self.attach_auth(self.client.delete(url));
         let res = req.send()?;
-        let resp: WatchProgressDeleteResponse = self.handle_response(res)?;
+        let resp: WatchProgressDeleteResponse = self.handle_response(res, None)?;
         Ok(resp.deleted)
     }
 
@@ -108,7 +108,7 @@ impl AdultHubClient {
 
         let req = self.attach_auth(self.client.put(url));
         let res = req.send()?;
-        self.handle_response(res)
+        self.handle_response(res, None)
     }
 
     /// Removes a video and active duplicate aliases from authenticated user favorites (`DELETE /api/v1/user/favorites/{video_id}`).
@@ -124,7 +124,7 @@ impl AdultHubClient {
 
         let req = self.attach_auth(self.client.delete(url));
         let res = req.send()?;
-        self.handle_response(res)
+        self.handle_response(res, None)
     }
 
     /// Lists authenticated user favorites with deterministic pagination (`GET /api/v1/user/favorites`).

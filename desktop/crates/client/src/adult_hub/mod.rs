@@ -32,6 +32,15 @@ pub enum AdultHubError {
     #[error("not found (HTTP 404): {0}")]
     NotFound(String),
 
+    /// A 0.7.x resolver answers a path it does not serve by redirecting it to
+    /// its admin API (for example `/api/v1/catalog/discover` ->
+    /// `/admin/api/v1/catalog/discover`). The header is verified: same origin,
+    /// same path with an `/admin` prefix, same query. Anything else stays an
+    /// ordinary `Api` error, so a proxy, a `/login` redirect or a different
+    /// port is never mistaken for a missing feature.
+    #[error("legacy redirect to the admin API (HTTP {status}): {location}")]
+    LegacyAdminRedirect { status: u16, location: String },
+
     #[error("rate limited (HTTP 429): {0}")]
     RateLimited(String),
 
@@ -77,15 +86,18 @@ impl AdultHubError {
 
     /// True when the endpoint as a whole is not available on this server.
     ///
-    /// A 0.7.x resolver answers a path it does not know with a redirect to its
-    /// admin API (307) and only that target answers 404. Because this client
-    /// deliberately never follows redirects, both outcomes mean the same thing
-    /// to a caller probing an optional endpoint: the feature does not exist
-    /// here. An authentication, validation, timeout or 5xx failure is *not*
-    /// covered — those must stay visible.
+    /// Only two proven outcomes qualify: a 404 (the route is not served) and
+    /// [`AdultHubError::LegacyAdminRedirect`], the verified 0.7.x redirect to
+    /// this server's own admin API. Any other 3xx — `/login`, a proxy, a
+    /// foreign host, a changed scheme or port, a 304 — stays an ordinary API
+    /// error, as do authentication, network, validation and 5xx failures:
+    /// those must remain visible instead of silently disabling a feature for
+    /// the rest of the session.
     pub fn is_endpoint_unavailable(&self) -> bool {
-        matches!(self, AdultHubError::NotFound(_))
-            || matches!(self, AdultHubError::Api { status, .. } if (300..400).contains(status))
+        matches!(
+            self,
+            AdultHubError::NotFound(_) | AdultHubError::LegacyAdminRedirect { .. }
+        )
     }
 
     pub fn is_retryable(&self) -> bool {
@@ -245,6 +257,46 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+/// Recognises the one redirect shape a 0.7.x resolver produces for a path it
+/// does not serve: a 307/308 to the same origin, with `/admin` prefixed to the
+/// requested path and the query left untouched.
+///
+/// Returns the resolved location (path and query only, no origin and no
+/// credentials) when the header matches exactly, otherwise `None`. The
+/// redirect is never followed: the caller only needs to know that the endpoint
+/// is missing.
+pub(crate) fn legacy_admin_redirect(
+    request_url: &Url,
+    status: u16,
+    location: Option<&str>,
+) -> Option<String> {
+    if !matches!(status, 307 | 308) {
+        return None;
+    }
+    let location = location?.trim();
+    if location.is_empty() {
+        return None;
+    }
+    // A relative Location resolves against the request, which is exactly how a
+    // server-issued header has to be read.
+    let target = request_url.join(location).ok()?;
+    if target.origin() != request_url.origin()
+        || target.scheme() != request_url.scheme()
+        || target.host_str() != request_url.host_str()
+        || target.port_or_known_default() != request_url.port_or_known_default()
+    {
+        return None;
+    }
+    let expected_path = format!("/admin{}", request_url.path());
+    if target.path() != expected_path || target.query() != request_url.query() {
+        return None;
+    }
+    Some(match target.query() {
+        Some(query) => format!("{}?{query}", target.path()),
+        None => target.path().to_string(),
+    })
 }
 
 impl fmt::Debug for AdultHubClient {
@@ -456,7 +508,11 @@ impl AdultHubClient {
         builder
     }
 
-    fn handle_response<T: for<'de> Deserialize<'de>>(&self, mut res: Response) -> Result<T> {
+    fn handle_response<T: for<'de> Deserialize<'de>>(
+        &self,
+        mut res: Response,
+        request_url: Option<&Url>,
+    ) -> Result<T> {
         let status = res.status();
         let status_code = status.as_u16();
 
@@ -465,6 +521,24 @@ impl AdultHubClient {
             let bytes = Self::read_bounded_bytes(&mut res, MAX_API_JSON_BYTES)?;
             let body = serde_json::from_slice::<T>(&bytes).map_err(AdultHubError::Serialization)?;
             return Ok(body);
+        }
+
+        // Classified before the body is read: the observed 0.7.x reply has an
+        // empty body, and only a verified same-origin `/admin` target may be
+        // downgraded to "this endpoint does not exist".
+        if let Some(location) = request_url.and_then(|url| {
+            legacy_admin_redirect(
+                url,
+                status_code,
+                res.headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok()),
+            )
+        }) {
+            return Err(AdultHubError::LegacyAdminRedirect {
+                status: status_code,
+                location,
+            });
         }
 
         const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -525,7 +599,7 @@ impl AdultHubClient {
                         .and_then(|value| value.to_str().ok())
                         .and_then(parse_retry_after)
                         .map(|delay| delay.min(MAX_RETRY_AFTER));
-                    self.handle_response(res)
+                    self.handle_response(res, Some(&url))
                 }
                 Err(err) => Err(AdultHubError::Http(err)),
             };

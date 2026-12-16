@@ -150,33 +150,140 @@ fn discover_limit_is_clamped_to_the_documented_range() {
     }
 }
 
-#[test]
-fn a_legacy_resolver_redirect_counts_as_a_missing_feature_not_an_error() {
-    // A 0.7.x resolver answers an unknown /api/v1 path by redirecting it to its
-    // admin API. This client never follows redirects, so the caller sees the
-    // 3xx itself — and must read it as "this server has no discovery", not as a
-    // broken server it should keep retrying and reporting.
-    let (server_url, handle) = spawn_mock_server(|_line, _headers, _body| {
-        (
-            307,
-            vec![(
-                "Location",
-                "/admin/api/v1/catalog/discover?limit_per_section=16",
-            )],
-            String::new(),
-        )
+/// The request line's target (`/path?query`), so a mock can answer with a
+/// redirect derived from what the client actually asked for.
+fn request_target(line: &str) -> String {
+    line.split_whitespace()
+        .nth(1)
+        .expect("request target")
+        .to_string()
+}
+
+/// Host header of the mock request, so an absolute `Location` can point at the
+/// same origin without hard-coding the ephemeral port.
+fn request_host(headers: &str) -> String {
+    headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("host")
+                .then(|| value.trim().to_string())
+        })
+        .expect("mock request host")
+}
+
+/// Runs one `discover` request against a mock that answers `status` and, when
+/// given, a `Location` header built from this template.
+///
+/// Placeholders: `{path_only}` is what the client asked for without its query,
+/// `{path}` is that target including the query, `{host}` is the mock's
+/// `host:port` and `{hostname}` its host without the port.
+fn discover_with_redirect(status: u16, location: Option<&'static str>) -> AdultHubError {
+    let (server_url, handle) = spawn_mock_server(move |line, headers, _body| {
+        let host = request_host(headers);
+        let hostname = host.split(':').next().unwrap_or(&host).to_string();
+        let target = request_target(line);
+        let path_only = target.split('?').next().unwrap_or(&target).to_string();
+        let location_headers = match location {
+            Some(template) => {
+                // `{path_only}` first: `{path}` is a prefix of it.
+                let resolved = template
+                    .replace("{path_only}", &path_only)
+                    .replace("{path}", &target)
+                    .replace("{host}", &host)
+                    .replace("{hostname}", &hostname);
+                let leaked: &'static str = String::leak(resolved);
+                vec![("Location", leaked)]
+            }
+            None => Vec::new(),
+        };
+        (status, location_headers, String::new())
     });
 
     let client = AdultHubClient::new(&server_url).expect("init");
     let err = client
         .get_catalog_discover(16, None, true)
-        .expect_err("307 is not a discovery payload");
+        .expect_err("a redirect is not a discovery payload");
     handle.join().unwrap();
+    err
+}
 
-    assert!(err.is_endpoint_unavailable());
-    assert!(!err.is_not_found(), "the status itself is a redirect");
-    assert!(!err.is_unauthorized());
-    assert!(!err.is_retryable(), "a redirect must not be retried");
+#[test]
+fn the_confirmed_legacy_redirect_is_the_only_redirect_read_as_a_missing_feature() {
+    // The exact 0.7.8 answer for /api/v1/catalog/discover: 307 to the same
+    // origin's admin path, query preserved. This is the one shape that means
+    // "this server has no discovery".
+    for (status, location) in [
+        (307u16, "/admin{path}"),
+        (308, "/admin{path}"),
+        (307, "http://{host}/admin{path}"),
+    ] {
+        let err = discover_with_redirect(status, Some(location));
+        assert!(
+            err.is_endpoint_unavailable(),
+            "{status} to {location} must read as a missing feature: {err}"
+        );
+        assert!(!err.is_not_found(), "the status itself is a redirect");
+        assert!(!err.is_unauthorized());
+        assert!(!err.is_retryable(), "a redirect must not be retried");
+    }
+}
+
+#[test]
+fn every_other_redirect_stays_a_visible_failure() {
+    // A redirect that is not the verified legacy shape must never disable a
+    // feature for the session: it is a server or proxy problem the user has to
+    // see, not an old server.
+    for (status, location) in [
+        // Authentication wall behind a reverse proxy.
+        (307u16, Some("/login?next=/")),
+        // Same origin and right prefix, but the query was dropped.
+        (307, Some("/admin{path_only}")),
+        // A different path, even with the admin prefix.
+        (
+            307,
+            Some("/admin/api/v1/catalog/videos?limit_per_section=16"),
+        ),
+        // Another host.
+        (307, Some("https://other.example/admin{path}")),
+        // Same origin string but a different scheme.
+        (307, Some("https://{host}/admin{path}")),
+        // The same host on another port is another origin.
+        (307, Some("http://{hostname}:9/admin{path}")),
+        // Only 307 and 308 are the confirmed variants.
+        (301, Some("/admin{path}")),
+        (302, Some("/admin{path}")),
+        // No target at all.
+        (307, None),
+        // Not modified: 304 is not a redirect and carries no target.
+        (304, None),
+    ] {
+        let err = discover_with_redirect(status, location);
+        assert!(
+            !err.is_endpoint_unavailable(),
+            "{status} to {location:?} must stay a failure, not a missing feature: {err}"
+        );
+        assert!(!err.is_unauthorized(), "{status} to {location:?}");
+    }
+}
+
+#[test]
+fn a_resolved_legacy_redirect_never_leaks_the_origin_into_the_error() {
+    let err = discover_with_redirect(307, Some("http://{host}/admin{path}"));
+    match err {
+        AdultHubError::LegacyAdminRedirect { status, location } => {
+            assert_eq!(status, 307);
+            // Path and query only: no scheme, no host, no port, no credentials.
+            assert!(
+                location.starts_with("/admin/api/v1/catalog/discover?"),
+                "{location}"
+            );
+            assert!(!location.contains("127.0.0.1"), "{location}");
+            assert!(!location.contains("http"), "{location}");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
 }
 
 #[test]
