@@ -207,12 +207,20 @@ fn authentication_and_server_failures_are_never_mistaken_for_a_missing_feature()
             (|err: &AdultHubError| err.is_unauthorized()) as fn(&AdultHubError) -> bool,
         ),
         (
+            403,
+            r#"{"detail": "forbidden"}"#,
+            (|err: &AdultHubError| err.is_unauthorized()) as fn(&AdultHubError) -> bool,
+        ),
+        (
             400,
             r#"{"detail": "invalid seed"}"#,
             |err: &AdultHubError| matches!(err, AdultHubError::Api { status: 400, .. }),
         ),
         (500, r#"{"detail": "boom"}"#, |err: &AdultHubError| {
             matches!(err, AdultHubError::Api { status: 500, .. })
+        }),
+        (503, r#"{"detail": "unavailable"}"#, |err: &AdultHubError| {
+            matches!(err, AdultHubError::Api { status: 503, .. })
         }),
     ] {
         // A retryable status is retried, so the mock must answer every attempt.
@@ -235,7 +243,35 @@ fn authentication_and_server_failures_are_never_mistaken_for_a_missing_feature()
             !err.is_not_found(),
             "HTTP {status} must not be downgraded to an unsupported feature"
         );
+        // Only a missing endpoint is downgraded. An authentication, validation
+        // or server failure must stay visible to the user as a failure.
+        assert!(
+            !err.is_endpoint_unavailable(),
+            "HTTP {status} must stay a visible failure, not 'unsupported'"
+        );
     }
+}
+
+#[test]
+fn a_network_failure_is_never_reported_as_a_missing_feature() {
+    // Reserve a port, then close it: connecting to it fails immediately, which
+    // is what a server that is down looks like to the client.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port");
+        listener.local_addr().expect("local addr").port()
+    };
+    let client = AdultHubClient::new(&format!("http://127.0.0.1:{port}")).expect("init");
+    let err = client
+        .get_catalog_discover(16, None, true)
+        .expect_err("nothing is listening");
+
+    assert!(
+        matches!(err, AdultHubError::Http(_)),
+        "expected a transport error, got: {err}"
+    );
+    assert!(!err.is_endpoint_unavailable());
+    assert!(!err.is_not_found());
+    assert!(!err.is_unauthorized());
 }
 
 #[test]
