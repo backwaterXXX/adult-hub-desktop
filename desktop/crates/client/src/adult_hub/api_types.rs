@@ -181,7 +181,7 @@ pub struct CatalogVideoItem {
     /// A card without a title is still a playable catalog entry, so the field
     /// is optional here and the UI falls back to a synthetic title built from
     /// the metadata that does exist (see `catalog::display_title`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub title: String,
     /// Zero means "the server did not report a length"; a card is never
     /// dropped from a page because of it.

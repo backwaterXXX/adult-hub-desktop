@@ -75,6 +75,19 @@ impl AdultHubError {
         matches!(self, AdultHubError::NotFound(_))
     }
 
+    /// True when the endpoint as a whole is not available on this server.
+    ///
+    /// A 0.7.x resolver answers a path it does not know with a redirect to its
+    /// admin API (307) and only that target answers 404. Because this client
+    /// deliberately never follows redirects, both outcomes mean the same thing
+    /// to a caller probing an optional endpoint: the feature does not exist
+    /// here. An authentication, validation, timeout or 5xx failure is *not*
+    /// covered — those must stay visible.
+    pub fn is_endpoint_unavailable(&self) -> bool {
+        matches!(self, AdultHubError::NotFound(_))
+            || matches!(self, AdultHubError::Api { status, .. } if (300..400).contains(status))
+    }
+
     pub fn is_retryable(&self) -> bool {
         match self {
             AdultHubError::RateLimited(_) => true,
