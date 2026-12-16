@@ -219,9 +219,11 @@ fn authentication_and_server_failures_are_never_mistaken_for_a_missing_feature()
         (500, r#"{"detail": "boom"}"#, |err: &AdultHubError| {
             matches!(err, AdultHubError::Api { status: 500, .. })
         }),
-        (503, r#"{"detail": "unavailable"}"#, |err: &AdultHubError| {
-            matches!(err, AdultHubError::Api { status: 503, .. })
-        }),
+        (
+            503,
+            r#"{"detail": "unavailable"}"#,
+            |err: &AdultHubError| matches!(err, AdultHubError::Api { status: 503, .. }),
+        ),
     ] {
         // A retryable status is retried, so the mock must answer every attempt.
         let attempts = if status >= 500 { 3 } else { 1 };
