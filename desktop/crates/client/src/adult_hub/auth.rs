@@ -37,7 +37,7 @@ impl AdultHubClient {
             .json(&payload)
             .send()?;
 
-        let token_resp: AuthTokenResponse = self.handle_response(res)?;
+        let token_resp: AuthTokenResponse = self.handle_response(res, None)?;
         self.set_token(Some(token_resp.access_token.clone()));
         Ok(token_resp)
     }
@@ -54,7 +54,7 @@ impl AdultHubClient {
             .json(&payload)
             .send()?;
 
-        let token_resp: AuthRefreshResponse = self.handle_response(res)?;
+        let token_resp: AuthRefreshResponse = self.handle_response(res, None)?;
         self.set_token(Some(token_resp.access_token.clone()));
         Ok(token_resp)
     }
@@ -71,7 +71,7 @@ impl AdultHubClient {
             .json(&payload)
             .send()?;
 
-        let revoke_resp: RevokeResponse = self.handle_response(res)?;
+        let revoke_resp: RevokeResponse = self.handle_response(res, None)?;
         if revoke_resp.revoked {
             self.set_token(None);
         }
