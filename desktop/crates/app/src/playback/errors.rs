@@ -74,6 +74,9 @@ pub fn format_safe_adult_hub_error(err: &adult_hub_client::AdultHubError) -> Str
             format!("Origin mismatch: expected {expected}, got {actual}")
         }
         adult_hub_client::AdultHubError::InvalidUrl(_) => "Invalid stream URL".to_string(),
+        adult_hub_client::AdultHubError::LegacyAdminRedirect { status, .. } => {
+            format!("Endpoint not available here (HTTP {status} redirect)")
+        }
         adult_hub_client::AdultHubError::Api {
             status, message, ..
         } => {

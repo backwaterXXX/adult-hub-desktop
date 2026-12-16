@@ -49,6 +49,7 @@ pub(crate) fn safe_error_category(err: &adult_hub_client::AdultHubError) -> &'st
         adult_hub_client::AdultHubError::Unauthorized { .. } => "Unauthorized",
         adult_hub_client::AdultHubError::RateLimited(_) => "RateLimited",
         adult_hub_client::AdultHubError::NotFound(_) => "NotFound",
+        adult_hub_client::AdultHubError::LegacyAdminRedirect { .. } => "LegacyAdminRedirect",
         adult_hub_client::AdultHubError::Conflict(_) => "Conflict",
         adult_hub_client::AdultHubError::PayloadTooLarge { .. } => "PayloadTooLarge",
         adult_hub_client::AdultHubError::Api { .. } => "Api",

@@ -796,7 +796,7 @@ fn activate_session(
     // a screen painted by it can be told apart from one painted by an account
     // that signs in later, and everything learned for the previous account is
     // dropped before the cache below is read.
-    session_state.begin_session(crate::context::SessionIdentity::new(
+    session_state.begin(crate::context::SessionIdentity::new(
         session.server_url.clone(),
         session.username.clone(),
     ));
