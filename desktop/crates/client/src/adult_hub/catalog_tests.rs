@@ -190,6 +190,7 @@ fn test_catalog_video_item_to_tv_item_mapping() {
             is_played: Some(false),
             last_watched_at: None,
         }),
+        reasons: Vec::new(),
     };
 
     let tv_item = TvItem::from(video_item);

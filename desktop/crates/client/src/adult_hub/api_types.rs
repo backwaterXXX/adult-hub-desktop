@@ -3,6 +3,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 
+/// Deserializes a missing *or* explicitly `null` field as the type default.
+///
+/// The v1 contract omits optional collections when empty, but a nullable field
+/// that arrives as `null` must not fail the whole page — one metadata-poor
+/// card is not a protocol error.
+fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct ProblemDetails {
     #[serde(default)]
@@ -165,7 +178,14 @@ pub struct CatalogVideoUserStateDto {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogVideoItem {
     pub id: String,
+    /// A card without a title is still a playable catalog entry, so the field
+    /// is optional here and the UI falls back to a synthetic title built from
+    /// the metadata that does exist (see `catalog::display_title`).
+    #[serde(default)]
     pub title: String,
+    /// Zero means "the server did not report a length"; a card is never
+    /// dropped from a page because of it.
+    #[serde(default)]
     pub duration_seconds: u64,
     #[serde(default)]
     pub release_date: Option<String>,
@@ -199,6 +219,22 @@ pub struct CatalogVideoItem {
     pub quality: Option<String>,
     #[serde(default)]
     pub user_state: Option<CatalogVideoUserStateDto>,
+    /// Short server-supplied explanation of why this item was recommended.
+    /// The similar endpoint omits it on older servers, and a single card
+    /// without it must not invalidate the whole response.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub reasons: Vec<String>,
+}
+
+impl CatalogVideoItem {
+    /// The first non-empty recommendation reason, trimmed, if the server sent
+    /// one. Percentages and invented explanations are never synthesized here.
+    pub fn primary_reason(&self) -> Option<&str> {
+        self.reasons
+            .iter()
+            .map(|reason| reason.trim())
+            .find(|reason| !reason.is_empty())
+    }
 }
 
 impl From<CatalogVideoItem> for TvItem {
@@ -279,7 +315,84 @@ impl From<CatalogVideoItem> for TvItem {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SimilarVideosResponse {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub items: Vec<CatalogVideoItem>,
+}
+
+// ---------------------------------------------------------------------------
+// Discovery DTOs: GET /api/v1/catalog/discover
+// ---------------------------------------------------------------------------
+
+/// One curated row of `GET /api/v1/catalog/discover`.
+///
+/// Every field is optional so a new or renamed server-side row type can never
+/// blank the home screen: unknown `kind` values are shown with the server's own
+/// title, and a row without items is simply skipped by the caller.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoverySection {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub items: Vec<CatalogVideoItem>,
+    pub more_params: DiscoveryMoreParams,
+}
+
+/// The parameters a "Show more" action on a discovery row may carry.
+///
+/// Unknown keys are ignored on purpose, and only the parameters this client can
+/// actually render are read back out. `in_progress_only` is intentionally kept
+/// visible here: the discovery row uses it internally, while the full video
+/// list does not, which is why "continue watching" expands to the complete
+/// watch history and must be labelled as such.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoveryMoreParams {
+    pub sort: Option<String>,
+    pub direction: Option<String>,
+    pub seed: Option<String>,
+    pub is_favorite: Option<bool>,
+    pub unwatched_only: Option<bool>,
+    pub watched_only: Option<bool>,
+    pub in_progress_only: Option<bool>,
+    pub category: Option<String>,
+    pub studio: Option<String>,
+    pub performer: Option<String>,
+    pub min_duration: Option<u64>,
+    pub max_duration: Option<u64>,
+    pub year: Option<i32>,
+    pub min_height: Option<u32>,
+    pub recent_days: Option<u32>,
+}
+
+/// Response of `GET /api/v1/catalog/discover`.
+///
+/// Older servers (0.7.x) do not implement the endpoint at all and answer 404;
+/// the caller keeps its previous home rows in that case instead of showing an
+/// empty screen. Servers that ignore the seeding parameters still answer 200
+/// with `seed` missing, which callers must treat as "unseeded", never as an
+/// error.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscoveryResponse {
+    pub seed: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub sections: Vec<DiscoverySection>,
+}
+
+impl DiscoveryResponse {
+    /// Non-empty sections only, in the order the server returned them.
+    pub fn visible_sections(&self) -> impl Iterator<Item = &DiscoverySection> {
+        self.sections.iter().filter(|section| !section.items.is_empty())
+    }
+
+    /// The row of a given kind, if the server included it.
+    pub fn section(&self, kind: &str) -> Option<&DiscoverySection> {
+        self.sections
+            .iter()
+            .find(|section| section.kind.eq_ignore_ascii_case(kind))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -289,6 +402,23 @@ pub struct PaginatedVideosResponse {
     pub offset: u64,
     pub limit: u64,
     pub has_more: bool,
+    /// The shuffle seed the server actually used for `sort=random`.
+    ///
+    /// Present from 0.8.0 on. A 0.7.x server ignores the parameter and answers
+    /// without it, so an absent seed means "this page is not part of a
+    /// reproducible sequence" and paging it must not pretend otherwise.
+    #[serde(default)]
+    pub seed: Option<String>,
+}
+
+impl PaginatedVideosResponse {
+    /// The seed to send with the next page of the same random sequence.
+    pub fn sequence_seed(&self) -> Option<&str> {
+        self.seed
+            .as_deref()
+            .map(str::trim)
+            .filter(|seed| !seed.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,8 +463,37 @@ pub struct CatalogVideosQuery<'a> {
     pub performer: Option<&'a str>,
     pub performer_id: Option<&'a str>,
     pub min_duration: Option<u64>,
+    pub max_duration: Option<u64>,
     pub is_favorite: Option<bool>,
     pub quality: Option<&'a str>,
+    /// 0.8.0 filters. Each is sent only when the user selected it, so a video
+    /// without metadata is never excluded by a filter nobody asked for.
+    pub watched_only: Option<bool>,
+    pub unwatched_only: Option<bool>,
+    pub year: Option<i32>,
+    pub min_height: Option<u32>,
+    pub recent_days: Option<u32>,
+    /// Shuffle sequence: `seed` continues an existing sequence, `refresh`
+    /// starts a new one. Never both at once, and never `refresh` on page > 0.
+    pub seed: Option<&'a str>,
+    pub refresh: bool,
+}
+
+impl CatalogVideosQuery<'_> {
+    /// True when the query asks the server for a shuffle sequence.
+    pub fn is_random_sequence(&self) -> bool {
+        matches!(self.sort, Some("random"))
+    }
+
+    /// Every filter this client understands, for capability bookkeeping: an
+    /// old server silently ignores them, so the UI must not claim they applied.
+    pub fn uses_extended_filters(&self) -> bool {
+        self.watched_only.is_some()
+            || self.unwatched_only.is_some()
+            || self.year.is_some()
+            || self.min_height.is_some()
+            || self.recent_days.is_some()
+    }
 }
 
 fn default_true() -> bool {

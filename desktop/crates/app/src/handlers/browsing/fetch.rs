@@ -76,6 +76,12 @@ pub(super) struct CatalogPageFacets {
     pub(super) sort: u8,
     pub(super) duration: u8,
     pub(super) unwatched: bool,
+    /// 0.8.0 filters the favourites endpoint does not understand at all.
+    pub(super) watched: bool,
+    pub(super) year: bool,
+    pub(super) min_height: bool,
+    pub(super) recent_days: bool,
+    pub(super) duration_bounds: bool,
 }
 
 /// The Favorites tab can be served by the favourites endpoint only while no
@@ -90,6 +96,11 @@ pub(super) fn favorites_fast_path(category: &str, facets: &CatalogPageFacets) ->
         && facets.sort == 0
         && facets.duration == 0
         && !facets.unwatched
+        && !facets.watched
+        && !facets.year
+        && !facets.min_height
+        && !facets.recent_days
+        && !facets.duration_bounds
 }
 
 /// The facets the server understands. The duration bucket and "unwatched" are
@@ -103,6 +114,14 @@ pub(super) struct VideosQueryFacets<'a> {
     pub(super) performer: Option<&'a str>,
     pub(super) favorite: bool,
     pub(super) quality: Option<&'a str>,
+    /// Extended 0.8.0 filters, already reduced to "selected or not".
+    pub(super) watched_only: Option<bool>,
+    pub(super) unwatched_only: Option<bool>,
+    pub(super) year: Option<i32>,
+    pub(super) min_height: Option<u32>,
+    pub(super) recent_days: Option<u32>,
+    pub(super) min_duration: Option<u64>,
+    pub(super) max_duration: Option<u64>,
 }
 
 /// One catalog page request for the videos endpoint.
@@ -122,9 +141,17 @@ pub(super) fn build_videos_query<'a>(
         studio: facets.studio,
         performer: facets.performer,
         performer_id: None,
-        min_duration: None,
+        min_duration: facets.min_duration,
+        max_duration: facets.max_duration,
         is_favorite: facets.favorite.then_some(true),
         quality: facets.quality,
+        watched_only: facets.watched_only,
+        unwatched_only: facets.unwatched_only,
+        year: facets.year,
+        min_height: facets.min_height,
+        recent_days: facets.recent_days,
+        seed: None,
+        refresh: false,
     }
 }
 
@@ -300,6 +327,11 @@ fn get_adult_hub_catalog_page(
         sort: filters.sort,
         duration: filters.duration,
         unwatched: filters.unwatched,
+        watched: filters.watched,
+        year: filters.year.is_some(),
+        min_height: filters.min_height.is_some(),
+        recent_days: filters.recent_days.is_some(),
+        duration_bounds: filters.min_duration.is_some() || filters.max_duration.is_some(),
     };
 
     if favorites_fast_path(category, &facets) {
@@ -335,6 +367,15 @@ fn get_adult_hub_catalog_page(
         performer: performer_filter,
         favorite: is_fav_filter,
         quality: filters.quality.query(),
+        // The two watch-state flags are mutually exclusive; sending both would
+        // ask the server for "watched and unwatched" at once.
+        watched_only: filters.watched.then_some(true),
+        unwatched_only: filters.unwatched.then_some(true),
+        year: filters.year,
+        min_height: filters.min_height,
+        recent_days: filters.recent_days,
+        min_duration: filters.min_duration,
+        max_duration: filters.max_duration,
     };
     let build_request = |offset: usize| build_videos_query(offset, &query_facets);
 

@@ -91,6 +91,21 @@ pub(super) struct CatalogFilters {
     pub(super) performer_letter: String,
     pub(super) performer_photo_only: bool,
     pub(super) performer_sort: PerformerSort,
+    /// Server-side "already watched" filter. Mutually exclusive with
+    /// `unwatched`; selecting one clears the other.
+    pub(super) watched: bool,
+    /// Exact release year. `None` means "no year restriction", which keeps
+    /// videos without a release date in the list.
+    pub(super) year: Option<i32>,
+    /// Minimum video height in pixels, as the server understands it.
+    pub(super) min_height: Option<u32>,
+    /// Only videos added within this many days.
+    pub(super) recent_days: Option<u32>,
+    /// Exact server-side duration bounds in seconds. The coarse `duration`
+    /// chip stays a local bucket; these two carry a discovery row's own
+    /// bounds so "Show more" opens the same list the row showed.
+    pub(super) min_duration: Option<u64>,
+    pub(super) max_duration: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -118,6 +133,12 @@ impl Default for CatalogFilters {
             performer_letter: String::new(),
             performer_photo_only: false,
             performer_sort: PerformerSort::NameAsc,
+            watched: false,
+            year: None,
+            min_height: None,
+            recent_days: None,
+            min_duration: None,
+            max_duration: None,
         }
     }
 }
@@ -141,7 +162,19 @@ impl CatalogFilters {
             return count;
         }
         let mut count = 0;
-        if self.unwatched {
+        if self.unwatched || self.watched {
+            count += 1;
+        }
+        if self.year.is_some() {
+            count += 1;
+        }
+        if self.min_height.is_some() {
+            count += 1;
+        }
+        if self.recent_days.is_some() {
+            count += 1;
+        }
+        if self.min_duration.is_some() || self.max_duration.is_some() {
             count += 1;
         }
         if self.favorites_only && category != "Favorites" {
@@ -170,9 +203,51 @@ impl CatalogFilters {
         duration_bucket_accepts(self.duration, item.runtime_ticks)
     }
 
-    /// `unwatched` is local-only: the catalog endpoint has no such parameter.
+    /// Local safety net for the watch-state filters.
+    ///
+    /// 0.8.0 filters these server-side (`unwatched_only` / `watched_only`), but
+    /// an older server ignores both parameters and answers a full page. Keeping
+    /// the client-side rule means the chip never claims a filter the visible
+    /// list does not have.
     pub(super) fn watched_accepts(&self, item: &TvItem) -> bool {
+        if self.watched {
+            return item.is_played;
+        }
         !self.unwatched || !item.is_played
+    }
+
+    /// Local safety net for the metadata filters.
+    ///
+    /// A restriction the user did not choose never excludes a row; when they
+    /// did choose one, a row whose metadata cannot answer it is kept, because
+    /// "no release date on record" is not the same as "not from 2024".
+    pub(super) fn metadata_accepts(&self, item: &TvItem) -> bool {
+        if let Some(year) = self.year {
+            if item.year.is_some_and(|value| value != year) {
+                return false;
+            }
+        }
+        if let Some(min_height) = self.min_height {
+            if item.height.is_some_and(|value| value < min_height) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Selecting one watch-state chip clears the other: the pair is exclusive.
+    pub(super) fn set_watched_only(&mut self, watched: bool) {
+        self.watched = watched;
+        if watched {
+            self.unwatched = false;
+        }
+    }
+
+    pub(super) fn set_unwatched_only(&mut self, unwatched: bool) {
+        self.unwatched = unwatched;
+        if unwatched {
+            self.watched = false;
+        }
     }
 
     pub(super) fn accepts(&self, item: &TvItem) -> bool {
@@ -185,6 +260,9 @@ impl CatalogFilters {
         // Quality is resolved by the server (resolution or bitrate); deriving it
         // from the file size here is exactly the bug the server filter replaced.
         if !self.watched_accepts(item) {
+            return false;
+        }
+        if !self.metadata_accepts(item) {
             return false;
         }
         if !self.genre.is_empty()
@@ -286,6 +364,28 @@ pub(super) fn sync_catalog_filters_to_ui(
     ui.set_catalog_studio_query(filters.studio.clone().into());
     ui.set_catalog_performer_query(filters.performer.clone().into());
     ui.set_catalog_active_filter_count(filters.active_filter_count(category));
+}
+
+/// Human labels for the 0.8.0 filter chips.
+///
+/// Empty labels mean "no restriction"; the UI hides the chip rather than
+/// showing a value the user did not pick, and a resolution floor is described
+/// in pixels because the client must not re-derive a quality tier.
+pub(super) fn extended_filter_labels(filters: &CatalogFilters) -> (String, String, String) {
+    let year = filters
+        .year
+        .map(|year| year.to_string())
+        .unwrap_or_default();
+    let resolution = filters
+        .min_height
+        .map(|height| format!("{height}p+"))
+        .unwrap_or_default();
+    let recency = match filters.recent_days {
+        Some(days) if days % 7 == 0 => format!("{}w", days / 7),
+        Some(days) => format!("{days}d"),
+        None => String::new(),
+    };
+    (year, resolution, recency)
 }
 
 pub(super) fn catalog_filter_labels(filters: &CatalogFilters) -> (String, String) {

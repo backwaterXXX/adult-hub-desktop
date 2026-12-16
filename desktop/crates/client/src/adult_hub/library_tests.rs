@@ -246,6 +246,7 @@ fn test_favorites_wire_auth_crud_and_user_state_mapping() {
             is_played: None,
             last_watched_at: None,
         }),
+        reasons: Vec::new(),
     };
     let tv_non_fav = TvItem::from(non_fav_item);
     assert!(!tv_non_fav.is_favorite);
