@@ -4,7 +4,7 @@ use crate::session::PlaybackSessionController;
 use adult_hub_client::{ResolverClient, TvItem};
 use adult_hub_player::Player;
 use adult_hub_storage::{CredentialStore, LocalStore};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Destination for application-wide screen history navigation.
@@ -40,6 +40,87 @@ pub enum NavDestination {
     },
 }
 
+/// Which account a piece of work belongs to.
+///
+/// It never carries a token: the identity is compared in memory and written to
+/// the Home cache, and neither is a place for credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionIdentity {
+    pub server_url: String,
+    pub username: String,
+}
+
+impl SessionIdentity {
+    pub fn new(server_url: impl Into<String>, username: impl Into<String>) -> Self {
+        Self {
+            server_url: server_url.into(),
+            username: username.into(),
+        }
+    }
+}
+
+/// Session generations shared by every handler.
+///
+/// `epoch` changes on every successful sign-in — including the same account
+/// signing in again — and on sign-out, so work started for an earlier session
+/// can recognise itself as stale. It is deliberately separate from
+/// `home_refresh_seq`, which only orders Home refreshes *inside* one session:
+/// two refreshes of the same session may race each other, but a result from
+/// another session is never acceptable, whatever its order.
+#[derive(Clone, Default)]
+pub struct SessionState {
+    epoch: Arc<AtomicU64>,
+    identity: Arc<Mutex<Option<SessionIdentity>>>,
+    home_refresh_seq: Arc<AtomicU64>,
+}
+
+impl SessionState {
+    /// Starts a new session generation and records whose session it is.
+    pub fn begin(&self, identity: SessionIdentity) -> u64 {
+        *self
+            .identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(identity);
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Ends the current session; signed-out work is stale by definition.
+    pub fn end(&self) -> u64 {
+        *self
+            .identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn identity(&self) -> Option<SessionIdentity> {
+        self.identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// True while `epoch` is the live session. A signed-out state is never
+    /// current, so nothing can be published after sign-out.
+    pub fn is_current(&self, epoch: u64) -> bool {
+        self.epoch() == epoch && self.identity().is_some()
+    }
+
+    /// Stamps the start of one Home refresh inside the current session.
+    pub fn next_home_refresh(&self) -> u64 {
+        self.home_refresh_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// True when no newer Home refresh has started since `seq`.
+    pub fn home_refresh_is_latest(&self, seq: u64) -> bool {
+        self.home_refresh_seq.load(Ordering::SeqCst) == seq
+    }
+}
+
 /// Global application context bundling shared stores, controllers, and state.
 #[derive(Clone)]
 pub struct AppContext {
@@ -61,6 +142,9 @@ pub struct AppContext {
     /// Ids the Home "Random picks" row showed last time. A refresh prefers
     /// unseen titles instead of re-drawing the same four cards.
     pub home_random_recent: Arc<Mutex<Vec<String>>>,
+    /// Session generations: which account live work belongs to, and the order
+    /// of Home refreshes inside one session.
+    pub session: SessionState,
 }
 
 /// Every list the browser renders. Handlers copy the one cache they touch, so
@@ -140,6 +224,26 @@ impl AppContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        // A new refresh generation, so work started before this point can never
+        // be considered the latest one.
+        self.session.next_home_refresh();
+    }
+
+    /// Starts a session for `identity`: bumps the generation, records whose it
+    /// is and drops everything learned for the previous account.
+    ///
+    /// Every path that establishes a session (fresh sign-in, sign-in after an
+    /// expired token, restored session at start-up) goes through here, so the
+    /// reset cannot be forgotten in one of them.
+    pub fn begin_session(&self, identity: SessionIdentity) -> u64 {
+        self.clear_session_scoped_state();
+        self.session.begin(identity)
+    }
+
+    /// Ends the session and forgets everything scoped to it.
+    pub fn end_session(&self) -> u64 {
+        self.clear_session_scoped_state();
+        self.session.end()
     }
 
     pub fn set_playback_context(&self, items: Vec<TvItem>) {

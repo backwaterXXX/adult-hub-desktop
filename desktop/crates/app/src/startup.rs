@@ -456,6 +456,7 @@ pub(super) fn restore_saved_session(
                 &local_store,
                 &home_catalog,
                 &catalog_capabilities,
+                &ctx.session,
             );
             // A session saved by a pre-API build can point at a Jellyfin
             // server, or carry an expired Adult Hub token. Validate it in the
@@ -564,6 +565,7 @@ pub(super) fn install_shell_handlers(
     let home_catalog = ctx.catalog.home_catalog.clone();
     let catalog_capabilities = ctx.catalog_capabilities.clone();
     let reporter = ctx.reporter.clone();
+    let session_state = ctx.session.clone();
     let initial_resolver_url = initial_resolver_url.to_string();
     let pending_http_restore = pending_http_restore.clone();
     {
@@ -596,6 +598,7 @@ pub(super) fn install_shell_handlers(
         let pending_http_restore = pending_http_restore.clone();
         let reporter = reporter.clone();
         let phash_coord = phash_coord.clone();
+        let session_state = session_state.clone();
         let initial_resolver_url = initial_resolver_url.clone();
         ui.on_accept_cleartext_http_consent(move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -650,6 +653,7 @@ pub(super) fn install_shell_handlers(
                             &local_store,
                             &home_catalog,
                             &catalog_capabilities,
+                            &session_state,
                         );
                     }
                 }
@@ -776,6 +780,7 @@ fn saved_session_action<T>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn activate_session(
     ui: &MainWindow,
     session: &Session,
@@ -785,7 +790,16 @@ fn activate_session(
     local_store: &LocalStore,
     home_catalog: &Arc<Mutex<Vec<TvItem>>>,
     catalog_capabilities: &crate::handlers::browsing::capabilities::SharedCapabilities,
+    session_state: &crate::context::SessionState,
 ) {
+    // A restored session is a session like any other: it opens a generation, so
+    // a screen painted by it can be told apart from one painted by an account
+    // that signs in later, and everything learned for the previous account is
+    // dropped before the cache below is read.
+    session_state.begin_session(crate::context::SessionIdentity::new(
+        session.server_url.clone(),
+        session.username.clone(),
+    ));
     reporter.set_auth(
         Some(session.server_url.clone()),
         Some(session.access_token.clone()),
@@ -804,6 +818,7 @@ fn activate_session(
         ui,
         local_store,
         &session.server_url,
+        &session.username,
         home_catalog,
     );
     ui.invoke_filter_category("Latest".into());

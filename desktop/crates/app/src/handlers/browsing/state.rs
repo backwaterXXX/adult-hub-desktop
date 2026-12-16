@@ -105,6 +105,7 @@ pub(super) struct CatalogViewSnapshot {
     pub(super) search_all_total_count: i32,
 }
 
+#[derive(Clone)]
 pub(super) struct BrowsingHandlerState {
     pub(super) catalog_generation: Arc<AtomicU64>,
     pub(super) search_debounce_generation: Arc<AtomicU64>,
@@ -115,7 +116,34 @@ pub(super) struct BrowsingHandlerState {
     pub(super) catalog_filter_options: Arc<Mutex<Vec<CatalogFilterChoice>>>,
 }
 
+/// The half of the browsing state that can cross a thread boundary.
+///
+/// A sign-in completes on a worker thread and must reset the state on the UI
+/// thread, so the parts it needs have to be `Send`. The view snapshots are not
+/// (`VideoCardData` holds UI models), and they are cleared on the UI thread that
+/// starts the attempt instead.
+#[derive(Clone)]
+pub(super) struct SessionScopedBrowserState {
+    pub(super) catalog_generation: Arc<AtomicU64>,
+    pub(super) search_debounce_generation: Arc<AtomicU64>,
+    pub(super) performer_search_generation: Arc<AtomicU64>,
+    pub(super) catalog_paging: Arc<Mutex<CatalogPageState>>,
+    pub(super) catalog_filters: Arc<Mutex<std::collections::HashMap<String, CatalogFilters>>>,
+    pub(super) catalog_filter_options: Arc<Mutex<Vec<CatalogFilterChoice>>>,
+}
+
 impl BrowsingHandlerState {
+    pub(super) fn session_scoped(&self) -> SessionScopedBrowserState {
+        SessionScopedBrowserState {
+            catalog_generation: self.catalog_generation.clone(),
+            search_debounce_generation: self.search_debounce_generation.clone(),
+            performer_search_generation: self.performer_search_generation.clone(),
+            catalog_paging: self.catalog_paging.clone(),
+            catalog_filters: self.catalog_filters.clone(),
+            catalog_filter_options: self.catalog_filter_options.clone(),
+        }
+    }
+
     pub(super) fn new(local_store: &LocalStore) -> Self {
         Self {
             catalog_generation: Arc::new(AtomicU64::new(0)),

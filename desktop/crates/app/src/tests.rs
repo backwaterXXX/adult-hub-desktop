@@ -299,6 +299,7 @@ fn test_find_catalog_item_from_home_or_history_not_in_browse() {
         download_manager: Arc::new(download::DownloadManager::new()),
         catalog_capabilities: crate::handlers::browsing::capabilities::new_shared_capabilities(),
         home_random_recent: Arc::new(Mutex::new(Vec::new())),
+        session: crate::context::SessionState::default(),
     };
 
     // 1. Home item should be found even when Browse cached_catalog is empty

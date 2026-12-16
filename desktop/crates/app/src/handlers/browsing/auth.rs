@@ -1,6 +1,7 @@
 //! Sign-in and sign-out, including the post-login Home rebuild.
 use super::*;
 
+use crate::context::SessionIdentity;
 use crate::playback::show_error;
 
 /// Sign-in and sign-out, including the post-login Home rebuild.
@@ -13,7 +14,12 @@ pub(super) fn install_auth_handlers(
     let credential_store = ctx.credential_store.clone();
     let reporter = ctx.reporter.clone();
     let phash_coord = ctx.phash_coord.clone();
-    let cached_catalog = ctx.catalog.cached_catalog.clone();
+
+    // Every sign-in attempt is numbered. The number decides nothing about the
+    // session itself — the credential store does — but a superseded attempt
+    // must not shout its failure over the sign-in that replaced it, and a
+    // sign-out must silence an attempt that is still in flight.
+    let login_attempts = Arc::new(AtomicU64::new(0));
 
     {
         let weak = ui.as_weak();
@@ -21,6 +27,10 @@ pub(super) fn install_auth_handlers(
         let credential_store = credential_store.clone();
         let reporter = reporter.clone();
         let phash_coord = phash_coord.clone();
+        let login_attempts = login_attempts.clone();
+        let ctx_for_login = ctx.clone();
+        let session_scoped = state.session_scoped();
+        let catalog_views = state.catalog_views.clone();
         ui.on_perform_login(move |server_url, username, password| {
             let Some(ui) = weak.upgrade() else { return };
             let server_url = server_url.trim().to_string();
@@ -48,6 +58,18 @@ pub(super) fn install_auth_handlers(
                     let local_store = local_store.clone();
                     let reporter = reporter.clone();
                     let phash_coord = phash_coord.clone();
+                    let ctx_for_login = ctx_for_login.clone();
+                    let session_scoped = session_scoped.clone();
+                    let login_attempts = login_attempts.clone();
+                    // Stamped on the UI thread, so attempt order is click order.
+                    let attempt = login_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Saved view snapshots belong to the account being replaced.
+                    // They hold UI models, so they cannot travel to the worker;
+                    // clearing them here costs nothing and keeps them out of it.
+                    catalog_views.borrow_mut().clear();
+                    // The store the attempt starts from: its result is written
+                    // only while the store still holds exactly this.
+                    let previous_session = credential_store.get().ok().flatten();
                     ui.set_status("Connecting to server...".into());
                     ui.set_status_color(slint::Color::from_rgb_u8(154, 160, 180));
                     std::thread::spawn(move || {
@@ -67,19 +89,71 @@ pub(super) fn install_auth_handlers(
                                     server_name: "Adult Hub".into(),
                                     refresh_token: Some(auth.refresh_token.clone()),
                                 };
-                                let session_save = credential_store.save(session.clone());
-                                reporter.set_auth(
-                                    Some(session.server_url.clone()),
-                                    Some(session.access_token.clone()),
-                                );
-                                crate::thumbnails::set_resolver_base_url(&session.server_url);
-                                crate::thumbnails::set_resolver_auth_token(Some(&session.access_token));
-                                phash_coord.update_auth(
-                                    &session.server_url,
-                                    Some(&session.access_token),
-                                );
+                                // Credentials are written before anything is
+                                // shown, and only while the store still holds
+                                // what it held when this attempt started: a
+                                // later sign-in wins instead of being silently
+                                // overwritten by this slower one.
+                                let save_warning = match credential_store
+                                    .save_if_unchanged(previous_session.as_ref(), session.clone())
+                                {
+                                    Ok(true) => None,
+                                    Ok(false) => {
+                                        log::info!(
+                                            "Discarding sign-in attempt {attempt}: a newer session is already in place"
+                                        );
+                                        return;
+                                    }
+                                    Err(_) => Some(
+                                        "Could not save this session securely. You can use it until the app closes, then sign in again.".to_owned()
+                                    ),
+                                };
                                 slint::invoke_from_event_loop(move || {
                                     let Some(ui) = weak.upgrade() else { return };
+                                    // The attempt that actually owns the
+                                    // credential store owns the screen. Asking
+                                    // the store (rather than a counter) settles
+                                    // both race orders: the write that won
+                                    // publishes, and the one that was refused
+                                    // stays silent — including after a sign-out,
+                                    // which leaves the store empty.
+                                    let owns_store = credential_store
+                                        .get()
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|current| {
+                                            current.access_token == session.access_token
+                                        });
+                                    if !owns_store {
+                                        log::info!(
+                                            "Discarding sign-in attempt {attempt}: it no longer owns the stored session"
+                                        );
+                                        return;
+                                    }
+                                    // A sign-in can happen with no sign-out
+                                    // before it (an expired token leaves the
+                                    // previous account on screen), so the
+                                    // takeover resets the session here: the new
+                                    // generation is live *before* anything of
+                                    // the new account is shown, and before the
+                                    // Home refresh below is stamped.
+                                    ctx_for_login.begin_session(SessionIdentity::new(
+                                        session.server_url.clone(),
+                                        session.username.clone(),
+                                    ));
+                                    reset_shared_browser_state(&ui, &ctx_for_login, &session_scoped);
+                                    reporter.set_auth(
+                                        Some(session.server_url.clone()),
+                                        Some(session.access_token.clone()),
+                                    );
+                                    crate::thumbnails::set_resolver_base_url(&session.server_url);
+                                    crate::thumbnails::set_resolver_auth_token(Some(
+                                        &session.access_token,
+                                    ));
+                                    phash_coord.update_auth(
+                                        &session.server_url,
+                                        Some(&session.access_token),
+                                    );
                                     ui.set_is_logged_in(true);
                                     ui.set_login_modal_visible(false);
                                     ui.set_login_modal_message("".into());
@@ -88,10 +162,7 @@ pub(super) fn install_auth_handlers(
                                     ui.invoke_filter_category("Latest".into());
                                     ui.set_active_screen("home".into());
                                     ui.invoke_refresh_home();
-                                    let warning = session_save.err().map(|_| {
-                                        "Could not save this session securely. You can use it until the app closes, then sign in again.".to_owned()
-                                    });
-                                    if let Some(message) = warning {
+                                    if let Some(message) = save_warning {
                                         ui.set_status(message.clone().into());
                                         ui.set_status_color(slint::Color::from_rgb_u8(255, 190, 90));
                                         ui.set_toast_message(message.into());
@@ -110,6 +181,11 @@ pub(super) fn install_auth_handlers(
                             Err(error) => {
                                 slint::invoke_from_event_loop(move || {
                                     let Some(ui) = weak.upgrade() else { return };
+                                    // A superseded attempt must not shout over
+                                    // the sign-in that replaced it.
+                                    if login_attempts.load(Ordering::SeqCst) != attempt {
+                                        return;
+                                    }
                                     show_error(&ui, format!("Login failed: {error}"));
                                     ui.set_login_modal_message(
                                         format!("Login failed: {error}").into(),
@@ -137,64 +213,30 @@ pub(super) fn install_auth_handlers(
         let local_store = local_store.clone();
         let credential_store = credential_store.clone();
         let reporter = reporter.clone();
-        let cached_catalog = cached_catalog.clone();
-        let home_catalog = ctx.catalog.home_catalog.clone();
         let phash_coord = phash_coord.clone();
+        let login_attempts = login_attempts.clone();
         let ctx_for_logout = ctx.clone();
-        // Everything learned while browsing belongs to the previous account:
-        // the saved view snapshots, the paging cursor, the filter choices, the
-        // generation counters and the capability cache must not survive it.
-        let catalog_views = state.catalog_views.clone();
-        let catalog_paging = state.catalog_paging.clone();
-        let catalog_filters = state.catalog_filters.clone();
-        let catalog_generation = state.catalog_generation.clone();
-        let search_debounce_generation = state.search_debounce_generation.clone();
-        let performer_search_generation = state.performer_search_generation.clone();
+        let state_for_logout = state.clone();
         ui.on_perform_logout(move || {
             let Some(ui) = weak.upgrade() else { return };
+            // A sign-in that is still in flight must not report anything over
+            // this sign-out: its attempt number is stale from here on, and its
+            // publish step finds an empty credential store and stays silent.
+            login_attempts.fetch_add(1, Ordering::SeqCst);
+            // Credentials go first: nothing may be shown for a session the
+            // store no longer holds.
             let _ = local_store.clear_session();
             let _ = credential_store.clear();
             reporter.set_auth(None, None);
-            ctx_for_logout.clear_session_scoped_state();
-            catalog_views.borrow_mut().clear();
-            *catalog_paging
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = CatalogPageState::default();
-            catalog_filters
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            let _ = local_store.remove_setting(CATALOG_FILTERS_SETTING);
-            let _ = local_store.remove_setting("home_shelves_cache_v1");
-            // Invalidate every in-flight request from the previous session.
-            catalog_generation.fetch_add(1, Ordering::SeqCst);
-            search_debounce_generation.fetch_add(1, Ordering::SeqCst);
-            performer_search_generation.fetch_add(1, Ordering::SeqCst);
+            // Ends the session generation, which invalidates every Home refresh
+            // and catalog request that is still running, and drops everything
+            // learned for this account.
+            ctx_for_logout.end_session();
+            reset_browser_state_for_session_change(&ui, &ctx_for_logout, &state_for_logout);
             crate::thumbnails::set_resolver_auth_token(None);
-            clear_home_categories_cache();
             phash_coord.update_auth("", None);
-            home_catalog
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            let raw_items = Vec::new();
-            let cards = raw_items.iter().map(tv_item_to_card).collect::<Vec<_>>();
-            *cached_catalog
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = raw_items;
             ui.set_is_logged_in(false);
             ui.set_logged_in_user("".into());
-            set_home_shelves(
-                &ui,
-                &[Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-            );
-            set_home_category_options(&ui, &[], &[]);
-            ui.set_home_category_shelves(Rc::new(slint::VecModel::from(Vec::new())).into());
-            set_home_discovery_shelves(&ui, Vec::new());
-            ui.set_catalog_active_filter_count(0);
-            sync_catalog_filters_to_ui(&ui, &ui.get_active_category(), &CatalogFilters::default());
-            ui.set_catalog_extended_filters_available(true);
-            set_catalog(&ui, cards);
             ui.set_status("Logged out".into());
             ui.set_status_color(slint::Color::from_rgb_u8(154, 160, 180));
         });

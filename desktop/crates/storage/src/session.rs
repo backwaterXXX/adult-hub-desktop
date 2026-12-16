@@ -51,6 +51,33 @@ impl CredentialStore {
         persist_platform_session(&self.session_file, &session)
     }
 
+    /// Writes `updated` only while the store still holds `previous`.
+    ///
+    /// A sign-in that started earlier must not overwrite a session that a later
+    /// sign-in, a sign-out or a token rotation has already established: the
+    /// newest owner of the store wins, and the older attempt is told it lost
+    /// instead of quietly replacing the account the user is now using.
+    pub fn save_if_unchanged(&self, previous: Option<&Session>, updated: Session) -> Result<bool> {
+        let mut current = self
+            .in_memory
+            .write()
+            .map_err(|_| StorageError::Custom("lock error".into()))?;
+        let unchanged = match (current.as_ref(), previous) {
+            (None, None) => true,
+            (Some(current), Some(previous)) => {
+                current.access_token == previous.access_token
+                    && current.server_url == previous.server_url
+            }
+            _ => false,
+        };
+        if !unchanged {
+            return Ok(false);
+        }
+        *current = Some(updated.clone());
+        persist_platform_session(&self.session_file, &updated)?;
+        Ok(true)
+    }
+
     pub fn save_if_current(&self, expected_token: &str, updated: Session) -> Result<bool> {
         let mut current = self
             .in_memory

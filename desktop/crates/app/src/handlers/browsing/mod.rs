@@ -57,7 +57,10 @@ use search_context::catalog_generation_is_current;
 pub(crate) use search_context::{
     active_search_context, refresh_recent_searches_for_context, search_context_label,
 };
-use state::{BrowsingHandlerState, CatalogPageState, CatalogSearchState, CatalogViewSnapshot};
+use state::{
+    BrowsingHandlerState, CatalogPageState, CatalogSearchState, CatalogViewSnapshot,
+    SessionScopedBrowserState,
+};
 // Re-exported for `tests`, which reach these through `use super::*`.
 #[cfg(test)]
 use items::{
@@ -184,6 +187,84 @@ fn filter_performer_results(
         })
         .cloned()
         .collect()
+}
+
+/// Drops everything the previous account left on screen and in memory.
+///
+/// Sign-out and a successful sign-in share this: signing in *without* a prior
+/// sign-out (the token-expiry window) must not inherit the previous account's
+/// views, paging, filters, caches, capability set or Home shelves. Global
+/// settings — saved servers, playback preferences, libraries — are untouched.
+///
+/// The caller is responsible for bumping the session generation, which is what
+/// invalidates work that is still in flight (`AppContext::begin_session` /
+/// `end_session` do both).
+pub(super) fn reset_browser_state_for_session_change(
+    ui: &MainWindow,
+    ctx: &AppContext,
+    state: &BrowsingHandlerState,
+) {
+    state.catalog_views.borrow_mut().clear();
+    reset_shared_browser_state(ui, ctx, &state.session_scoped());
+}
+
+/// The part of the reset that a worker can request: everything except the view
+/// snapshots, which live on the UI thread.
+pub(super) fn reset_shared_browser_state(
+    ui: &MainWindow,
+    ctx: &AppContext,
+    state: &SessionScopedBrowserState,
+) {
+    *state
+        .catalog_paging
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = CatalogPageState::default();
+    state
+        .catalog_filters
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    state
+        .catalog_filter_options
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    let _ = ctx.local_store.remove_setting(CATALOG_FILTERS_SETTING);
+    let _ = ctx
+        .local_store
+        .remove_setting(home::HOME_SHELVES_CACHE_SETTING);
+    // Invalidate every request that is still in flight for the old session.
+    state.catalog_generation.fetch_add(1, Ordering::SeqCst);
+    state
+        .search_debounce_generation
+        .fetch_add(1, Ordering::SeqCst);
+    state
+        .performer_search_generation
+        .fetch_add(1, Ordering::SeqCst);
+    clear_home_categories_cache();
+
+    ctx.catalog
+        .cached_catalog
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    ctx.catalog
+        .home_catalog
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+
+    set_home_shelves(
+        ui,
+        &[Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+    );
+    ui.set_home_category_shelves(Rc::new(slint::VecModel::from(Vec::new())).into());
+    set_home_discovery_shelves(ui, Vec::new());
+    set_home_category_options(ui, &[], &[]);
+    ui.set_catalog_active_filter_count(0);
+    sync_catalog_filters_to_ui(ui, &ui.get_active_category(), &CatalogFilters::default());
+    ui.set_catalog_extended_filters_available(true);
+    set_catalog(ui, Vec::new());
 }
 
 pub fn install_stage2_handlers(ui: &MainWindow, ctx: &AppContext) {
