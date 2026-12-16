@@ -434,4 +434,158 @@ mod tests {
             assert_eq!(*positions.last().unwrap(), 5);
         }
     }
+
+    /// Mock resolver that records the full progress body and answers `status`.
+    ///
+    /// The existing helper always answers 200 and records positions only; the
+    /// checks below need the whole payload and a failing server.
+    #[allow(clippy::type_complexity)]
+    fn spawn_recording_server(
+        status: u16,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+        Arc<AtomicBool>,
+        JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://127.0.0.1:{}", addr.port());
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let bodies_clone = bodies.clone();
+        let stop_clone = stop.clone();
+        let handle = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_clone.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n > 0 {
+                            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                            if let Some(body_start) = request.find("\r\n\r\n") {
+                                let body = request[body_start + 4..].trim_end_matches('\0');
+                                if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+                                    bodies_clone.lock().unwrap().push(value);
+                                }
+                            }
+                            let response = format!(
+                                "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (server_url, bodies, stop, handle)
+    }
+
+    fn positions_of(bodies: &[serde_json::Value]) -> Vec<u64> {
+        bodies
+            .iter()
+            .map(|body| body["position_seconds"].as_u64().expect("position_seconds"))
+            .collect()
+    }
+
+    #[test]
+    fn a_seek_backwards_is_still_reported_and_in_order() {
+        let (server_url, bodies, stop, handle) = spawn_recording_server(200);
+        let reporter = PlaybackReporter::new();
+        reporter.set_auth(Some(server_url), Some("mock_token".into()));
+
+        // Forward, then the viewer scrubs back inside the coalescing window: the
+        // older position must not swallow the newer (lower) intent.
+        reporter.report_api_progress("video-seek", 200_000, 600_000, false);
+        reporter.report_api_progress("video-seek", 8_000, 600_000, false);
+
+        drop(reporter);
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(
+            positions_of(&bodies),
+            vec![200, 8],
+            "seeking back must still reach the server"
+        );
+    }
+
+    #[test]
+    fn the_first_report_of_another_video_is_immediate() {
+        let (server_url, bodies, stop, handle) = spawn_recording_server(200);
+        let reporter = PlaybackReporter::new();
+        reporter.set_auth(Some(server_url), Some("mock_token".into()));
+
+        reporter.report_api_progress("video-one", 20_000, 600_000, false);
+        // A second video must not wait for the first video's window: otherwise
+        // its start position is lost when the viewer closes the player.
+        reporter.report_api_progress("video-two", 6_000, 600_000, false);
+
+        drop(reporter);
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(positions_of(&bodies), vec![20, 6]);
+    }
+
+    #[test]
+    fn a_failed_write_is_attempted_exactly_once() {
+        let (server_url, bodies, stop, handle) = spawn_recording_server(500);
+        let reporter = PlaybackReporter::new();
+        reporter.set_auth(Some(server_url), Some("mock_token".into()));
+
+        reporter.report_api_progress("video-error", 20_000, 600_000, false);
+
+        drop(reporter);
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+
+        // A server failure must not turn into a transfer loop, and it must not
+        // spend the slot of a later update either.
+        assert_eq!(bodies.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn finishing_a_video_sends_the_final_position_and_drops_the_pending_one() {
+        let (server_url, bodies, stop, handle) = spawn_recording_server(200);
+        let reporter = PlaybackReporter::new();
+        reporter.set_auth(Some(server_url), Some("mock_token".into()));
+
+        reporter.report_api_progress("video-finish", 20_000, 600_000, false);
+        reporter.report_api_progress("video-finish", 21_000, 600_000, false);
+        reporter.report_api_progress("video-finish", 600_000, 600_000, true);
+
+        drop(reporter);
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+
+        let bodies = bodies.lock().unwrap().clone();
+        let positions = positions_of(&bodies);
+        assert_eq!(positions.first().copied(), Some(20));
+        assert_eq!(positions.last().copied(), Some(600));
+        assert_eq!(
+            positions
+                .iter()
+                .filter(|position| **position == 600)
+                .count(),
+            1,
+            "the finished marker is sent once"
+        );
+        assert_eq!(bodies.last().unwrap()["is_played"], serde_json::json!(true));
+        assert_eq!(
+            bodies.first().unwrap()["is_played"],
+            serde_json::json!(false)
+        );
+    }
 }
