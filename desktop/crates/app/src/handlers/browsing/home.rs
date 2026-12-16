@@ -1,5 +1,7 @@
 use crate::catalog::tv_item_to_card_for_server;
-use crate::{HomeCategoryOption, HomeCategoryShelfData, MainWindow, VideoCardData};
+use crate::{
+    HomeCategoryOption, HomeCategoryShelfData, HomeDiscoveryShelfData, MainWindow, VideoCardData,
+};
 use adult_hub_client::TvItem;
 use adult_hub_storage::LocalStore;
 use slint::ComponentHandle;
@@ -25,11 +27,41 @@ pub(super) fn set_home_shelves(ui: &MainWindow, shelves: &[Vec<VideoCardData>]) 
     ));
 }
 
+/// One curated row as persisted on disk.
+///
+/// The action spec is stored as it is shown, so a restored row opens the same
+/// list without needing a discovery response first.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default, Debug)]
+pub struct PersistedDiscoveryRow {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub items: Vec<TvItem>,
+    pub action_spec: String,
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 pub struct PersistedHomeCache {
     pub all_items: Vec<TvItem>,
     pub shelves: Vec<Vec<TvItem>>,
     pub category_shelves: Vec<(String, Vec<TvItem>, String)>,
+    /// Curated rows. Older caches do not have them, and an empty list is valid.
+    #[serde(default)]
+    pub discovery_rows: Vec<PersistedDiscoveryRow>,
+}
+
+impl PersistedHomeCache {
+    /// True when the cache holds nothing worth painting.
+    pub fn is_empty(&self) -> bool {
+        self.shelves.iter().all(|shelf| shelf.is_empty())
+            && self.category_shelves.is_empty()
+            && self.discovery_rows.is_empty()
+    }
+}
+
+/// Publishes the curated rows below the home shelves.
+pub(super) fn set_home_discovery_shelves(ui: &MainWindow, rows: Vec<HomeDiscoveryShelfData>) {
+    ui.set_home_discovery_shelves(Rc::new(slint::VecModel::from(rows)).into());
 }
 
 pub fn restore_saved_home_data(
@@ -44,7 +76,7 @@ pub fn restore_saved_home_data(
     let Ok(cache) = serde_json::from_str::<PersistedHomeCache>(&json) else {
         return false;
     };
-    if cache.shelves.iter().all(|s| s.is_empty()) && cache.category_shelves.is_empty() {
+    if cache.is_empty() {
         return false;
     }
 
@@ -80,6 +112,28 @@ pub fn restore_saved_home_data(
         })
         .collect::<Vec<_>>();
     ui.set_home_category_shelves(Rc::new(slint::VecModel::from(ui_category_shelves)).into());
+
+    let rows = cache
+        .discovery_rows
+        .into_iter()
+        .filter(|row| !row.items.is_empty())
+        .map(|row| HomeDiscoveryShelfData {
+            id: row.id.into(),
+            kind: row.kind.into(),
+            title: row.title.into(),
+            items: Rc::new(slint::VecModel::from(
+                row.items
+                    .iter()
+                    .map(|item| tv_item_to_card_for_server(item, server_url))
+                    .collect::<Vec<_>>(),
+            ))
+            .into(),
+            action_label: "See all".into(),
+            action_spec: row.action_spec.into(),
+            error_message: "".into(),
+        })
+        .collect::<Vec<_>>();
+    set_home_discovery_shelves(ui, rows);
     crate::catalog::refresh_home_thumbnails_async(ui.as_weak(), None);
     true
 }

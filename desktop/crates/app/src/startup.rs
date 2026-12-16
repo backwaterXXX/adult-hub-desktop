@@ -441,6 +441,7 @@ pub(super) fn restore_saved_session(
     let credential_store = ctx.credential_store.clone();
     let local_store = ctx.local_store.clone();
     let home_catalog = ctx.catalog.home_catalog.clone();
+    let catalog_capabilities = ctx.catalog_capabilities.clone();
     let reporter = ctx.reporter.clone();
     let phash_coord = ctx.phash_coord.clone();
     let initial_resolver_url = initial_resolver_url.to_string();
@@ -454,6 +455,7 @@ pub(super) fn restore_saved_session(
                 &initial_resolver_url,
                 &local_store,
                 &home_catalog,
+                &catalog_capabilities,
             );
             // A session saved by a pre-API build can point at a Jellyfin
             // server, or carry an expired Adult Hub token. Validate it in the
@@ -560,6 +562,7 @@ pub(super) fn install_shell_handlers(
 ) {
     let local_store = ctx.local_store.clone();
     let home_catalog = ctx.catalog.home_catalog.clone();
+    let catalog_capabilities = ctx.catalog_capabilities.clone();
     let reporter = ctx.reporter.clone();
     let initial_resolver_url = initial_resolver_url.to_string();
     let pending_http_restore = pending_http_restore.clone();
@@ -646,6 +649,7 @@ pub(super) fn install_shell_handlers(
                             &resolver_url,
                             &local_store,
                             &home_catalog,
+                            &catalog_capabilities,
                         );
                     }
                 }
@@ -780,6 +784,7 @@ fn activate_session(
     resolver_url: &str,
     local_store: &LocalStore,
     home_catalog: &Arc<Mutex<Vec<TvItem>>>,
+    catalog_capabilities: &crate::handlers::browsing::capabilities::SharedCapabilities,
 ) {
     reporter.set_auth(
         Some(session.server_url.clone()),
@@ -803,6 +808,41 @@ fn activate_session(
     );
     ui.invoke_filter_category("Latest".into());
     ui.invoke_refresh_home();
+    publish_catalog_capabilities(ui, session, catalog_capabilities);
+}
+
+/// Asks the server what it supports and reflects that in the filter chips.
+///
+/// Runs off the UI thread once per session; a failed probe leaves the chips as
+/// they are rather than guessing, and the answer is remembered for the whole
+/// session so no later request repeats it.
+fn publish_catalog_capabilities(
+    ui: &MainWindow,
+    session: &Session,
+    capabilities: &crate::handlers::browsing::capabilities::SharedCapabilities,
+) {
+    use crate::handlers::browsing::capabilities;
+    if capabilities::cached_capabilities(capabilities).is_some() {
+        return;
+    }
+    let server_url = session.server_url.clone();
+    let capabilities = capabilities.clone();
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let Ok(client) = adult_hub_client::AdultHubClient::new(&server_url) else {
+            return;
+        };
+        let Ok(version) = client.discover_version() else {
+            return;
+        };
+        let caps = capabilities::capabilities_for_version(&version.server_version);
+        capabilities::remember_capabilities(&capabilities, caps);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_catalog_extended_filters_available(caps.extended_filters);
+            }
+        });
+    });
 }
 
 #[cfg(test)]

@@ -364,6 +364,11 @@ pub(super) fn sync_catalog_filters_to_ui(
     ui.set_catalog_studio_query(filters.studio.clone().into());
     ui.set_catalog_performer_query(filters.performer.clone().into());
     ui.set_catalog_active_filter_count(filters.active_filter_count(category));
+    ui.set_catalog_watched_only(filters.watched);
+    let (year, resolution, recency) = extended_filter_labels(filters);
+    ui.set_catalog_year_label(year.into());
+    ui.set_catalog_resolution_label(resolution.into());
+    ui.set_catalog_recent_label(recency.into());
 }
 
 /// Human labels for the 0.8.0 filter chips.
@@ -386,6 +391,67 @@ pub(super) fn extended_filter_labels(filters: &CatalogFilters) -> (String, Strin
         None => String::new(),
     };
     (year, resolution, recency)
+}
+
+/// Years offered by the "Year" chip, newest first. A fixed list keeps the
+/// control deterministic (no clock dependency in the UI) and short enough to
+/// cycle with one click; `None` clears the restriction.
+pub(super) const FILTER_YEARS: [i32; 8] = [2026, 2025, 2024, 2023, 2022, 2021, 2020, 2015];
+
+/// Height floors offered by the "Resolution" chip, in pixels.
+pub(super) const FILTER_HEIGHTS: [u32; 3] = [720, 1080, 2160];
+
+/// Recency windows offered by the "Recent" chip, in days.
+pub(super) const FILTER_RECENT_DAYS: [u32; 3] = [7, 30, 90];
+
+/// Next value in a cycle, wrapping back to `None` after the last entry.
+fn cycle_optional<T: Copy + PartialEq>(current: Option<T>, options: &[T]) -> Option<T> {
+    match current {
+        None => options.first().copied(),
+        Some(value) => match options.iter().position(|option| *option == value) {
+            Some(index) if index + 1 < options.len() => Some(options[index + 1]),
+            // An unknown value (for example one carried in from a discovery
+            // row) restarts the cycle instead of getting stuck on it.
+            _ => None,
+        },
+    }
+}
+
+impl CatalogFilters {
+    /// Drops the filters only a 0.8.0 server can apply.
+    ///
+    /// Called when the connected server is known not to support them: leaving
+    /// them set would show a chip claiming a restriction the list does not have.
+    pub(super) fn clear_extended(&mut self) {
+        self.watched = false;
+        self.year = None;
+        self.min_height = None;
+        self.recent_days = None;
+        self.min_duration = None;
+        self.max_duration = None;
+    }
+
+    /// True when any extended (0.8.0-only) filter is selected.
+    pub(super) fn uses_extended(&self) -> bool {
+        self.watched
+            || self.year.is_some()
+            || self.min_height.is_some()
+            || self.recent_days.is_some()
+            || self.min_duration.is_some()
+            || self.max_duration.is_some()
+    }
+
+    pub(super) fn cycle_year(&mut self) {
+        self.year = cycle_optional(self.year, &FILTER_YEARS);
+    }
+
+    pub(super) fn cycle_min_height(&mut self) {
+        self.min_height = cycle_optional(self.min_height, &FILTER_HEIGHTS);
+    }
+
+    pub(super) fn cycle_recent_days(&mut self) {
+        self.recent_days = cycle_optional(self.recent_days, &FILTER_RECENT_DAYS);
+    }
 }
 
 pub(super) fn catalog_filter_labels(filters: &CatalogFilters) -> (String, String) {

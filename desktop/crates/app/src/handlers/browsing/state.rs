@@ -56,6 +56,10 @@ pub(super) struct CatalogPageState {
     pub(super) loading_more: bool,
     pub(super) filters: CatalogFilters,
     pub(super) supplemental_total: usize,
+    /// Shuffle sequence the Random tab is currently paging through. Kept in the
+    /// page state (and therefore in the view cache) so returning from a film
+    /// resumes the same sequence instead of drawing a new one.
+    pub(super) random_seed: Option<String>,
 }
 
 /// Server-reported match totals per result type for a search. Zero means

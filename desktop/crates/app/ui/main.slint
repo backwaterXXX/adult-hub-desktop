@@ -14,6 +14,18 @@ export struct HomeCategoryShelfData {
     error_message: string,
 }
 
+/// One curated home row. `action-spec` carries the exact browse query the
+/// row's "Show more" button must open; it is opaque here on purpose.
+export struct HomeDiscoveryShelfData {
+    id: string,
+    kind: string,
+    title: string,
+    items: [VideoCardData],
+    action_label: string,
+    action_spec: string,
+    error_message: string,
+}
+
 export struct PerformerCardData {
     id: string,
     name: string,
@@ -2350,7 +2362,8 @@ export component MainWindow inherits Window {
         || root.home-history-items.length > 0
         || root.home-latest-items.length > 0
         || root.home-random-items.length > 0
-        || root.home-performer-items.length > 0;
+        || root.home-performer-items.length > 0
+        || root.home-discovery-shelves.length > 0;
     in-out property <bool> player-controls-visible: true;
     in-out property <bool> player-timeline-dragging: false;
     in-out property <bool> browse-nav-expanded: true;
@@ -2585,6 +2598,14 @@ export component MainWindow inherits Window {
     in-out property <string> catalog-duration-label: "Any length";
     in-out property <bool> catalog-sort-descending: true;
     in-out property <bool> catalog-unwatched-only: false;
+    in-out property <bool> catalog-watched-only: false;
+    in-out property <string> catalog-year-label: "";
+    in-out property <string> catalog-resolution-label: "";
+    in-out property <string> catalog-recent-label: "";
+    /// True when the connected server applies the 0.8.0 filters itself. When it
+    /// is false those chips are not offered at all, because a chip that changes
+    /// nothing would be a lie.
+    in-out property <bool> catalog-extended-filters-available: true;
     in-out property <bool> catalog-favorites-only: false;
     // 0 = no quality filter, 1 = SD (low), 2 = HD (medium), 3 = HQ (high).
     in-out property <int> catalog-quality-index: 0;
@@ -2620,6 +2641,8 @@ export component MainWindow inherits Window {
     in-out property <[VideoCardData]> home-performer-items: [];
     in-out property <[HomeCategoryOption]> home-category-options: [];
     in-out property <[HomeCategoryShelfData]> home-category-shelves: [];
+    in-out property <[HomeDiscoveryShelfData]> home-discovery-shelves: [];
+    in-out property <string> home-discovery-error: "";
     in-out property <bool> home-random-unwatched-only: false;
     in-out property <bool> home-is-loading: false;
     in-out property <string> home-error-message: "";
@@ -2669,6 +2692,7 @@ export component MainWindow inherits Window {
     callback refresh-home();
     callback retry-thumbnail(VideoCardData);
     callback refresh-home-categories();
+    callback open-discovery-section(string, string);
     callback toggle-home-category(string);
     callback toggle-home-random-filter();
     callback toggle-play();
@@ -2876,6 +2900,10 @@ export component MainWindow inherits Window {
     callback retry-studio-profile();
 
     in-out property <[VideoCardData]> detail-similar-items: [];
+    /// One short server-supplied reason per similar item, in the same order.
+    /// Empty strings mean "the server explained nothing", which is shown as
+    /// nothing rather than as an invented explanation.
+    in-out property <[string]> detail-similar-reasons: [];
     in-out property <bool> detail-similar-loading: false;
     in-out property <length> detail-scroll-y: 0px;
     in-out property <length> home-scroll-y: 0px;
@@ -3980,6 +4008,24 @@ export component MainWindow inherits Window {
                         }
                         retry => { root.refresh-home(); }
                     }
+
+                    // Curated rows keep the server's order and appear after the
+                    // shelves the client has always had. Each row carries the
+                    // exact query its own "Show more" must open.
+                    for row in root.home-discovery-shelves : DashboardShelf {
+                        visible: root.is-logged-in && row.items.length > 0;
+                        title: row.title;
+                        action-label: row.action_label;
+                        items: row.items;
+                        loading: root.home-is-loading;
+                        error-message: row.error_message;
+                        viewport-width: home-content.content-width;
+                        play-item(id) => { root.play-item(id); }
+                        open-item(id) => { root.open-item-detail(id); }
+                        thumbnail-retry(item) => { root.retry-thumbnail(item); }
+                        show-all(_label) => { root.open-discovery-section(row.id, row.action_spec); }
+                        retry => { root.refresh-home(); }
+                    }
                 }
             }
 
@@ -4379,6 +4425,32 @@ export component MainWindow inherits Window {
                             selected: root.catalog-unwatched-only;
                             clicked => { root.update-catalog-filter("unwatched"); }
                         }
+                        if root.catalog-extended-filters-available : TvChoiceChip {
+                            text: "Watched";
+                            selected: root.catalog-watched-only;
+                            clicked => { root.update-catalog-filter("watched"); }
+                        }
+                        if root.catalog-extended-filters-available : TvSecondaryButton {
+                            text: root.catalog-year-label == ""
+                                ? "Any year"
+                                : "Year: " + root.catalog-year-label;
+                            custom-height: 32px;
+                            clicked => { root.update-catalog-filter("year"); }
+                        }
+                        if root.catalog-extended-filters-available : TvSecondaryButton {
+                            text: root.catalog-resolution-label == ""
+                                ? "Any resolution"
+                                : root.catalog-resolution-label;
+                            custom-height: 32px;
+                            clicked => { root.update-catalog-filter("resolution"); }
+                        }
+                        if root.catalog-extended-filters-available : TvSecondaryButton {
+                            text: root.catalog-recent-label == ""
+                                ? "Any age"
+                                : "Added: " + root.catalog-recent-label;
+                            custom-height: 32px;
+                            clicked => { root.update-catalog-filter("recent"); }
+                        }
                         TvChoiceChip {
                             text: "Favorites";
                             selected: root.catalog-favorites-only;
@@ -4535,6 +4607,34 @@ export component MainWindow inherits Window {
                             selected: true;
                             removable: true;
                             clicked => { root.update-catalog-filter("unwatched"); }
+                        }
+
+                        if root.catalog-watched-only && root.catalog-extended-filters-available : TvChoiceChip {
+                            text: "Watched";
+                            selected: true;
+                            removable: true;
+                            clicked => { root.update-catalog-filter("watched"); }
+                        }
+
+                        if root.catalog-year-label != "" && root.catalog-extended-filters-available : TvChoiceChip {
+                            text: "Year: " + root.catalog-year-label;
+                            selected: true;
+                            removable: true;
+                            clicked => { root.update-catalog-filter("year"); }
+                        }
+
+                        if root.catalog-resolution-label != "" && root.catalog-extended-filters-available : TvChoiceChip {
+                            text: "Min " + root.catalog-resolution-label;
+                            selected: true;
+                            removable: true;
+                            clicked => { root.update-catalog-filter("resolution"); }
+                        }
+
+                        if root.catalog-recent-label != "" && root.catalog-extended-filters-available : TvChoiceChip {
+                            text: "Added: last " + root.catalog-recent-label;
+                            selected: true;
+                            removable: true;
+                            clicked => { root.update-catalog-filter("recent"); }
                         }
 
                         if root.catalog-favorites-only && root.active-category != "Favorites" : TvChoiceChip {
@@ -8499,18 +8599,37 @@ export component MainWindow inherits Window {
                                     HorizontalLayout {
                                         width: root.detail-similar-items.length * (similar-box.similar-card-width + similar-box.similar-card-gap);
                                         spacing: similar-box.similar-card-gap;
-                                        for sim[idx] in root.detail-similar-items : VideoCard {
-                                            item: sim;
-                                            card-width: similar-box.similar-card-width;
-                                            fixed-width: true;
-                                            compact: true;
-                                            card-index: idx;
-                                            total-cards: root.detail-similar-items.length;
-                                            carousel-scroll: similar-scroll.content-x;
-                                            screen-id: root.detail-id;
-                                            open-detail => { root.open-item-detail(sim.id); }
-                                            play => { root.play-item(sim.id); }
-                                            thumbnail-retry(item) => { root.retry-thumbnail(item); }
+                                        for sim[idx] in root.detail-similar-items : VerticalLayout {
+                                            width: similar-box.similar-card-width;
+                                            spacing: 4px;
+
+                                            VideoCard {
+                                                item: sim;
+                                                card-width: similar-box.similar-card-width;
+                                                fixed-width: true;
+                                                compact: true;
+                                                card-index: idx;
+                                                total-cards: root.detail-similar-items.length;
+                                                carousel-scroll: similar-scroll.content-x;
+                                                screen-id: root.detail-id;
+                                                open-detail => { root.open-item-detail(sim.id); }
+                                                play => { root.play-item(sim.id); }
+                                                thumbnail-retry(item) => { root.retry-thumbnail(item); }
+                                            }
+
+                                            // The server's own short reason. No
+                                            // percentages, no filler: a card the
+                                            // server did not explain gets no line.
+                                            if idx < root.detail-similar-reasons.length
+                                                && root.detail-similar-reasons[idx] != "" : Text {
+                                                text: root.detail-similar-reasons[idx];
+                                                color: HubTheme.text-muted;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                                overflow: elide;
+                                                max-lines: 1;
+                                                width: 100%;
+                                            }
                                         }
                                     }
                                 }

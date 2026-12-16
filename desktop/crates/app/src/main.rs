@@ -321,6 +321,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         nav: NavigationState::default(),
         shuffle_engine: Arc::new(crate::shuffle::ShuffleEngine::default()),
         download_manager: Arc::new(download::DownloadManager::new()),
+        catalog_capabilities: crate::handlers::browsing::capabilities::new_shared_capabilities(),
+        home_random_recent: Arc::new(Mutex::new(Vec::new())),
     };
 
     let _session_keepalive = install_session_keepalive(&ui, &ctx);

@@ -143,13 +143,28 @@ fn action_for(section: &DiscoverySection) -> DiscoveryAction {
         // "watched" selection instead of sending an impossible pair.
         filters.unwatched = false;
     }
-    if let Some(genre) = params.category.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(genre) = params
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         filters.genre = genre.to_string();
     }
-    if let Some(studio) = params.studio.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(studio) = params
+        .studio
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         filters.studio = studio.to_string();
     }
-    if let Some(performer) = params.performer.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    if let Some(performer) = params
+        .performer
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
         filters.performer = performer.to_string();
     }
     filters.min_duration = params.min_duration;
@@ -202,6 +217,7 @@ pub(super) fn merge_discovery(response: &DiscoveryResponse) -> HomeDiscovery {
         let items: Vec<TvItem> = section
             .items
             .iter()
+            .cloned()
             .map(TvItem::from)
             .filter(|item| !item.id.trim().is_empty())
             .filter(|item| seen.insert(item_key(item).to_string()))
@@ -239,7 +255,10 @@ pub(super) fn merge_discovery(response: &DiscoveryResponse) -> HomeDiscovery {
 ///
 /// Used to keep a discovery row from repeating a card that the home screen
 /// already displays in one of its own fixed shelves.
-pub(super) fn drop_already_shown(items: &mut Vec<TvItem>, taken: &std::collections::HashSet<String>) {
+pub(super) fn drop_already_shown(
+    items: &mut Vec<TvItem>,
+    taken: &std::collections::HashSet<String>,
+) {
     items.retain(|item| !taken.contains(item_key(item)));
 }
 
@@ -304,7 +323,11 @@ mod tests {
             vec!["a", "b"]
         );
         assert_eq!(
-            merged.recently_added.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            merged
+                .recently_added
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["c"]
         );
         assert_eq!(merged.rows.len(), 1);
@@ -322,13 +345,35 @@ mod tests {
                 {},
                 {}
             ]}}"#,
-            section_json("recently_added", "recently_added", "", r#"{{}}"#, &["shared", "only-latest"]),
-            section_json("from_library", "from_library", "", r#"{{}}"#, &["shared", "older"]),
-            section_json("short_films", "short_films", "", r#"{{}}"#, &["older", "short"]),
+            section_json(
+                "recently_added",
+                "recently_added",
+                "",
+                r#"{}"#,
+                &["shared", "only-latest"]
+            ),
+            section_json(
+                "from_library",
+                "from_library",
+                "",
+                r#"{}"#,
+                &["shared", "older"]
+            ),
+            section_json(
+                "short_films",
+                "short_films",
+                "",
+                r#"{}"#,
+                &["older", "short"]
+            ),
         );
         let merged = merge_discovery(&response(&json));
 
-        let mut ids = merged.recently_added.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        let mut ids = merged
+            .recently_added
+            .iter()
+            .map(|i| i.id.clone())
+            .collect::<Vec<_>>();
         for row in &merged.rows {
             ids.extend(row.items.iter().map(|i| i.id.clone()));
         }
@@ -445,7 +490,9 @@ mod tests {
             .iter()
             .map(|id| TvItem::new(*id, format!("Scene {id}")))
             .collect::<Vec<_>>();
-        let taken = ["b".to_string()].into_iter().collect::<std::collections::HashSet<_>>();
+        let taken = ["b".to_string()]
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
         drop_already_shown(&mut items, &taken);
         assert_eq!(
             items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
@@ -459,7 +506,23 @@ mod tests {
             id: "v1".into(),
             title: String::new(),
             duration_seconds: 0,
-            ..Default::default()
+            release_date: None,
+            date_added: None,
+            studio: None,
+            plot: None,
+            categories: Vec::new(),
+            tags: Vec::new(),
+            performers: Vec::new(),
+            poster_url: None,
+            backdrop_url: None,
+            file_size_bytes: None,
+            width: None,
+            height: None,
+            is_hd: None,
+            bitrate_kbps: None,
+            quality: None,
+            user_state: None,
+            reasons: Vec::new(),
         };
         let mapped = TvItem::from(item);
         assert_eq!(mapped.id, "v1");

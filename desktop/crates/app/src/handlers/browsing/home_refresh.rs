@@ -7,6 +7,14 @@ use super::fetch::hydrate_missing_titles;
 use super::items::{is_legacy_telegram_hash_id, resume_item_id};
 use super::state::CatalogViewSnapshot;
 
+/// Rows requested from `/catalog/discover` for Home. The server clamps to
+/// 4–24; 16 fills the two inline shelves without over-fetching.
+const HOME_DISCOVERY_LIMIT: u8 = 16;
+
+/// How many previously shown Random Picks ids are remembered, so a refresh does
+/// not hand back the same four cards while the pool allows otherwise.
+const HOME_RANDOM_MEMORY: usize = 12;
+
 /// Rebuilds Home from the network, dropping the cached shelves first.
 pub(super) fn install_home_refresh_handler(
     ui: &MainWindow,
@@ -39,13 +47,13 @@ fn start_home_refresh(ui: &MainWindow, deps: &HomeRefreshDeps) {
     let home_catalog = deps.ctx.catalog.home_catalog.clone();
 
     deps.catalog_views.borrow_mut().clear();
-    let _ = local_store.remove_setting("home_shelves_cache_v1");
     ui.set_home_is_loading(true);
     ui.set_home_error_message(String::new().into());
     ui.set_home_resume_error(String::new().into());
     ui.set_home_latest_error(String::new().into());
     ui.set_home_random_error(String::new().into());
     ui.set_home_performer_error(String::new().into());
+    ui.set_home_discovery_error(String::new().into());
     let random_unwatched_only = ui.get_home_random_unwatched_only();
 
     let job = HomeRefreshJob {
@@ -102,6 +110,7 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
                 );
                 set_home_category_options(&ui, &[], &[]);
                 ui.set_home_category_shelves(Rc::new(slint::VecModel::from(Vec::new())).into());
+                set_home_discovery_shelves(&ui, Vec::new());
             }
         })
         .ok();
@@ -130,14 +139,12 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
     // Fetch the independent Home shelves concurrently; a slow
     // performers or taxonomy request must not delay Recently Added.
     let home = std::thread::scope(|scope| {
-        let latest_task = scope.spawn(|| {
-            client.get_catalog_videos(&adult_hub_client::CatalogVideosQuery {
-                offset: Some(0),
-                limit: Some(16),
-                sort: Some("latest"),
-                ..Default::default()
-            })
-        });
+        // One request supplies continue-watching, recently-added and every
+        // curated row. Asking for the same rows separately (as the legacy
+        // path below still does) would double the Home traffic for the same
+        // content.
+        let discovery_task =
+            scope.spawn(|| client.get_catalog_discover(HOME_DISCOVERY_LIMIT, None, true));
         let random_task = scope.spawn(|| {
             client.get_catalog_videos(&adult_hub_client::CatalogVideosQuery {
                 offset: Some(0),
@@ -158,6 +165,9 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             })
         });
         let categories_task = scope.spawn(|| cached_home_categories(&client, &session));
+        // Cheap, unauthenticated and cached by the server: it only runs until
+        // the capability cache is filled for this session.
+        let version_task = scope.spawn(|| client.discover_version());
         let history_task = scope.spawn(|| {
             client.get_catalog_videos(&adult_hub_client::CatalogVideosQuery {
                 limit: Some(16),
@@ -171,7 +181,8 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             code: None,
         };
         (
-            latest_task.join().unwrap_or_else(|_| Err(task_error())),
+            discovery_task.join().unwrap_or_else(|_| Err(task_error())),
+            version_task.join().unwrap_or_else(|_| Err(task_error())),
             random_task.join().unwrap_or_else(|_| Err(task_error())),
             performer_task.join().unwrap_or_else(|_| Err(task_error())),
             categories_task
@@ -180,11 +191,78 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             history_task.join().unwrap_or_else(|_| Err(task_error())),
         )
     });
-    let (latest_res, random_res, performer_res, categories_result, history_result) = home;
+    let (discovery_res, version_res, random_res, performer_res, categories_result, history_result) =
+        home;
 
-    let latest_items =
-        match latest_res {
-            Ok(resp) => resp.items.into_iter().map(TvItem::from).collect::<Vec<_>>(),
+    // What the server can do is learned once per session, from the version it
+    // reports. A failed probe leaves the cache empty instead of guessing.
+    let caps_cache = ctx_home.catalog_capabilities.clone();
+    if capabilities::cached_capabilities(&caps_cache).is_none() {
+        if let Ok(version) = version_res {
+            capabilities::remember_capabilities(
+                &caps_cache,
+                capabilities::capabilities_for_version(&version.server_version),
+            );
+        }
+    }
+
+    // Curated rows are the primary source for the top of Home. A server that
+    // does not have them (0.7.x answers 404) or that returns nothing falls back
+    // to the plain "latest videos" request, so the screen never goes empty.
+    let mut discovery_error = String::new();
+    let discovery = match discovery_res {
+        Ok(response) => {
+            capabilities::remember_capabilities(&caps_cache, {
+                let mut caps = capabilities::cached_capabilities(&caps_cache)
+                    .unwrap_or(capabilities::CatalogCapabilities::LEGACY);
+                caps.discovery = true;
+                caps
+            });
+            Some(discovery::merge_discovery(&response))
+        }
+        Err(err) if err.is_not_found() => {
+            // The endpoint does not exist here. Remember it, so no later
+            // refresh asks again during this session.
+            capabilities::disable_feature(&caps_cache, |caps| caps.discovery = false);
+            None
+        }
+        Err(err) if err.is_unauthorized() && !retried => {
+            match crate::download::refresh_adult_hub_session_if_current(&ctx_home, &session) {
+                Ok(_) => {
+                    run_home_refresh_worker(HomeRefreshJob {
+                        weak,
+                        credential_store,
+                        local_store,
+                        home_catalog,
+                        ctx_home,
+                        random_unwatched_only,
+                        retried: true,
+                    });
+                    return;
+                }
+                Err(_) => None,
+            }
+        }
+        Err(err) => {
+            // Authentication, validation, timeouts and 5xx are reported, never
+            // hidden behind "this server has no discovery".
+            discovery_error = format!("Couldn't load discovery rows: {err}");
+            None
+        }
+    };
+
+    let mut latest_items = discovery
+        .as_ref()
+        .map(|rows| rows.recently_added.clone())
+        .unwrap_or_default();
+    if latest_items.is_empty() {
+        match client.get_catalog_videos(&adult_hub_client::CatalogVideosQuery {
+            offset: Some(0),
+            limit: Some(16),
+            sort: Some("latest"),
+            ..Default::default()
+        }) {
+            Ok(resp) => latest_items = resp.items.into_iter().map(TvItem::from).collect::<Vec<_>>(),
             Err(err) => {
                 let mut is_unauth = false;
                 if err.is_unauthorized() && !retried {
@@ -212,7 +290,8 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
                     }
                 }
                 let msg = if err.is_unauthorized() && !is_unauth {
-                    "Could not renew the Adult Hub session. Check the connection and retry.".into()
+                    "Could not renew the Adult Hub session. Check the connection and retry."
+                        .to_string()
                 } else {
                     format!("Failed to load latest videos: {err}")
                 };
@@ -229,7 +308,8 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
                 .ok();
                 return;
             }
-        };
+        }
+    }
 
     let (mut random_items, random_error) = match random_res {
         Ok(resp) => (
@@ -241,8 +321,29 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
     if random_unwatched_only {
         random_items.retain(|item| !item.is_played && item.playback_position_ticks == 0);
     }
+    // Draw from the whole pool, but prefer titles the previous refresh did not
+    // show. Re-shuffling the same newest-50 window every time is what made the
+    // row repeat itself; unseen ids are used first and the memory is capped.
+    let previous_random_ids = ctx_home
+        .home_random_recent
+        .lock()
+        .map(|ids| ids.clone())
+        .unwrap_or_default();
     fastrand::shuffle(&mut random_items);
+    random_items.sort_by_key(|item| previous_random_ids.iter().any(|id| id == &item.id));
     random_items.truncate(4);
+    if !random_items.is_empty() {
+        let mut shown = ctx_home
+            .home_random_recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for item in &random_items {
+            shown.retain(|id| id != &item.id);
+            shown.push(item.id.clone());
+        }
+        let overflow = shown.len().saturating_sub(HOME_RANDOM_MEMORY);
+        shown.drain(0..overflow);
+    }
 
     let (mut performers, performer_error) = match performer_res {
         Ok(resp) => (
@@ -270,13 +371,24 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         shelves: category_shelves,
     } = build_home_category_shelves(&client, &local_store, &categories);
 
-    let mut resume = build_home_resume_shelf(
-        &local_store,
-        &latest_items,
-        &random_items,
-        &performers,
-        &category_items,
-    );
+    // The curated "continue watching" row is the server's own in-progress
+    // list; the local progress store is only the fallback for servers that do
+    // not have discovery or that return no resume rows.
+    let discovery_resume = discovery
+        .as_ref()
+        .map(|rows| rows.continue_watching.clone())
+        .unwrap_or_default();
+    let mut resume = if discovery_resume.is_empty() {
+        build_home_resume_shelf(
+            &local_store,
+            &latest_items,
+            &random_items,
+            &performers,
+            &category_items,
+        )
+    } else {
+        discovery_resume
+    };
 
     // Older local rows may not have a title at all. Hydrate the
     // visible resume cards directly by canonical id instead of
@@ -318,6 +430,24 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
     resume.retain(|item| !stale_ids.contains(&item.id));
     history.retain(|item| !stale_ids.contains(&item.id));
 
+    // The remaining curated rows, minus everything the prominent shelves above
+    // already show. A row that loses all its items to that de-duplication is
+    // dropped instead of rendered as an empty header.
+    let mut taken: std::collections::HashSet<String> = resume
+        .iter()
+        .chain(history.iter())
+        .chain(latest_items.iter())
+        .chain(random_items.iter())
+        .chain(performers.iter())
+        .map(|item| item.id.clone())
+        .collect();
+    let mut discovery_rows = discovery.map(|rows| rows.rows).unwrap_or_default();
+    for row in discovery_rows.iter_mut() {
+        discovery::drop_already_shown(&mut row.items, &taken);
+        taken.extend(row.items.iter().map(|item| item.id.clone()));
+    }
+    discovery_rows.retain(|row| !row.items.is_empty());
+
     let mut all_home_items = Vec::new();
     all_home_items.extend(resume.clone());
     all_home_items.extend(history.clone());
@@ -325,6 +455,9 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
     all_home_items.extend(random_items.clone());
     all_home_items.extend(performers.clone());
     all_home_items.extend(category_items);
+    for row in &discovery_rows {
+        all_home_items.extend(row.items.iter().cloned());
+    }
 
     *home_catalog
         .lock()
@@ -379,7 +512,65 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             ui.set_home_category_shelves(
                 Rc::new(slint::VecModel::from(ui_category_shelves)).into(),
             );
+            let ui_discovery = discovery_rows
+                .iter()
+                .map(|row| HomeDiscoveryShelfData {
+                    id: row.id.clone().into(),
+                    kind: row.kind.clone().into(),
+                    title: row.title.clone().into(),
+                    items: Rc::new(slint::VecModel::from(
+                        row.items.iter().map(tv_item_to_card).collect::<Vec<_>>(),
+                    ))
+                    .into(),
+                    action_label: row.action.label.clone().into(),
+                    action_spec: row.action.to_spec().into(),
+                    error_message: discovery_error.clone().into(),
+                })
+                .collect::<Vec<_>>();
+            set_home_discovery_shelves(&ui, ui_discovery);
             crate::catalog::refresh_home_thumbnails_async(ui.as_weak(), None);
+            // Persist what is now on screen, so the next start can paint Home
+            // before the network answers. The cache is scoped to this server
+            // and is dropped whenever the session changes.
+            let cache = home::PersistedHomeCache {
+                all_items: resume
+                    .iter()
+                    .chain(history.iter())
+                    .chain(latest_items.iter())
+                    .chain(random_items.iter())
+                    .chain(performers.iter())
+                    .cloned()
+                    .collect(),
+                shelves: vec![
+                    resume.clone(),
+                    history.clone(),
+                    latest_items.clone(),
+                    random_items.clone(),
+                    performers.clone(),
+                ],
+                category_shelves: category_shelves
+                    .iter()
+                    .map(|(name, items, error)| (name.clone(), items.clone(), error.clone()))
+                    .collect(),
+                discovery_rows: discovery_rows
+                    .iter()
+                    .map(|row| home::PersistedDiscoveryRow {
+                        id: row.id.clone(),
+                        kind: row.kind.clone(),
+                        title: row.title.clone(),
+                        items: row.items.clone(),
+                        action_spec: row.action.to_spec(),
+                    })
+                    .collect(),
+            };
+            if let Ok(json) = serde_json::to_string(&cache) {
+                if local_store
+                    .set_setting("home_shelves_cache_v1", &json)
+                    .is_err()
+                {
+                    log::warn!("Could not persist the home shelf cache");
+                }
+            }
         }
     })
     .ok();

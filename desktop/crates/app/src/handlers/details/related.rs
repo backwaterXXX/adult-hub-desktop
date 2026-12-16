@@ -20,6 +20,9 @@ pub(super) fn spawn_similar_items_fetch(
     similar_catalog: Arc<Mutex<Vec<TvItem>>>,
 ) {
     ui.set_detail_similar_items(Rc::new(slint::VecModel::from(Vec::<VideoCardData>::new())).into());
+    ui.set_detail_similar_reasons(
+        Rc::new(slint::VecModel::from(Vec::<slint::SharedString>::new())).into(),
+    );
     ui.set_detail_similar_loading(true);
     let detail_id = target_item.id.clone();
     let session_for_similar = session.cloned();
@@ -27,24 +30,41 @@ pub(super) fn spawn_similar_items_fetch(
     let catalog_for_similar = similar_catalog;
     let artwork_token_for_similar = token;
     std::thread::spawn(move || {
-        let similar_items = match session_for_similar.as_ref() {
+        // Reasons are kept before the items are flattened to `TvItem`, because
+        // that model has no field for them. A missing reason stays `None`: the
+        // shelf then shows no explanation for that card.
+        let (similar_items, similar_reasons) = match session_for_similar.as_ref() {
             Some(session) => match adult_hub_client::AdultHubClient::new(&session.server_url) {
                 Ok(client) => {
                     let client = client.with_token(&session.access_token);
                     match client.get_similar_videos(&detail_id, 8) {
-                        Ok(response) => response.items.into_iter().map(TvItem::from).collect(),
+                        Ok(response) => {
+                            let reasons = response
+                                .items
+                                .iter()
+                                .map(|item| {
+                                    item.primary_reason()
+                                        .map(slint::SharedString::from)
+                                        .unwrap_or_default()
+                                })
+                                .collect::<Vec<_>>();
+                            (
+                                response.items.into_iter().map(TvItem::from).collect(),
+                                reasons,
+                            )
+                        }
                         Err(error) => {
                             log::warn!("Similar videos request failed: {error}");
-                            Vec::new()
+                            (Vec::new(), Vec::new())
                         }
                     }
                 }
                 Err(error) => {
                     log::warn!("Similar videos client failed: {error}");
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 }
             },
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak_for_similar.upgrade() else {
@@ -86,6 +106,9 @@ pub(super) fn spawn_similar_items_fetch(
                     .collect();
             let sim_model = Rc::new(slint::VecModel::from(similar_cards));
             ui.set_detail_similar_items(sim_model.into());
+            // Published alongside the cards, so the caption index always matches
+            // the card index. An empty reason list is valid.
+            ui.set_detail_similar_reasons(Rc::new(slint::VecModel::from(similar_reasons)).into());
             ui.set_detail_similar_loading(false);
 
             if !initial_sim_image_jobs.is_empty() {

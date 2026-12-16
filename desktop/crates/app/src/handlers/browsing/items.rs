@@ -21,6 +21,9 @@ pub(super) struct CatalogPage {
     pub(super) total_count: usize,
     pub(super) has_more: bool,
     pub(super) supplemental_total: usize,
+    /// Shuffle sequence this page belongs to, when it is a random page. `None`
+    /// for every other list and for servers that do not seed their shuffle.
+    pub(super) random_seed: Option<String>,
 }
 
 pub(super) fn reported_catalog_total(

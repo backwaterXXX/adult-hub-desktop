@@ -162,6 +162,7 @@ fn get_adult_hub_catalog_page(
     query: &str,
     start_index: usize,
     filters: CatalogFilters,
+    random_seed: Option<&str>,
 ) -> std::result::Result<CatalogPage, CatalogError> {
     let client = adult_hub_client::AdultHubClient::new(&session.server_url)
         .map_err(|e| CatalogError::Api(format!("Failed to initialize Adult Hub client: {e}")))?
@@ -210,6 +211,7 @@ fn get_adult_hub_catalog_page(
             total_count,
             has_more: next_start < total_count,
             supplemental_total: 0,
+            random_seed: None,
         });
     }
 
@@ -238,6 +240,7 @@ fn get_adult_hub_catalog_page(
             total_count,
             has_more,
             supplemental_total: 0,
+            random_seed: None,
         });
     }
 
@@ -266,6 +269,7 @@ fn get_adult_hub_catalog_page(
             total_count,
             has_more,
             supplemental_total: 0,
+            random_seed: None,
         });
     }
 
@@ -297,11 +301,12 @@ fn get_adult_hub_catalog_page(
             total_count,
             has_more,
             supplemental_total: 0,
+            random_seed: None,
         });
     }
 
     if category == "Random" {
-        return random_catalog_page(&client, &filters, start_index);
+        return random_catalog_page(&client, &filters, start_index, random_seed);
     }
 
     let sort_str = match filters.sort {
@@ -355,6 +360,7 @@ fn get_adult_hub_catalog_page(
             total_count,
             has_more,
             supplemental_total: 0,
+            random_seed: None,
         });
     }
 
@@ -424,6 +430,7 @@ fn get_adult_hub_catalog_page(
         total_count,
         has_more,
         supplemental_total: 0,
+        random_seed: None,
     })
 }
 
@@ -482,8 +489,17 @@ fn get_catalog_page(
     query: &str,
     start_index: usize,
     filters: CatalogFilters,
+    random_seed: Option<&str>,
 ) -> std::result::Result<CatalogPage, CatalogError> {
-    get_adult_hub_catalog_page(session, local_store, category, query, start_index, filters)
+    get_adult_hub_catalog_page(
+        session,
+        local_store,
+        category,
+        query,
+        start_index,
+        filters,
+        random_seed,
+    )
 }
 
 pub(super) fn resolver_base_url_for(local_store: &LocalStore, session: &Session) -> String {
@@ -746,6 +762,7 @@ pub(super) fn get_search_movies_page_at(
         total_count,
         has_more: response.has_more,
         supplemental_total: 0,
+        random_seed: None,
     })
 }
 
@@ -757,6 +774,7 @@ pub(super) fn get_catalog_page_with_empty_page_fetch(
     start_index: usize,
     filters: CatalogFilters,
     performer_photo_only: bool,
+    random_seed: Option<&str>,
 ) -> std::result::Result<CatalogPage, CatalogError> {
     let mut page = get_catalog_page(
         session,
@@ -765,6 +783,7 @@ pub(super) fn get_catalog_page_with_empty_page_fetch(
         query,
         start_index,
         filters.clone(),
+        random_seed,
     )?;
 
     for _ in 0..3 {
@@ -785,6 +804,12 @@ pub(super) fn get_catalog_page_with_empty_page_fetch(
         }
 
         let previous_start = page.next_start;
+        // The follow-up range stays inside the same shuffle sequence: whatever
+        // seed the first page established is reused, so rows cannot repeat.
+        let sequence_seed = page
+            .random_seed
+            .clone()
+            .or_else(|| random_seed.map(str::to_string));
         let next_page = get_catalog_page(
             session,
             local_store,
@@ -792,6 +817,7 @@ pub(super) fn get_catalog_page_with_empty_page_fetch(
             query,
             previous_start,
             filters.clone(),
+            sequence_seed.as_deref(),
         )?;
         if next_page.next_start <= previous_start {
             page.has_more = false;
@@ -896,6 +922,13 @@ mod tests {
             performer: Some("performer-id"),
             favorite: true,
             quality: Some("1080p"),
+            watched_only: None,
+            unwatched_only: Some(true),
+            year: Some(2024),
+            min_height: Some(1080),
+            recent_days: Some(30),
+            min_duration: Some(1200),
+            max_duration: Some(2400),
         };
         let query = build_videos_query(120, &facets);
         assert_eq!(query.offset, Some(120));
@@ -910,7 +943,15 @@ mod tests {
         assert_eq!(query.quality, Some("1080p"));
         // The duration bucket and "unwatched" stay a local filter, and the
         // channel/tag facets are not part of the catalog page path.
-        assert_eq!(query.min_duration, None);
+        // The exact server-side bounds are carried; the local duration bucket
+        // stays a separate, client-side chip.
+        assert_eq!(query.min_duration, Some(1200));
+        assert_eq!(query.max_duration, Some(2400));
+        assert_eq!(query.watched_only, None);
+        assert_eq!(query.unwatched_only, Some(true));
+        assert_eq!(query.year, Some(2024));
+        assert_eq!(query.min_height, Some(1080));
+        assert_eq!(query.recent_days, Some(30));
         assert_eq!(query.channel_id, None);
         assert_eq!(query.tag, None);
         assert_eq!(query.performer_id, None);
@@ -927,6 +968,13 @@ mod tests {
             performer: None,
             favorite: false,
             quality: None,
+            watched_only: None,
+            unwatched_only: None,
+            year: None,
+            min_height: None,
+            recent_days: None,
+            min_duration: None,
+            max_duration: None,
         };
         let query = build_videos_query(0, &facets);
         assert_eq!(query.offset, Some(0));
@@ -936,6 +984,17 @@ mod tests {
         assert_eq!(query.performer, None);
         assert_eq!(query.quality, None);
         assert_eq!(query.is_favorite, None);
+        // Nothing the user did not select is sent, so a video without metadata
+        // is never excluded by a filter nobody chose.
+        assert_eq!(query.watched_only, None);
+        assert_eq!(query.unwatched_only, None);
+        assert_eq!(query.year, None);
+        assert_eq!(query.min_height, None);
+        assert_eq!(query.recent_days, None);
+        assert_eq!(query.min_duration, None);
+        assert_eq!(query.max_duration, None);
+        assert_eq!(query.seed, None);
+        assert!(!query.refresh);
     }
 
     #[test]

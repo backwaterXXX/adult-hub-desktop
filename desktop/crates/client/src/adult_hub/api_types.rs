@@ -384,7 +384,9 @@ pub struct DiscoveryResponse {
 impl DiscoveryResponse {
     /// Non-empty sections only, in the order the server returned them.
     pub fn visible_sections(&self) -> impl Iterator<Item = &DiscoverySection> {
-        self.sections.iter().filter(|section| !section.items.is_empty())
+        self.sections
+            .iter()
+            .filter(|section| !section.items.is_empty())
     }
 
     /// The row of a given kind, if the server included it.

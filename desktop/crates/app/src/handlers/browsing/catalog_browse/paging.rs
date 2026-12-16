@@ -140,6 +140,7 @@ pub(super) fn install_catalog_paging_handlers(ui: &MainWindow, deps: &CatalogBro
                             requested_page.next_start,
                             requested_page.filters.clone(),
                             performer_photo_only,
+                            requested_page.random_seed.as_deref(),
                         )
                         .map(|page| (page, session.server_url, session.access_token))
                     });

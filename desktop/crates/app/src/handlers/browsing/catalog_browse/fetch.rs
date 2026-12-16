@@ -71,6 +71,14 @@ pub(super) struct CategoryPageData {
     pub(super) total_count: usize,
     pub(super) has_more: bool,
     pub(super) supplemental_total: usize,
+    /// Seed of the shuffle sequence this page belongs to, if it is a random
+    /// page. Stored in the page state so paging and Back reuse one sequence.
+    pub(super) random_seed: Option<String>,
+    /// Whether the server applies the 0.8.0 filters itself. `None` while the
+    /// version is still unknown, so the UI keeps its current state.
+    pub(super) extended_filters_available: Option<bool>,
+    /// Replacement filters when unsupported extended filters had to be dropped.
+    pub(super) effective_filters: Option<CatalogFilters>,
     pub(super) image_server: Option<String>,
     pub(super) token_for_refresh: Option<String>,
     pub(super) is_unauth: bool,
@@ -89,9 +97,30 @@ pub(super) fn fetch_category_page(
     let query = request.query.as_str();
     let performers_photo_only = request.performers_photo_only;
     let mut is_unauth = false;
+
+    // The 0.8.0 filters and discovery have no capability flag, so the reported
+    // server version is the only honest signal. It is read once per session;
+    // until then the cache stays empty and nothing is claimed either way.
+    let mut extended_filters_available = None;
+    if let Some(session) = credential_store.get().ok().flatten() {
+        if capabilities::cached_capabilities(&ctx.catalog_capabilities).is_none() {
+            if let Ok(client) = adult_hub_client::AdultHubClient::new(&session.server_url) {
+                if let Ok(version) = client.discover_version() {
+                    capabilities::remember_capabilities(
+                        &ctx.catalog_capabilities,
+                        capabilities::capabilities_for_version(&version.server_version),
+                    );
+                }
+            }
+        }
+        if let Some(caps) = capabilities::cached_capabilities(&ctx.catalog_capabilities) {
+            extended_filters_available = Some(caps.extended_filters);
+        }
+    }
+
     let mut image_auth = None;
     let mut error_message: Option<String> = None;
-    let (raw_items, next_start, total_count, has_more, supplemental_total) =
+    let (raw_items, next_start, total_count, has_more, supplemental_total, random_seed) =
         if let Some(mut session) = credential_store.get().ok().flatten() {
             image_auth = Some((session.server_url.clone(), session.access_token.clone()));
             let mut result = get_catalog_page_with_empty_page_fetch(
@@ -102,6 +131,9 @@ pub(super) fn fetch_category_page(
                 0,
                 request.filters.clone(),
                 performers_photo_only,
+                // Opening the tab starts a fresh shuffle sequence; paging and
+                // returning from a film reuse the seed stored in the page state.
+                None,
             );
             if result
                 .as_ref()
@@ -121,6 +153,7 @@ pub(super) fn fetch_category_page(
                             0,
                             request.filters.clone(),
                             performers_photo_only,
+                            None,
                         );
                     }
                     Err(error) => {
@@ -142,6 +175,7 @@ pub(super) fn fetch_category_page(
                     page.total_count,
                     page.has_more,
                     page.supplemental_total,
+                    page.random_seed,
                 ),
                 Err(error) => {
                     error_message = Some(if error.is_unauthorized() && !is_unauth {
@@ -150,11 +184,11 @@ pub(super) fn fetch_category_page(
                     } else {
                         error.to_string()
                     });
-                    (Vec::new(), 0, 0, false, 0)
+                    (Vec::new(), 0, 0, false, 0, None)
                 }
             }
         } else {
-            (Vec::new(), 0, 0, false, 0)
+            (Vec::new(), 0, 0, false, 0, None)
         };
     let raw_items = if cat == "Studios" {
         crate::catalog::aggregate_studio_items(raw_items)
@@ -172,6 +206,15 @@ pub(super) fn fetch_category_page(
     } else {
         raw_items.clone()
     };
+    // A saved filter the server cannot apply is cleared instead of being sent
+    // blindly: a chip that changes nothing must not look applied.
+    let mut effective_filters = None;
+    if extended_filters_available == Some(false) && request.filters.uses_extended() {
+        let mut cleared = request.filters.clone();
+        cleared.clear_extended();
+        effective_filters = Some(cleared);
+    }
+
     let (image_server, token_for_refresh) = match image_auth {
         Some((server, token)) => (Some(server), Some(token)),
         None => (None, None),
@@ -183,6 +226,9 @@ pub(super) fn fetch_category_page(
         total_count,
         has_more,
         supplemental_total,
+        random_seed,
+        extended_filters_available,
+        effective_filters,
         image_server,
         token_for_refresh,
         is_unauth,
