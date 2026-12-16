@@ -56,6 +56,11 @@ pub struct AppContext {
     pub nav: NavigationState,
     pub shuffle_engine: Arc<crate::shuffle::ShuffleEngine>,
     pub download_manager: Arc<crate::download::DownloadManager>,
+    /// What the connected server supports, learned once per server/account.
+    pub catalog_capabilities: crate::handlers::browsing::capabilities::SharedCapabilities,
+    /// Ids the Home "Random picks" row showed last time. A refresh prefers
+    /// unseen titles instead of re-drawing the same four cards.
+    pub home_random_recent: Arc<Mutex<Vec<String>>>,
 }
 
 /// Every list the browser renders. Handlers copy the one cache they touch, so
@@ -124,6 +129,19 @@ pub struct NavigationState {
 }
 
 impl AppContext {
+    /// Forgets everything that belongs to the previous server or account.
+    ///
+    /// Called on sign-out, account switch and server change so a late response
+    /// from the previous context cannot repopulate a cache the new user would
+    /// then see.
+    pub fn clear_session_scoped_state(&self) {
+        crate::handlers::browsing::capabilities::clear_capabilities(&self.catalog_capabilities);
+        self.home_random_recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     pub fn set_playback_context(&self, items: Vec<TvItem>) {
         *self
             .playback

@@ -63,6 +63,18 @@ pub(super) fn apply_category_page(
     if publish.clears_page_error() {
         ui.set_catalog_page_error("".into());
     }
+    // Server capability, learned from this response: when an old server cannot
+    // filter by year/resolution/recency, the chips are withdrawn instead of
+    // showing a restriction the list does not have.
+    if let Some(available) = data.extended_filters_available {
+        ui.set_catalog_extended_filters_available(available);
+    }
+    if let Some(effective) = data.effective_filters.clone() {
+        page_state.filters = effective.clone();
+        sync_catalog_filters_to_ui(ui, cat_label, &effective);
+        ui.set_status("This server does not support year, resolution or recency filters".into());
+        ui.set_status_color(slint::Color::from_rgb_u8(230, 180, 90));
+    }
     // A local facet drops rows the server counted, so the server total no
     // longer describes the cards on screen and the counter must say so.
     let local_facets = page_state.filters.duration != 0 || page_state.filters.unwatched;
@@ -73,6 +85,11 @@ pub(super) fn apply_category_page(
     page_state.has_more = data.has_more;
     page_state.loading_more = false;
     page_state.supplemental_total = data.supplemental_total;
+    // Keep the shuffle sequence with the page state: the next page, a return
+    // from the player and a restored snapshot must all stay in the same run.
+    if data.random_seed.is_some() {
+        page_state.random_seed = data.random_seed;
+    }
     *catalog_paging
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = page_state;

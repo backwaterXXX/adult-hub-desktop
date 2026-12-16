@@ -4,7 +4,11 @@ use super::*;
 use crate::playback::show_error;
 
 /// Sign-in and sign-out, including the post-login Home rebuild.
-pub(super) fn install_auth_handlers(ui: &MainWindow, ctx: &AppContext) {
+pub(super) fn install_auth_handlers(
+    ui: &MainWindow,
+    ctx: &AppContext,
+    state: &BrowsingHandlerState,
+) {
     let local_store = ctx.local_store.clone();
     let credential_store = ctx.credential_store.clone();
     let reporter = ctx.reporter.clone();
@@ -136,11 +140,36 @@ pub(super) fn install_auth_handlers(ui: &MainWindow, ctx: &AppContext) {
         let cached_catalog = cached_catalog.clone();
         let home_catalog = ctx.catalog.home_catalog.clone();
         let phash_coord = phash_coord.clone();
+        let ctx_for_logout = ctx.clone();
+        // Everything learned while browsing belongs to the previous account:
+        // the saved view snapshots, the paging cursor, the filter choices, the
+        // generation counters and the capability cache must not survive it.
+        let catalog_views = state.catalog_views.clone();
+        let catalog_paging = state.catalog_paging.clone();
+        let catalog_filters = state.catalog_filters.clone();
+        let catalog_generation = state.catalog_generation.clone();
+        let search_debounce_generation = state.search_debounce_generation.clone();
+        let performer_search_generation = state.performer_search_generation.clone();
         ui.on_perform_logout(move || {
             let Some(ui) = weak.upgrade() else { return };
             let _ = local_store.clear_session();
             let _ = credential_store.clear();
             reporter.set_auth(None, None);
+            ctx_for_logout.clear_session_scoped_state();
+            catalog_views.borrow_mut().clear();
+            *catalog_paging
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = CatalogPageState::default();
+            catalog_filters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            let _ = local_store.remove_setting(CATALOG_FILTERS_SETTING);
+            let _ = local_store.remove_setting("home_shelves_cache_v1");
+            // Invalidate every in-flight request from the previous session.
+            catalog_generation.fetch_add(1, Ordering::SeqCst);
+            search_debounce_generation.fetch_add(1, Ordering::SeqCst);
+            performer_search_generation.fetch_add(1, Ordering::SeqCst);
             crate::thumbnails::set_resolver_auth_token(None);
             clear_home_categories_cache();
             phash_coord.update_auth("", None);
@@ -161,6 +190,10 @@ pub(super) fn install_auth_handlers(ui: &MainWindow, ctx: &AppContext) {
             );
             set_home_category_options(&ui, &[], &[]);
             ui.set_home_category_shelves(Rc::new(slint::VecModel::from(Vec::new())).into());
+            set_home_discovery_shelves(&ui, Vec::new());
+            ui.set_catalog_active_filter_count(0);
+            sync_catalog_filters_to_ui(&ui, &ui.get_active_category(), &CatalogFilters::default());
+            ui.set_catalog_extended_filters_available(true);
             set_catalog(&ui, cards);
             ui.set_status("Logged out".into());
             ui.set_status_color(slint::Color::from_rgb_u8(154, 160, 180));

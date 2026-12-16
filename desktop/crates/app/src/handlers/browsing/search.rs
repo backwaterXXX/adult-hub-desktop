@@ -334,6 +334,7 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
                 .w("Search", &format!("Adult Hub search failed: {error}"));
             stage_a_error = failure.message;
             CatalogPage {
+                random_seed: None,
                 items: Vec::new(),
                 total_count: 0,
                 has_more: false,
@@ -667,6 +668,8 @@ fn publish_search_page(deps: &SearchPublishDeps, payload: SearchPublishPayload) 
             loading_more: false,
             filters,
             supplemental_total,
+            // A search result list is never a shuffle sequence.
+            random_seed: None,
         };
         *cached_catalog
             .lock()

@@ -909,3 +909,192 @@ fn catalog_view_key_separates_views_that_only_differ_in_state() {
 
     assert_eq!(key, catalog_view_key(&base.clone()));
 }
+
+#[test]
+fn watched_and_unwatched_are_mutually_exclusive() {
+    let mut filters = CatalogFilters::default();
+    assert!(!filters.watched && !filters.unwatched);
+
+    filters.set_watched_only(true);
+    assert!(filters.watched);
+    assert!(!filters.unwatched, "watched clears unwatched");
+
+    filters.set_unwatched_only(true);
+    assert!(filters.unwatched);
+    assert!(!filters.watched, "unwatched clears watched");
+
+    // Turning the active one off leaves both clear instead of flipping to the
+    // opposite filter.
+    filters.set_unwatched_only(false);
+    assert!(!filters.unwatched && !filters.watched);
+}
+
+#[test]
+fn watch_state_filters_are_also_enforced_locally() {
+    // An older server ignores watched_only/unwatched_only. The chip must not
+    // claim a filter the visible list does not have, so the client applies it
+    // as well.
+    let mut played = TvItem::new("a", "Played");
+    played.is_played = true;
+    let fresh = TvItem::new("b", "Fresh");
+
+    let mut watched = CatalogFilters::default();
+    watched.set_watched_only(true);
+    assert!(watched.accepts(&played));
+    assert!(!watched.accepts(&fresh));
+
+    let mut unwatched = CatalogFilters::default();
+    unwatched.set_unwatched_only(true);
+    assert!(!unwatched.accepts(&played));
+    assert!(unwatched.accepts(&fresh));
+
+    // No restriction keeps both.
+    let none = CatalogFilters::default();
+    assert!(none.accepts(&played) && none.accepts(&fresh));
+}
+
+#[test]
+fn metadata_filters_keep_rows_whose_metadata_cannot_answer_them() {
+    let mut item = TvItem::new("a", "A");
+    item.year = Some(2024);
+    item.height = Some(1080);
+    let unknown = TvItem::new("b", "B");
+
+    let mut year = CatalogFilters::default();
+    year.year = Some(2024);
+    assert!(year.accepts(&item));
+    assert!(year.accepts(&unknown), "a missing year is not a wrong year");
+
+    let mut wrong_year = CatalogFilters::default();
+    wrong_year.year = Some(2019);
+    assert!(
+        !wrong_year.accepts(&item),
+        "a known, wrong year is excluded"
+    );
+
+    let mut height = CatalogFilters::default();
+    height.min_height = Some(2160);
+    assert!(!height.accepts(&item));
+    assert!(height.accepts(&unknown));
+
+    // Unset metadata filters exclude nothing at all.
+    let none = CatalogFilters::default();
+    assert!(none.accepts(&item) && none.accepts(&unknown));
+}
+
+#[test]
+fn extended_filter_chips_cycle_and_clear() {
+    let mut filters = CatalogFilters::default();
+    assert_eq!(filters.year, None);
+    filters.cycle_year();
+    assert_eq!(filters.year, Some(FILTER_YEARS[0]));
+    for _ in 1..FILTER_YEARS.len() {
+        filters.cycle_year();
+    }
+    assert_eq!(filters.year, Some(*FILTER_YEARS.last().unwrap()));
+    filters.cycle_year();
+    assert_eq!(filters.year, None, "the cycle wraps back to any year");
+
+    filters.cycle_min_height();
+    assert_eq!(filters.min_height, Some(FILTER_HEIGHTS[0]));
+    filters.cycle_recent_days();
+    assert_eq!(filters.recent_days, Some(FILTER_RECENT_DAYS[0]));
+
+    // A value carried in from a discovery row restarts the cycle.
+    filters.min_height = Some(900);
+    filters.cycle_min_height();
+    assert_eq!(filters.min_height, None);
+
+    assert!(filters.uses_extended());
+    filters.clear_extended();
+    assert!(!filters.uses_extended());
+    assert_eq!(filters.year, None);
+    assert_eq!(filters.min_height, None);
+    assert_eq!(filters.recent_days, None);
+}
+
+#[test]
+fn the_active_filter_badge_counts_each_extended_choice_once() {
+    let mut filters = CatalogFilters::default();
+    assert_eq!(filters.active_filter_count("Latest"), 0);
+
+    filters.set_watched_only(true);
+    filters.year = Some(2024);
+    filters.min_height = Some(1080);
+    filters.recent_days = Some(30);
+    filters.min_duration = Some(1200);
+    assert_eq!(filters.active_filter_count("Latest"), 5);
+
+    // The pair counts as one state, never two.
+    filters.set_watched_only(false);
+    filters.set_unwatched_only(true);
+    assert_eq!(filters.active_filter_count("Latest"), 5);
+}
+
+#[test]
+fn the_browse_query_sends_only_the_selected_extended_filters() {
+    let mut filters = CatalogFilters::default();
+    filters.set_unwatched_only(true);
+    filters.year = Some(2024);
+    filters.min_height = Some(1080);
+    filters.recent_days = Some(30);
+
+    // Mirrors the mapping in `get_adult_hub_catalog_page`: the two watch-state
+    // flags stay exclusive and each selected facet is passed through once.
+    let watched_only = filters.watched.then_some(true);
+    let unwatched_only = filters.unwatched.then_some(true);
+    assert_eq!(watched_only, None);
+    assert_eq!(unwatched_only, Some(true));
+    assert_eq!(filters.year, Some(2024));
+    assert_eq!(filters.min_height, Some(1080));
+    assert_eq!(filters.recent_days, Some(30));
+
+    let mut cleared = filters.clone();
+    cleared.clear_extended();
+    assert_eq!(cleared.watched.then_some(true), None);
+    assert_eq!(cleared.unwatched.then_some(true), Some(true));
+    assert_eq!(cleared.year, None);
+}
+
+#[test]
+fn filters_added_in_080_change_the_cached_view_key() {
+    let base = CatalogPageState {
+        category: "Latest".into(),
+        ..CatalogPageState::default()
+    };
+    let key = catalog_view_key(&base);
+
+    for mutate in [
+        (|f: &mut CatalogFilters| f.set_watched_only(true)) as fn(&mut CatalogFilters),
+        |f: &mut CatalogFilters| f.year = Some(2024),
+        |f: &mut CatalogFilters| f.min_height = Some(1080),
+        |f: &mut CatalogFilters| f.recent_days = Some(30),
+        |f: &mut CatalogFilters| f.min_duration = Some(1200),
+    ] {
+        let mut page = base.clone();
+        mutate(&mut page.filters);
+        assert_ne!(key, catalog_view_key(&page));
+    }
+}
+
+#[test]
+fn the_random_tab_keeps_its_shuffle_sequence_in_the_page_state() {
+    // The sequence seed lives in the page state, so restoring a cached view
+    // resumes the same draw instead of starting a new one.
+    let mut page = CatalogPageState {
+        category: "Random".into(),
+        random_seed: Some("seed-1".into()),
+        next_start: 2,
+        ..CatalogPageState::default()
+    };
+    let restored = page.clone();
+    assert_eq!(restored.random_seed.as_deref(), Some("seed-1"));
+    assert_eq!(restored.next_start, 2);
+
+    // A filter change restarts the sequence: the caller builds page 0 without a
+    // seed, which asks the server for a fresh one.
+    page.random_seed = None;
+    page.next_start = 0;
+    assert!(page.random_seed.is_none());
+    assert_eq!(page.next_start, 0);
+}

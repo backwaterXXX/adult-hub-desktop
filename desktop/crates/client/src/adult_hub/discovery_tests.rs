@@ -78,8 +78,14 @@ fn discover_request_and_response_follow_the_080_contract() {
 
     let continue_watching = response.section("continue_watching").expect("row");
     assert_eq!(continue_watching.title, "Continue watching");
-    assert_eq!(continue_watching.more_params.sort.as_deref(), Some("last_watched"));
-    assert_eq!(continue_watching.more_params.direction.as_deref(), Some("desc"));
+    assert_eq!(
+        continue_watching.more_params.sort.as_deref(),
+        Some("last_watched")
+    );
+    assert_eq!(
+        continue_watching.more_params.direction.as_deref(),
+        Some("desc")
+    );
     // The internal flag is read, never invented: the full list does not support it.
     assert_eq!(continue_watching.more_params.in_progress_only, None);
     let state = continue_watching.items[0]
@@ -171,18 +177,25 @@ fn authentication_and_server_failures_are_never_mistaken_for_a_missing_feature()
             r#"{"detail": "token expired"}"#,
             (|err: &AdultHubError| err.is_unauthorized()) as fn(&AdultHubError) -> bool,
         ),
-        (400, r#"{"detail": "invalid seed"}"#, |err: &AdultHubError| {
-            matches!(err, AdultHubError::Api { status: 400, .. })
-        }),
+        (
+            400,
+            r#"{"detail": "invalid seed"}"#,
+            |err: &AdultHubError| matches!(err, AdultHubError::Api { status: 400, .. }),
+        ),
         (500, r#"{"detail": "boom"}"#, |err: &AdultHubError| {
             matches!(err, AdultHubError::Api { status: 500, .. })
         }),
     ] {
         // A retryable status is retried, so the mock must answer every attempt.
         let attempts = if status >= 500 { 3 } else { 1 };
-        let (server_url, handle) = spawn_mock_server_n(attempts, move |_attempt, _line, _headers, _body| {
-            (status, vec![("Content-Type", "application/json")], body.to_string())
-        });
+        let (server_url, handle) =
+            spawn_mock_server_n(attempts, move |_attempt, _line, _headers, _body| {
+                (
+                    status,
+                    vec![("Content-Type", "application/json")],
+                    body.to_string(),
+                )
+            });
         let client = AdultHubClient::new(&server_url).expect("init");
         let err = client
             .get_catalog_discover(16, None, true)
@@ -352,7 +365,7 @@ fn similar_items_expose_their_optional_reason_and_tolerate_its_absence() {
                 {"id": "c", "title": "Explicitly empty", "duration_seconds": 60,
                  "reasons": null}
             ]}"#
-                .to_string(),
+            .to_string(),
         )
     });
 

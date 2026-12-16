@@ -7,7 +7,9 @@ use crate::catalog::{
     sample_catalog_tv_items, set_catalog, tv_item_to_card, tv_item_to_card_for_server,
 };
 use crate::context::AppContext;
-use crate::{HomeCategoryOption, HomeCategoryShelfData, MainWindow, VideoCardData};
+use crate::{
+    HomeCategoryOption, HomeCategoryShelfData, HomeDiscoveryShelfData, MainWindow, VideoCardData,
+};
 use adult_hub_client::{
     AdultHubClient, CatalogTaxonomyQuery, CatalogVideosQuery, ServiceUrlPolicy,
     ServiceUrlValidation, TvItem, TvItemsPage,
@@ -21,7 +23,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod auth;
+pub(crate) mod capabilities;
 mod catalog_browse;
+pub(crate) mod discovery;
 mod fetch;
 mod filters;
 mod home;
@@ -39,7 +43,10 @@ use catalog_browse::install_catalog_browse_handlers;
 pub(crate) use filters::duration_bucket_accepts;
 use filters::*;
 pub use home::restore_saved_home_data;
-use home::{resolve_home_category_ids, set_home_category_options, set_home_shelves};
+use home::{
+    resolve_home_category_ids, set_home_category_options, set_home_discovery_shelves,
+    set_home_shelves,
+};
 use home_refresh::install_home_refresh_handler;
 pub(crate) use items::synthesize_item_from_id;
 pub use navigation::current_nav_destination;
@@ -50,7 +57,7 @@ use search_context::catalog_generation_is_current;
 pub(crate) use search_context::{
     active_search_context, refresh_recent_searches_for_context, search_context_label,
 };
-use state::{BrowsingHandlerState, CatalogSearchState, CatalogViewSnapshot};
+use state::{BrowsingHandlerState, CatalogPageState, CatalogSearchState, CatalogViewSnapshot};
 // Re-exported for `tests`, which reach these through `use super::*`.
 #[cfg(test)]
 use items::{
@@ -61,8 +68,6 @@ use items::{
 use search_context::{
     is_current_response, resolved_search_context, search_context, search_result_counts,
 };
-#[cfg(test)]
-use state::CatalogPageState;
 #[cfg(test)]
 use view_cache::{catalog_view_key, clear_saved_view_queries};
 
@@ -183,9 +188,9 @@ fn filter_performer_results(
 
 pub fn install_stage2_handlers(ui: &MainWindow, ctx: &AppContext) {
     refresh_recent_searches_for_context(ui, &ctx.local_store);
-    install_navigation_and_auth_handlers(ui, ctx);
 
     let state = BrowsingHandlerState::new(&ctx.local_store);
+    install_navigation_and_auth_handlers(ui, ctx, &state);
     install_home_handlers(ui, ctx, &state.catalog_views);
     install_catalog_filter_handlers(ui, ctx, &state);
     install_search_handlers(ui, ctx, &state);
@@ -224,8 +229,22 @@ fn install_catalog_filter_toggle_handlers(ui: &MainWindow, state: &BrowsingHandl
                 "direction" => {
                     value.descending = !value.descending;
                 }
-                "unwatched" => value.unwatched = !value.unwatched,
+                "unwatched" => {
+                    let next = !value.unwatched;
+                    value.set_unwatched_only(next);
+                }
+                "watched" => {
+                    let next = !value.watched;
+                    value.set_watched_only(next);
+                }
                 "favorites" => value.favorites_only = !value.favorites_only,
+                "year" => value.cycle_year(),
+                "resolution" => value.cycle_min_height(),
+                "recent" => value.cycle_recent_days(),
+                "duration-bounds-clear" => {
+                    value.min_duration = None;
+                    value.max_duration = None;
+                }
                 "quality-low" => value.quality = value.quality.toggled(QualityTier::Low),
                 "quality-medium" => value.quality = value.quality.toggled(QualityTier::Medium),
                 "quality-high" => value.quality = value.quality.toggled(QualityTier::High),
@@ -753,9 +772,13 @@ fn apply_scoped_search(
     }
 }
 
-fn install_navigation_and_auth_handlers(ui: &MainWindow, ctx: &AppContext) {
+fn install_navigation_and_auth_handlers(
+    ui: &MainWindow,
+    ctx: &AppContext,
+    state: &BrowsingHandlerState,
+) {
     install_screen_navigation_handlers(ui, ctx);
-    install_auth_handlers(ui, ctx);
+    install_auth_handlers(ui, ctx, state);
 }
 
 fn install_home_handlers(

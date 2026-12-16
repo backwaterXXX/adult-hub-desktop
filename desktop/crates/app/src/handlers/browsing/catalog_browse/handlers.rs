@@ -1,5 +1,6 @@
 //! Installers for the catalog browse, filter, performer and play callbacks.
 
+use super::super::discovery::DiscoveryAction;
 use super::super::items::{legacy_catalog_category, synthesize_item_from_id};
 use super::super::search_context::{active_search_context, refresh_recent_searches_for_context};
 use super::super::state::{BrowsingHandlerState, CatalogPageState, CatalogSearchState};
@@ -236,6 +237,7 @@ pub(super) fn make_category_filter_handler(
 pub(super) fn install_category_selection_handlers(ui: &MainWindow, deps: &CatalogBrowseDeps) {
     let catalog_views = deps.catalog_views.clone();
     let filter_category = make_category_filter_handler(deps);
+    install_discovery_section_handler(ui, deps, &filter_category);
     {
         let weak = ui.as_weak();
         let filter_category = filter_category.clone();
@@ -259,6 +261,47 @@ pub(super) fn install_category_selection_handlers(ui: &MainWindow, deps: &Catalo
             filter_category(ui, category, false);
         });
     }
+}
+
+/// Opens the browse view a curated home row promised.
+///
+/// The row carries the exact filters its "Show more" must apply, so the full
+/// list matches the row instead of silently widening it. The filters are
+/// replaced for that tab (not merged with whatever the tab had before), which
+/// keeps the visible chips and the request in agreement.
+pub(super) fn install_discovery_section_handler(
+    ui: &MainWindow,
+    deps: &CatalogBrowseDeps,
+    filter_category: &Rc<dyn Fn(MainWindow, slint::SharedString, bool)>,
+) {
+    let weak = ui.as_weak();
+    let catalog_filters = deps.catalog_filters.clone();
+    let local_store = deps.local_store.clone();
+    let filter_category = filter_category.clone();
+
+    ui.on_open_discovery_section(move |_section_id, action_spec| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some(action) = DiscoveryAction::from_spec(action_spec.as_str()) else {
+            // A row restored from an older cache can carry an unreadable spec.
+            // Doing nothing is better than opening an arbitrary list.
+            log::warn!("Ignoring a discovery row with an unreadable action");
+            return;
+        };
+        let category = legacy_catalog_category(&action.category).to_string();
+        set_category_filters(&catalog_filters, &category, action.filters.clone());
+        if let Ok(guard) = catalog_filters.lock() {
+            save_catalog_filters(&local_store, &guard);
+        }
+        sync_catalog_filters_to_ui(&ui, &category, &action.filters);
+        // The action always describes a plain list, never an open drill-down or
+        // a stale search field.
+        ui.set_catalog_category_drilldown(false);
+        ui.set_search_query("".into());
+        ui.set_search_applied_query("".into());
+        ui.set_active_category(category.as_str().into());
+        ui.invoke_switch_screen("browse".into());
+        filter_category(ui, category.as_str().into(), true);
+    });
 }
 
 /// Applies the performer letter, photo-only and name filters locally so paging

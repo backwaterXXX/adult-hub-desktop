@@ -99,7 +99,10 @@ pub(crate) fn clear_capabilities(cache: &SharedCapabilities) {
 ///
 /// Used when `/catalog/discover` answers 404 on a server that reported a new
 /// enough version, or when a `sort=random` page comes back without a seed.
-pub(crate) fn disable_feature(cache: &SharedCapabilities, disable: impl FnOnce(&mut CatalogCapabilities)) {
+pub(crate) fn disable_feature(
+    cache: &SharedCapabilities,
+    disable: impl FnOnce(&mut CatalogCapabilities),
+) {
     let mut guard = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -114,7 +117,14 @@ mod tests {
 
     #[test]
     fn current_versions_get_every_080_feature() {
-        for version in ["0.8.0", "0.8.1", "0.9.0", "1.0.0", "1.2.3-rc1", "0.8.0+local"] {
+        for version in [
+            "0.8.0",
+            "0.8.1",
+            "0.9.0",
+            "1.0.0",
+            "1.2.3-rc1",
+            "0.8.0+local",
+        ] {
             let caps = capabilities_for_version(version);
             assert!(caps.discovery, "{version}");
             assert!(caps.seeded_random, "{version}");
