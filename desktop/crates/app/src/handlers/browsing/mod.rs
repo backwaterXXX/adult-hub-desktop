@@ -199,7 +199,7 @@ fn filter_performer_results(
 /// The caller is responsible for bumping the session generation, which is what
 /// invalidates work that is still in flight (`AppContext::begin_session` /
 /// `end_session` do both).
-pub(super) fn reset_browser_state_for_session_change(
+fn reset_browser_state_for_session_change(
     ui: &MainWindow,
     ctx: &AppContext,
     state: &BrowsingHandlerState,
@@ -210,7 +210,7 @@ pub(super) fn reset_browser_state_for_session_change(
 
 /// The part of the reset that a worker can request: everything except the view
 /// snapshots, which live on the UI thread.
-pub(super) fn reset_shared_browser_state(
+fn reset_shared_browser_state(
     ui: &MainWindow,
     ctx: &AppContext,
     state: &SessionScopedBrowserState,

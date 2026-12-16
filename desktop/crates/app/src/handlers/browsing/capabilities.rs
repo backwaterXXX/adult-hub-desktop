@@ -95,22 +95,6 @@ pub(crate) fn clear_capabilities(cache: &SharedCapabilities) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
-/// Downgrades a cached feature after the server proved it does not have it.
-///
-/// Used when `/catalog/discover` answers 404 on a server that reported a new
-/// enough version, or when a `sort=random` page comes back without a seed.
-pub(crate) fn disable_feature(
-    cache: &SharedCapabilities,
-    disable: impl FnOnce(&mut CatalogCapabilities),
-) {
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut caps = guard.unwrap_or(CatalogCapabilities::LEGACY);
-    disable(&mut caps);
-    *guard = Some(caps);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,16 +132,26 @@ mod tests {
     }
 
     #[test]
-    fn a_proved_missing_feature_is_remembered_and_dropped_on_clear() {
+    fn a_proved_feature_set_is_remembered_and_dropped_on_clear() {
         let cache = new_shared_capabilities();
         assert_eq!(cached_capabilities(&cache), None);
-        remember_capabilities(&cache, capabilities_for_version("0.8.0"));
-        assert!(cached_capabilities(&cache).expect("cached").discovery);
 
-        disable_feature(&cache, |caps| caps.discovery = false);
+        remember_capabilities(&cache, capabilities_for_version("0.8.0"));
+        let caps = cached_capabilities(&cache).expect("cached");
+        assert!(caps.discovery);
+        assert!(caps.seeded_random);
+
+        // A later refresh that proves discovery is missing builds a copy with
+        // only that flag cleared and commits it whole; the rest stays usable.
+        remember_capabilities(
+            &cache,
+            CatalogCapabilities {
+                discovery: false,
+                ..caps
+            },
+        );
         let caps = cached_capabilities(&cache).expect("cached");
         assert!(!caps.discovery);
-        // Only the failed feature is dropped; the rest stays usable.
         assert!(caps.seeded_random);
 
         clear_capabilities(&cache);
