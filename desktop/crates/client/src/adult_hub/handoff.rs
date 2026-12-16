@@ -19,7 +19,9 @@ impl AdultHubClient {
             .timeout(Duration::from_secs(8))
             .json(&serde_json::json!({"name": name, "busy": busy}))
             .send()?;
-        Ok(self.handle_response::<ReceiveResponse>(response)?.command)
+        Ok(self
+            .handle_response::<ReceiveResponse>(response, None)?
+            .command)
     }
 
     pub fn set_handoff_status(&self, id: &str, started: bool) -> Result<()> {
@@ -30,7 +32,7 @@ impl AdultHubClient {
             .timeout(Duration::from_secs(8))
             .json(&serde_json::json!({"status": status}))
             .send()?;
-        self.handle_response::<serde_json::Value>(response)?;
+        self.handle_response::<serde_json::Value>(response, None)?;
         Ok(())
     }
 
@@ -42,7 +44,7 @@ impl AdultHubClient {
             )
             .timeout(Duration::from_secs(8))
             .send()?;
-        self.handle_response::<serde_json::Value>(response)?;
+        self.handle_response::<serde_json::Value>(response, None)?;
         Ok(())
     }
 }

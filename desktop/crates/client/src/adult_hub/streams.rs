@@ -53,7 +53,7 @@ impl AdultHubClient {
             .attach_auth(self.client.post(self.build_url(&endpoint)?))
             .timeout(Duration::from_secs(8))
             .send()?;
-        self.handle_response::<serde_json::Value>(response)?;
+        self.handle_response::<serde_json::Value>(response, None)?;
         Ok(())
     }
 
