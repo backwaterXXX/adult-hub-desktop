@@ -67,6 +67,14 @@ impl AdultHubError {
         matches!(self, AdultHubError::RateLimited(_))
     }
 
+    /// True when the server answered 404. Callers that probe an optional
+    /// endpoint use this to tell "this server does not have it" apart from an
+    /// authentication, validation or transport failure, which must never be
+    /// silently downgraded to "unsupported".
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, AdultHubError::NotFound(_))
+    }
+
     pub fn is_retryable(&self) -> bool {
         match self {
             AdultHubError::RateLimited(_) => true,
@@ -556,6 +564,8 @@ mod auth_tests;
 mod catalog_tests;
 #[cfg(test)]
 mod client_tests;
+#[cfg(test)]
+mod discovery_tests;
 #[cfg(test)]
 mod downloads_tests;
 #[cfg(test)]

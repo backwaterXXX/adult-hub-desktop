@@ -4,6 +4,30 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
+/// Reason phrase for a mock response, shared by both mock servers so a status
+/// one of them can send is never unmapped in the other.
+fn status_text(status: u16) -> &'static str {
+    match status {
+        200 => "200 OK",
+        202 => "202 Accepted",
+        206 => "206 Partial Content",
+        302 => "302 Found",
+        307 => "307 Temporary Redirect",
+        308 => "308 Permanent Redirect",
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        403 => "403 Forbidden",
+        404 => "404 Not Found",
+        409 => "409 Conflict",
+        416 => "416 Range Not Satisfiable",
+        429 => "429 Too Many Requests",
+        500 => "500 Internal Server Error",
+        502 => "502 Bad Gateway",
+        503 => "503 Service Unavailable",
+        other => panic!("unmapped mock status code: {other}"),
+    }
+}
+
 pub(super) fn spawn_mock_server<F>(handler: F) -> (String, thread::JoinHandle<()>)
 where
     F: FnOnce(&str, &str, &str) -> (u16, Vec<(&'static str, &'static str)>, String)
@@ -66,25 +90,7 @@ where
         let first_line = headers_part.lines().next().unwrap_or("").to_string();
 
         let (status, headers, response_body) = handler(&first_line, &headers_part, &body);
-        let status_text = match status {
-            200 => "200 OK",
-            202 => "202 Accepted",
-            206 => "206 Partial Content",
-            302 => "302 Found",
-            307 => "307 Temporary Redirect",
-            308 => "308 Permanent Redirect",
-            400 => "400 Bad Request",
-            401 => "401 Unauthorized",
-            403 => "403 Forbidden",
-            404 => "404 Not Found",
-            409 => "409 Conflict",
-            416 => "416 Range Not Satisfiable",
-            429 => "429 Too Many Requests",
-            500 => "500 Internal Server Error",
-            502 => "502 Bad Gateway",
-            503 => "503 Service Unavailable",
-            other => panic!("unmapped mock status code: {other}"),
-        };
+        let status_text = status_text(status);
 
         let has_content_length = headers
             .iter()
@@ -140,12 +146,7 @@ where
                 .unwrap_or("")
                 .to_string();
             let (status, headers, response_body) = handler(attempt, &first_line, "", "");
-            let status_text = match status {
-                200 => "200 OK",
-                502 => "502 Bad Gateway",
-                503 => "503 Service Unavailable",
-                other => panic!("unmapped mock status code: {other}"),
-            };
+            let status_text = status_text(status);
             let mut resp = format!(
                 "HTTP/1.1 {status_text}\r\nConnection: close\r\nContent-Length: {}\r\n",
                 response_body.len()
