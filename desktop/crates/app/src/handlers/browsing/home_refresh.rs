@@ -228,9 +228,11 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             });
             Some(discovery::merge_discovery(&response))
         }
-        Err(err) if err.is_not_found() => {
-            // The endpoint does not exist here. Remember it, so no later
-            // refresh asks again during this session.
+        Err(err) if err.is_endpoint_unavailable() => {
+            // The endpoint does not exist here: 0.8.0 answers 404, and a 0.7.x
+            // resolver redirects the unknown path to its admin API (307). Since
+            // this client never follows redirects, both mean "no discovery".
+            // Remember it, so no later refresh asks again during this session.
             capabilities::disable_feature(&caps_cache, |caps| caps.discovery = false);
             None
         }

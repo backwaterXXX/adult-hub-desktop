@@ -151,6 +151,35 @@ fn discover_limit_is_clamped_to_the_documented_range() {
 }
 
 #[test]
+fn a_legacy_resolver_redirect_counts_as_a_missing_feature_not_an_error() {
+    // A 0.7.x resolver answers an unknown /api/v1 path by redirecting it to its
+    // admin API. This client never follows redirects, so the caller sees the
+    // 3xx itself — and must read it as "this server has no discovery", not as a
+    // broken server it should keep retrying and reporting.
+    let (server_url, handle) = spawn_mock_server(|_line, _headers, _body| {
+        (
+            307,
+            vec![(
+                "Location",
+                "/admin/api/v1/catalog/discover?limit_per_section=16",
+            )],
+            String::new(),
+        )
+    });
+
+    let client = AdultHubClient::new(&server_url).expect("init");
+    let err = client
+        .get_catalog_discover(16, None, true)
+        .expect_err("307 is not a discovery payload");
+    handle.join().unwrap();
+
+    assert!(err.is_endpoint_unavailable());
+    assert!(!err.is_not_found(), "the status itself is a redirect");
+    assert!(!err.is_unauthorized());
+    assert!(!err.is_retryable(), "a redirect must not be retried");
+}
+
+#[test]
 fn an_older_server_without_discover_is_reported_as_missing_not_as_a_failure() {
     let (server_url, handle) = spawn_mock_server(|_line, _headers, _body| {
         (
