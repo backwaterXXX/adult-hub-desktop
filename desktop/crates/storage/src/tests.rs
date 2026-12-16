@@ -154,6 +154,44 @@ fn credential_store_lifecycle() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn test_session(username: &str, token: &str) -> Session {
+    Session {
+        server_url: "https://hub.example".into(),
+        user_id: format!("u-{username}"),
+        username: username.into(),
+        access_token: token.into(),
+        server_name: "Adult Hub".into(),
+        refresh_token: Some(format!("refresh-{token}")),
+    }
+}
+
+#[test]
+fn a_late_sign_in_does_not_overwrite_a_newer_one() {
+    let dir = std::env::temp_dir().join(format!("ah-cred-signin-{}", uuid::Uuid::new_v4()));
+    let store = CredentialStore::with_session_file(dir.join("session.json"));
+
+    let alice = test_session("alice", "tok_alice");
+    let bob = test_session("bob", "tok_bob");
+    let carol = test_session("carol", "tok_carol");
+
+    // Two attempts started while signed out; the faster one (Bob) wins and the
+    // slower one is told it lost instead of taking the store back.
+    assert!(store.save_if_unchanged(None, bob.clone()).unwrap());
+    assert!(!store.save_if_unchanged(None, alice.clone()).unwrap());
+    assert_eq!(store.get().unwrap().unwrap().username, "bob");
+
+    // An attempt that started from Bob's session may replace it.
+    assert!(store.save_if_unchanged(Some(&bob), carol.clone()).unwrap());
+    assert_eq!(store.get().unwrap().unwrap().username, "carol");
+
+    // Bob is no longer the current session, so his late write is refused even
+    // though his own attempt was a legitimate one.
+    assert!(!store.save_if_unchanged(Some(&bob), bob.clone()).unwrap());
+    assert_eq!(store.get().unwrap().unwrap().username, "carol");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn imported_resolver_url_must_be_plain_http_base() {
     assert!(validate_imported_resolver_url("https://resolver.example.com").is_ok());

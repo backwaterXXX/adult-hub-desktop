@@ -323,6 +323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         download_manager: Arc::new(download::DownloadManager::new()),
         catalog_capabilities: crate::handlers::browsing::capabilities::new_shared_capabilities(),
         home_random_recent: Arc::new(Mutex::new(Vec::new())),
+        session: crate::context::SessionState::default(),
     };
 
     let _session_keepalive = install_session_keepalive(&ui, &ctx);

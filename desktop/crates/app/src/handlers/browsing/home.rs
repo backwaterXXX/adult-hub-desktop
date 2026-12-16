@@ -40,6 +40,29 @@ pub struct PersistedDiscoveryRow {
     pub action_spec: String,
 }
 
+/// Which account a persisted Home cache belongs to.
+///
+/// The user name is part of the identity on purpose: two accounts on the same
+/// server must not inherit each other's shelves. No token is stored here, and
+/// nothing in this file is logged with credentials.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CacheOwner {
+    pub server_url: String,
+    pub username: String,
+}
+
+impl CacheOwner {
+    pub fn new(server_url: impl Into<String>, username: impl Into<String>) -> Self {
+        Self {
+            server_url: server_url.into(),
+            username: username.into(),
+        }
+    }
+}
+
+/// Where the last painted Home is kept between runs.
+pub(crate) const HOME_SHELVES_CACHE_SETTING: &str = "home_shelves_cache_v1";
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 pub struct PersistedHomeCache {
     pub all_items: Vec<TvItem>,
@@ -48,9 +71,21 @@ pub struct PersistedHomeCache {
     /// Curated rows. Older caches do not have them, and an empty list is valid.
     #[serde(default)]
     pub discovery_rows: Vec<PersistedDiscoveryRow>,
+    /// Absent in files written before ownership was recorded. Such a cache is
+    /// rejected on restore instead of being shown to whoever is signed in now.
+    #[serde(default)]
+    pub owner: Option<CacheOwner>,
 }
 
 impl PersistedHomeCache {
+    /// True when this cache was written by exactly this session.
+    ///
+    /// A cache without an owner is not accepted: it cannot be attributed, and
+    /// showing it to whoever signs in next is the bug this guards against.
+    pub fn belongs_to(&self, owner: &CacheOwner) -> bool {
+        self.owner.as_ref() == Some(owner)
+    }
+
     /// True when the cache holds nothing worth painting.
     pub fn is_empty(&self) -> bool {
         self.shelves.iter().all(|shelf| shelf.is_empty())
@@ -64,21 +99,51 @@ pub(super) fn set_home_discovery_shelves(ui: &MainWindow, rows: Vec<HomeDiscover
     ui.set_home_discovery_shelves(Rc::new(slint::VecModel::from(rows)).into());
 }
 
+/// Reads the persisted Home cache for `owner`, dropping it when it is foreign.
+///
+/// A cache written by another server or another account is not just ignored, it
+/// is deleted: it can never be shown to the session that is signed in now, and
+/// leaving it behind keeps a stale copy of someone's shelves on disk. A cache
+/// with no recorded owner cannot be attributed at all and is treated the same.
+pub fn load_saved_home_cache(
+    local_store: &LocalStore,
+    owner: &CacheOwner,
+) -> Option<PersistedHomeCache> {
+    let Ok(Some(json)) = local_store.get_setting(HOME_SHELVES_CACHE_SETTING) else {
+        return None;
+    };
+    let Ok(cache) = serde_json::from_str::<PersistedHomeCache>(&json) else {
+        return None;
+    };
+    if !cache.belongs_to(owner) {
+        log::info!("Discarding the home shelf cache: it was written by another session");
+        if let Err(err) = local_store.remove_setting(HOME_SHELVES_CACHE_SETTING) {
+            log::warn!("Could not remove a foreign home shelf cache: {err}");
+        }
+        return None;
+    }
+    if cache.is_empty() {
+        return None;
+    }
+    Some(cache)
+}
+
+/// Paints Home from the cache written by an earlier refresh.
+///
+/// The cache is only used when it was written by the same server *and* the same
+/// account: a signed-out or switched account must never see the shelves of the
+/// previous one, and a file with no recorded owner cannot be attributed at all.
 pub fn restore_saved_home_data(
     ui: &MainWindow,
     local_store: &LocalStore,
     server_url: &str,
+    username: &str,
     home_catalog: &Arc<Mutex<Vec<TvItem>>>,
 ) -> bool {
-    let Ok(Some(json)) = local_store.get_setting("home_shelves_cache_v1") else {
+    let Some(cache) = load_saved_home_cache(local_store, &CacheOwner::new(server_url, username))
+    else {
         return false;
     };
-    let Ok(cache) = serde_json::from_str::<PersistedHomeCache>(&json) else {
-        return false;
-    };
-    if cache.is_empty() {
-        return false;
-    }
 
     *home_catalog
         .lock()
@@ -191,4 +256,116 @@ pub(super) fn resolve_home_category_ids(
         let _ = local_store.set_home_categories(Some(&selected));
     }
     selected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adult_hub_storage::LocalStore;
+
+    fn store() -> LocalStore {
+        LocalStore::open_in_memory().expect("in-memory settings store")
+    }
+
+    fn item(id: &str) -> TvItem {
+        TvItem {
+            id: id.into(),
+            title: id.into(),
+            ..Default::default()
+        }
+    }
+
+    fn cache(owner: Option<CacheOwner>, id: &str) -> PersistedHomeCache {
+        PersistedHomeCache {
+            all_items: vec![item(id)],
+            shelves: vec![vec![item(id)]],
+            category_shelves: Vec::new(),
+            discovery_rows: Vec::new(),
+            owner,
+        }
+    }
+
+    fn write(store: &LocalStore, cache: &PersistedHomeCache) {
+        let json = serde_json::to_string(cache).expect("serialize cache");
+        store
+            .set_setting(HOME_SHELVES_CACHE_SETTING, &json)
+            .expect("write cache");
+    }
+
+    fn alice() -> CacheOwner {
+        CacheOwner::new("https://hub.example", "alice")
+    }
+
+    fn bob() -> CacheOwner {
+        CacheOwner::new("https://hub.example", "bob")
+    }
+
+    #[test]
+    fn a_cache_from_the_signed_in_session_is_used() {
+        let store = store();
+        write(&store, &cache(Some(alice()), "alice-1"));
+
+        let loaded = load_saved_home_cache(&store, &alice()).expect("alice's own cache");
+        assert_eq!(loaded.shelves[0][0].id, "alice-1");
+    }
+
+    #[test]
+    fn a_cache_from_another_account_is_rejected_and_removed() {
+        let store = store();
+        write(&store, &cache(Some(alice()), "alice-1"));
+
+        // Bob signs in on the same server: Alice's shelves are not his to see.
+        assert!(load_saved_home_cache(&store, &bob()).is_none());
+        // And they are gone, so nothing can pick them up by accident later.
+        assert!(
+            store
+                .get_setting(HOME_SHELVES_CACHE_SETTING)
+                .expect("read setting")
+                .is_none(),
+            "a foreign cache must not be left on disk"
+        );
+    }
+
+    #[test]
+    fn a_cache_from_another_server_is_rejected() {
+        let store = store();
+        write(&store, &cache(Some(alice()), "alice-1"));
+
+        let other_server = CacheOwner::new("https://other.example", "alice");
+        assert!(load_saved_home_cache(&store, &other_server).is_none());
+    }
+
+    #[test]
+    fn a_cache_without_an_owner_is_rejected() {
+        let store = store();
+        // A file written before ownership was recorded cannot be attributed to
+        // anyone, so it is not shown to whoever signs in now.
+        write(&store, &cache(None, "unknown-1"));
+
+        assert!(load_saved_home_cache(&store, &alice()).is_none());
+        assert!(
+            store
+                .get_setting(HOME_SHELVES_CACHE_SETTING)
+                .expect("read setting")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_empty_cache_of_the_same_session_is_kept_but_not_painted() {
+        let store = store();
+        let mut empty = cache(Some(alice()), "unused");
+        empty.all_items.clear();
+        empty.shelves = vec![Vec::new(); 5];
+        write(&store, &empty);
+
+        assert!(load_saved_home_cache(&store, &alice()).is_none());
+        assert!(
+            store
+                .get_setting(HOME_SHELVES_CACHE_SETTING)
+                .expect("read setting")
+                .is_some(),
+            "an empty cache of the right session is harmless and may stay"
+        );
+    }
 }

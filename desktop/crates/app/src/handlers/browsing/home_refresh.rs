@@ -15,6 +15,101 @@ const HOME_DISCOVERY_LIMIT: u8 = 16;
 /// not hand back the same four cards while the pool allows otherwise.
 const HOME_RANDOM_MEMORY: usize = 12;
 
+/// The session, and the refresh inside it, that a result belongs to.
+///
+/// Both halves matter and they answer different questions. `epoch` rejects work
+/// produced for another account, or before a sign-out: it changes on every
+/// successful sign-in — the same account signing in again included — and on
+/// sign-out. `seq` rejects a *slower* refresh of the same session that would
+/// otherwise overwrite a newer one. A result from another session is never
+/// acceptable, whatever its order.
+#[derive(Clone, Copy, Debug)]
+struct HomeRefreshGuard {
+    epoch: u64,
+    seq: u64,
+}
+
+impl HomeRefreshGuard {
+    /// Stamps a refresh before it reads anything, or `None` when signed out.
+    fn capture(ctx: &AppContext) -> Option<Self> {
+        let epoch = ctx.session.epoch();
+        ctx.session.is_current(epoch).then(|| Self {
+            epoch,
+            seq: ctx.session.next_home_refresh(),
+        })
+    }
+
+    /// Re-tests the stamp at the moment a result is about to be written.
+    fn still_current(&self, session: &crate::context::SessionState) -> bool {
+        session.is_current(self.epoch) && session.home_refresh_is_latest(self.seq)
+    }
+}
+
+/// Everything one finished refresh wants to leave behind.
+///
+/// Collecting it first is what makes the guarded write possible: the worker
+/// never touches shared state directly, so there is no window in which half of
+/// a stale result has already been published.
+struct HomeRefreshCommit {
+    items: Vec<TvItem>,
+    capabilities: Option<capabilities::CatalogCapabilities>,
+    random_recent: Option<Vec<String>>,
+    cache: Option<home::PersistedHomeCache>,
+}
+
+/// Writes one finished refresh, or nothing at all.
+///
+/// This runs as the first statement of the publish closure, on the UI thread,
+/// where every sign-in, sign-out and session takeover also runs. The freshness
+/// test and the writes it protects therefore sit in one block that no session
+/// change can interleave with: no lock is held across network I/O, and no write
+/// passes the test without being part of the same commit.
+fn commit_home_refresh(
+    ctx: &AppContext,
+    guard: &HomeRefreshGuard,
+    commit: HomeRefreshCommit,
+) -> bool {
+    if !guard.still_current(&ctx.session) {
+        log::debug!(
+            "Discarding Home refresh {} of session generation {}: the session changed meanwhile",
+            guard.seq,
+            guard.epoch
+        );
+        return false;
+    }
+
+    *ctx.catalog
+        .home_catalog
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = commit.items;
+
+    if let Some(next) = commit.capabilities {
+        capabilities::remember_capabilities(&ctx.catalog_capabilities, next);
+    }
+
+    if let Some(ids) = commit.random_recent {
+        *ctx.home_random_recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ids;
+    }
+
+    if let Some(cache) = commit.cache {
+        match serde_json::to_string(&cache) {
+            Ok(json) => {
+                if let Err(err) = ctx
+                    .local_store
+                    .set_setting(home::HOME_SHELVES_CACHE_SETTING, &json)
+                {
+                    log::warn!("Could not persist the home shelf cache: {err}");
+                }
+            }
+            Err(err) => log::warn!("Could not serialize the home shelf cache: {err}"),
+        }
+    }
+
+    true
+}
+
 /// Rebuilds Home from the network, dropping the cached shelves first.
 pub(super) fn install_home_refresh_handler(
     ui: &MainWindow,
@@ -44,7 +139,13 @@ struct HomeRefreshDeps {
 fn start_home_refresh(ui: &MainWindow, deps: &HomeRefreshDeps) {
     let local_store = deps.ctx.local_store.clone();
     let credential_store = deps.ctx.credential_store.clone();
-    let home_catalog = deps.ctx.catalog.home_catalog.clone();
+
+    // Signed out: there is no session to rebuild Home for, and no result that
+    // would be allowed to publish one.
+    let Some(guard) = HomeRefreshGuard::capture(&deps.ctx) else {
+        ui.set_home_is_loading(false);
+        return;
+    };
 
     deps.catalog_views.borrow_mut().clear();
     ui.set_home_is_loading(true);
@@ -60,9 +161,9 @@ fn start_home_refresh(ui: &MainWindow, deps: &HomeRefreshDeps) {
         weak: ui.as_weak(),
         credential_store,
         local_store,
-        home_catalog,
         ctx_home: deps.ctx.clone(),
         random_unwatched_only,
+        guard,
         retried: false,
     };
     std::thread::spawn(move || run_home_refresh_worker(job));
@@ -73,9 +174,12 @@ struct HomeRefreshJob {
     weak: slint::Weak<MainWindow>,
     credential_store: Arc<adult_hub_storage::CredentialStore>,
     local_store: Arc<LocalStore>,
-    home_catalog: Arc<Mutex<Vec<TvItem>>>,
     ctx_home: AppContext,
     random_unwatched_only: bool,
+    /// The session this refresh was started for, and its place in that
+    /// session's refresh order. Carried through the worker and every retry, so
+    /// the result can be proven fresh before anything is written.
+    guard: HomeRefreshGuard,
     retried: bool,
 }
 
@@ -85,18 +189,30 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         weak,
         credential_store,
         local_store,
-        home_catalog,
         ctx_home,
         random_unwatched_only,
+        guard,
         retried,
     } = job;
 
     let Some(session) = credential_store.get().ok().flatten() else {
-        home_catalog
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        // The session ended while this refresh was queued. Clearing the screen
+        // is still the right answer, but only while the same session generation
+        // is live: after a new sign-in the screen belongs to that account.
+        let session_state = ctx_home.session.clone();
+        let home_catalog = ctx_home.catalog.home_catalog.clone();
         slint::invoke_from_event_loop(move || {
+            if !guard.still_current(&session_state) {
+                log::debug!(
+                    "Discarding Home refresh {}: signed out meanwhile",
+                    guard.seq
+                );
+                return;
+            }
+            home_catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             if let Some(ui) = weak.upgrade() {
                 ui.set_home_is_loading(false);
                 ui.set_home_error_message(String::new().into());
@@ -204,15 +320,21 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
 
     // What the server can do is learned once per session, from the version it
     // reports. A failed probe leaves the cache empty instead of guessing.
+    //
+    // The update is only *prepared* here: a worker that lost its session must
+    // not teach the next account what this one's server supported, so the
+    // commit publishes it if — and only if — the session is still the same.
     let caps_cache = ctx_home.catalog_capabilities.clone();
-    if capabilities::cached_capabilities(&caps_cache).is_none() {
-        if let Some(version) = version_res {
-            capabilities::remember_capabilities(
-                &caps_cache,
-                capabilities::capabilities_for_version(&version.server_version),
-            );
-        }
-    }
+    let known_caps = capabilities::cached_capabilities(&caps_cache);
+    // What this refresh learned from the version probe, if anything. Kept as
+    // the pending update rather than written, so the commit decides.
+    let mut capabilities_update = known_caps.or_else(|| {
+        version_res
+            .as_ref()
+            .map(|version| capabilities::capabilities_for_version(&version.server_version))
+    });
+    // The base a feature flag is flipped on: what the cache says, else the probe.
+    let base_caps = capabilities_update.unwrap_or(capabilities::CatalogCapabilities::LEGACY);
 
     // Curated rows are the primary source for the top of Home. A server that
     // does not have them (0.7.x answers 404) or that returns nothing falls back
@@ -220,11 +342,9 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
     let mut discovery_error = String::new();
     let discovery = match discovery_res {
         Ok(response) => {
-            capabilities::remember_capabilities(&caps_cache, {
-                let mut caps = capabilities::cached_capabilities(&caps_cache)
-                    .unwrap_or(capabilities::CatalogCapabilities::LEGACY);
-                caps.discovery = true;
-                caps
+            capabilities_update = Some(capabilities::CatalogCapabilities {
+                discovery: true,
+                ..base_caps
             });
             Some(discovery::merge_discovery(&response))
         }
@@ -233,7 +353,10 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             // resolver redirects the unknown path to its admin API (307). Since
             // this client never follows redirects, both mean "no discovery".
             // Remember it, so no later refresh asks again during this session.
-            capabilities::disable_feature(&caps_cache, |caps| caps.discovery = false);
+            capabilities_update = Some(capabilities::CatalogCapabilities {
+                discovery: false,
+                ..base_caps
+            });
             None
         }
         Err(err) if err.is_unauthorized() && !retried => {
@@ -243,7 +366,7 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
                         weak,
                         credential_store,
                         local_store,
-                        home_catalog,
+                        guard,
                         ctx_home,
                         random_unwatched_only,
                         retried: true,
@@ -283,7 +406,7 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
                                 weak,
                                 credential_store,
                                 local_store,
-                                home_catalog,
+                                guard,
                                 ctx_home,
                                 random_unwatched_only,
                                 retried: true,
@@ -342,17 +465,18 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
     fastrand::shuffle(&mut random_items);
     random_items.sort_by_key(|item| previous_random_ids.iter().any(|id| id == &item.id));
     random_items.truncate(4);
+    // The next draw's memory is computed here but published only by the commit:
+    // a refresh that lost its session must not poison the next account's draw.
+    let mut random_recent_update: Option<Vec<String>> = None;
     if !random_items.is_empty() {
-        let mut shown = ctx_home
-            .home_random_recent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut shown = previous_random_ids;
         for item in &random_items {
             shown.retain(|id| id != &item.id);
             shown.push(item.id.clone());
         }
         let overflow = shown.len().saturating_sub(HOME_RANDOM_MEMORY);
         shown.drain(0..overflow);
+        random_recent_update = Some(shown);
     }
 
     let (mut performers, performer_error) = match performer_res {
@@ -469,11 +593,59 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         all_home_items.extend(row.items.iter().cloned());
     }
 
-    *home_catalog
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = all_home_items;
+    // What the next start paints is part of the same commit as well: a stale
+    // refresh must not leave its shelves on disk for the next account either.
+    let cache = home::PersistedHomeCache {
+        owner: Some(home::CacheOwner {
+            server_url: session.server_url.clone(),
+            username: session.username.clone(),
+        }),
+        all_items: resume
+            .iter()
+            .chain(history.iter())
+            .chain(latest_items.iter())
+            .chain(random_items.iter())
+            .chain(performers.iter())
+            .cloned()
+            .collect(),
+        shelves: vec![
+            resume.clone(),
+            history.clone(),
+            latest_items.clone(),
+            random_items.clone(),
+            performers.clone(),
+        ],
+        category_shelves: category_shelves
+            .iter()
+            .map(|(name, items, error)| (name.clone(), items.clone(), error.clone()))
+            .collect(),
+        discovery_rows: discovery_rows
+            .iter()
+            .map(|row| home::PersistedDiscoveryRow {
+                id: row.id.clone(),
+                kind: row.kind.clone(),
+                title: row.title.clone(),
+                items: row.items.clone(),
+                action_spec: row.action.to_spec(),
+            })
+            .collect(),
+    };
+    let commit = HomeRefreshCommit {
+        items: all_home_items,
+        capabilities: capabilities_update,
+        random_recent: random_recent_update,
+        cache: Some(cache),
+    };
+    let commit_ctx = ctx_home.clone();
 
     slint::invoke_from_event_loop(move || {
+        // First, and once: a stale refresh writes nothing at all — no catalog,
+        // no capabilities, no random memory, no cache file and no UI model.
+        // Sign-in and sign-out are UI-thread callbacks too, so this block is the
+        // one place where "still current" is both decided and acted upon.
+        if !commit_home_refresh(&commit_ctx, &guard, commit) {
+            return;
+        }
         if let Some(ui) = weak.upgrade() {
             let resume_cards = resume.iter().map(tv_item_to_card).collect::<Vec<_>>();
             let history_cards = history.iter().map(tv_item_to_card).collect::<Vec<_>>();
@@ -539,48 +711,6 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
                 .collect::<Vec<_>>();
             set_home_discovery_shelves(&ui, ui_discovery);
             crate::catalog::refresh_home_thumbnails_async(ui.as_weak(), None);
-            // Persist what is now on screen, so the next start can paint Home
-            // before the network answers. The cache is scoped to this server
-            // and is dropped whenever the session changes.
-            let cache = home::PersistedHomeCache {
-                all_items: resume
-                    .iter()
-                    .chain(history.iter())
-                    .chain(latest_items.iter())
-                    .chain(random_items.iter())
-                    .chain(performers.iter())
-                    .cloned()
-                    .collect(),
-                shelves: vec![
-                    resume.clone(),
-                    history.clone(),
-                    latest_items.clone(),
-                    random_items.clone(),
-                    performers.clone(),
-                ],
-                category_shelves: category_shelves
-                    .iter()
-                    .map(|(name, items, error)| (name.clone(), items.clone(), error.clone()))
-                    .collect(),
-                discovery_rows: discovery_rows
-                    .iter()
-                    .map(|row| home::PersistedDiscoveryRow {
-                        id: row.id.clone(),
-                        kind: row.kind.clone(),
-                        title: row.title.clone(),
-                        items: row.items.clone(),
-                        action_spec: row.action.to_spec(),
-                    })
-                    .collect(),
-            };
-            if let Ok(json) = serde_json::to_string(&cache) {
-                if local_store
-                    .set_setting("home_shelves_cache_v1", &json)
-                    .is_err()
-                {
-                    log::warn!("Could not persist the home shelf cache");
-                }
-            }
         }
     })
     .ok();
@@ -714,4 +844,366 @@ fn build_home_resume_shelf(
         }
     }
     resume
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{
+        CatalogCaches, NavigationState, PlaybackState, SessionIdentity, SessionState,
+    };
+    use adult_hub_storage::{CredentialStore, LocalStore, Session};
+
+    const SERVER: &str = "https://hub.example";
+
+    fn item(id: &str) -> TvItem {
+        TvItem {
+            id: id.into(),
+            title: id.into(),
+            ..Default::default()
+        }
+    }
+
+    fn ids(catalog: &Arc<Mutex<Vec<TvItem>>>) -> Vec<String> {
+        catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|item| item.id.clone())
+            .collect()
+    }
+
+    fn test_session(username: &str, token: &str) -> Session {
+        Session {
+            server_url: SERVER.into(),
+            user_id: format!("u-{username}"),
+            username: username.into(),
+            access_token: token.into(),
+            server_name: "Adult Hub".into(),
+            refresh_token: Some(format!("refresh-{token}")),
+        }
+    }
+
+    /// A context on in-memory stores: the real write path, no network and no UI.
+    fn test_ctx() -> AppContext {
+        let local_store = Arc::new(LocalStore::open_in_memory().expect("in-memory store"));
+        let resolver = Arc::new(adult_hub_client::ResolverClient::new());
+        let session_file = std::env::temp_dir()
+            .join(format!("ah-app-session-{}", uuid::Uuid::new_v4()))
+            .join("session.json");
+        AppContext {
+            player: None,
+            headers: Vec::new(),
+            local_store: local_store.clone(),
+            credential_store: Arc::new(CredentialStore::with_session_file(session_file)),
+            resolver: resolver.clone(),
+            reporter: Arc::new(crate::reporter::PlaybackReporter::new()),
+            session_ctrl: Arc::new(crate::session::PlaybackSessionController::new(
+                local_store.clone(),
+            )),
+            phash_coord: crate::phash::PhashCoordinator::new(
+                local_store.clone(),
+                resolver,
+                SERVER.into(),
+                None,
+            ),
+            catalog: CatalogCaches::default(),
+            playback: PlaybackState::default(),
+            nav: NavigationState::default(),
+            shuffle_engine: Arc::new(crate::shuffle::ShuffleEngine::default()),
+            download_manager: Arc::new(crate::download::DownloadManager::new()),
+            catalog_capabilities: capabilities::new_shared_capabilities(),
+            home_random_recent: Arc::new(Mutex::new(Vec::new())),
+            session: SessionState::default(),
+        }
+    }
+
+    fn signed_in_as(ctx: &AppContext, username: &str) {
+        ctx.begin_session(SessionIdentity::new(SERVER, username));
+    }
+
+    fn cache_for(username: &str, id: &str) -> home::PersistedHomeCache {
+        home::PersistedHomeCache {
+            owner: Some(home::CacheOwner::new(SERVER, username)),
+            all_items: vec![item(id)],
+            shelves: vec![vec![item(id)]],
+            category_shelves: Vec::new(),
+            discovery_rows: Vec::new(),
+        }
+    }
+
+    fn discovery_caps() -> capabilities::CatalogCapabilities {
+        capabilities::CatalogCapabilities {
+            discovery: true,
+            ..capabilities::CatalogCapabilities::LEGACY
+        }
+    }
+
+    fn cached_cache(ctx: &AppContext) -> Option<String> {
+        ctx.local_store
+            .get_setting(home::HOME_SHELVES_CACHE_SETTING)
+            .expect("read cache setting")
+    }
+
+    #[test]
+    fn a_finished_refresh_from_the_previous_account_writes_nothing() {
+        let ctx = test_ctx();
+        signed_in_as(&ctx, "alice");
+        let guard = HomeRefreshGuard::capture(&ctx).expect("a live session generation");
+
+        // Alice's request is on the wire while the account changes under it.
+        signed_in_as(&ctx, "bob");
+
+        let committed = commit_home_refresh(
+            &ctx,
+            &guard,
+            HomeRefreshCommit {
+                items: vec![item("alice-1")],
+                capabilities: Some(discovery_caps()),
+                random_recent: Some(vec!["alice-1".into()]),
+                cache: Some(cache_for("alice", "alice-1")),
+            },
+        );
+
+        assert!(!committed, "a stale refresh must be refused");
+        // Every effect the commit would have produced is still untouched.
+        assert!(ids(&ctx.catalog.home_catalog).is_empty());
+        assert!(capabilities::cached_capabilities(&ctx.catalog_capabilities).is_none());
+        assert!(
+            ctx.home_random_recent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        assert!(
+            cached_cache(&ctx).is_none(),
+            "no cache may be written for a session that is gone"
+        );
+    }
+
+    #[test]
+    fn a_publish_queued_before_a_sign_in_is_dropped_when_it_runs() {
+        let ctx = test_ctx();
+        signed_in_as(&ctx, "alice");
+        // The worker captures its guard and prepares the commit while Alice is
+        // signed in; the callback only gets to run after Bob has signed in.
+        let guard = HomeRefreshGuard::capture(&ctx).expect("a live session generation");
+        let queued = HomeRefreshCommit {
+            items: vec![item("alice-1")],
+            capabilities: None,
+            random_recent: None,
+            cache: None,
+        };
+
+        signed_in_as(&ctx, "bob");
+
+        // Freshness is decided when the callback runs, not when it was queued.
+        assert!(!guard.still_current(&ctx.session));
+        assert!(!commit_home_refresh(&ctx, &guard, queued));
+        assert!(ids(&ctx.catalog.home_catalog).is_empty());
+    }
+
+    #[test]
+    fn signing_in_again_as_the_same_account_invalidates_earlier_work() {
+        let ctx = test_ctx();
+        signed_in_as(&ctx, "alice");
+        let guard = HomeRefreshGuard::capture(&ctx).expect("a live session generation");
+
+        // The token expired and the same person signed in again: same server,
+        // same user, and still a new generation, because the old work belongs to
+        // the old credentials.
+        signed_in_as(&ctx, "alice");
+
+        assert!(!guard.still_current(&ctx.session));
+        assert!(!commit_home_refresh(
+            &ctx,
+            &guard,
+            HomeRefreshCommit {
+                items: vec![item("stale-1")],
+                capabilities: None,
+                random_recent: None,
+                cache: None,
+            },
+        ));
+        assert!(ids(&ctx.catalog.home_catalog).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_published_after_a_sign_out() {
+        let ctx = test_ctx();
+        signed_in_as(&ctx, "alice");
+        let guard = HomeRefreshGuard::capture(&ctx).expect("a live session generation");
+
+        ctx.end_session();
+
+        // Signed out: no refresh may even start, and the queued one writes nothing.
+        assert!(HomeRefreshGuard::capture(&ctx).is_none());
+        assert!(!commit_home_refresh(
+            &ctx,
+            &guard,
+            HomeRefreshCommit {
+                items: vec![item("alice-1")],
+                capabilities: Some(discovery_caps()),
+                random_recent: Some(vec!["alice-1".into()]),
+                cache: Some(cache_for("alice", "alice-1")),
+            },
+        ));
+        assert!(ids(&ctx.catalog.home_catalog).is_empty());
+        assert!(capabilities::cached_capabilities(&ctx.catalog_capabilities).is_none());
+        assert!(cached_cache(&ctx).is_none());
+    }
+
+    #[test]
+    fn two_refreshes_of_one_session_publish_in_their_own_order() {
+        let ctx = test_ctx();
+        signed_in_as(&ctx, "alice");
+        let first = HomeRefreshGuard::capture(&ctx).expect("first refresh");
+        let second = HomeRefreshGuard::capture(&ctx).expect("second refresh");
+
+        // The second refresh answers first and is published; then the slower
+        // first one arrives and must not overwrite what is already on screen.
+        assert!(commit_home_refresh(
+            &ctx,
+            &second,
+            HomeRefreshCommit {
+                items: vec![item("second-1")],
+                capabilities: Some(discovery_caps()),
+                random_recent: Some(vec!["second-1".into()]),
+                cache: Some(cache_for("alice", "second-1")),
+            },
+        ));
+        assert!(!commit_home_refresh(
+            &ctx,
+            &first,
+            HomeRefreshCommit {
+                items: vec![item("first-1")],
+                capabilities: Some(capabilities::CatalogCapabilities::LEGACY),
+                random_recent: Some(vec!["first-1".into()]),
+                cache: Some(cache_for("alice", "first-1")),
+            },
+        ));
+
+        // Re-read memory, the capability cache and the cache on disk.
+        assert_eq!(ids(&ctx.catalog.home_catalog), vec!["second-1".to_string()]);
+        assert!(
+            capabilities::cached_capabilities(&ctx.catalog_capabilities)
+                .is_some_and(|caps| caps.discovery)
+        );
+        assert_eq!(
+            ctx.home_random_recent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            vec!["second-1".to_string()]
+        );
+        let cache =
+            home::load_saved_home_cache(&ctx.local_store, &home::CacheOwner::new(SERVER, "alice"))
+                .expect("alice's cache");
+        assert_eq!(cache.shelves[0][0].id, "second-1");
+    }
+
+    #[test]
+    fn the_new_account_keeps_its_own_result_and_its_own_cache() {
+        let ctx = test_ctx();
+        signed_in_as(&ctx, "alice");
+        let alice = HomeRefreshGuard::capture(&ctx).expect("alice's refresh");
+        signed_in_as(&ctx, "bob");
+        let bob = HomeRefreshGuard::capture(&ctx).expect("bob's refresh");
+
+        // Alice's result is late and dropped; Bob's is the live one.
+        assert!(!commit_home_refresh(
+            &ctx,
+            &alice,
+            HomeRefreshCommit {
+                items: vec![item("alice-1")],
+                capabilities: Some(discovery_caps()),
+                random_recent: Some(vec!["alice-1".into()]),
+                cache: Some(cache_for("alice", "alice-1")),
+            },
+        ));
+        assert!(commit_home_refresh(
+            &ctx,
+            &bob,
+            HomeRefreshCommit {
+                items: vec![item("bob-1")],
+                capabilities: Some(discovery_caps()),
+                random_recent: Some(vec!["bob-1".into()]),
+                cache: Some(cache_for("bob", "bob-1")),
+            },
+        ));
+
+        assert_eq!(ids(&ctx.catalog.home_catalog), vec!["bob-1".to_string()]);
+        assert_eq!(
+            ctx.home_random_recent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            vec!["bob-1".to_string()]
+        );
+        // The cache on disk belongs to Bob, and only his own start would use it.
+        let cache =
+            home::load_saved_home_cache(&ctx.local_store, &home::CacheOwner::new(SERVER, "bob"))
+                .expect("bob's cache");
+        assert_eq!(cache.shelves[0][0].id, "bob-1");
+        assert_eq!(cache.owner, Some(home::CacheOwner::new(SERVER, "bob")));
+    }
+
+    #[test]
+    fn a_stale_unauthorized_response_cannot_end_the_new_session() {
+        let ctx = test_ctx();
+        let alice = test_session("alice", "token-alice");
+        let bob = test_session("bob", "token-bob");
+        ctx.credential_store
+            .save(alice.clone())
+            .expect("save alice");
+        signed_in_as(&ctx, "alice");
+
+        // Bob signs in on top of Alice while one of her requests is in flight.
+        ctx.credential_store.save(bob.clone()).expect("save bob");
+        signed_in_as(&ctx, "bob");
+
+        // The stale 401 arrives for Alice's session. Renewing it must refuse to
+        // act, so Bob's credentials and Bob's session survive untouched.
+        let refreshed = crate::download::refresh_adult_hub_session_if_current(&ctx, &alice);
+        assert!(matches!(
+            refreshed,
+            Err(crate::download::RefreshSessionError::SessionChanged)
+        ));
+        assert_eq!(
+            ctx.credential_store
+                .get()
+                .expect("read store")
+                .expect("a session")
+                .username,
+            "bob"
+        );
+        assert_eq!(
+            ctx.session.identity().expect("a live session").username,
+            "bob"
+        );
+        assert!(ids(&ctx.catalog.home_catalog).is_empty());
+    }
+
+    #[test]
+    fn a_stale_failure_from_the_previous_account_shows_nothing() {
+        let ctx = test_ctx();
+        signed_in_as(&ctx, "alice");
+        let guard = HomeRefreshGuard::capture(&ctx).expect("a live session generation");
+        signed_in_as(&ctx, "bob");
+
+        // The error path of the worker uses the same guard as the success path,
+        // so a stale failure is discarded instead of overwriting Bob's screen.
+        assert!(!commit_home_refresh(
+            &ctx,
+            &guard,
+            HomeRefreshCommit {
+                items: Vec::new(),
+                capabilities: Some(capabilities::CatalogCapabilities::LEGACY),
+                random_recent: None,
+                cache: None,
+            },
+        ));
+        assert!(capabilities::cached_capabilities(&ctx.catalog_capabilities).is_none());
+        assert!(cached_cache(&ctx).is_none());
+    }
 }
