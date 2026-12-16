@@ -460,11 +460,13 @@ mod tests {
 
     #[test]
     fn action_specs_round_trip_through_the_ui_model() {
-        let mut filters = CatalogFilters::default();
-        filters.descending = false;
-        filters.watched = true;
-        filters.genre = "pool | party".into();
-        filters.year = Some(2024);
+        let filters = CatalogFilters {
+            descending: false,
+            watched: true,
+            genre: "pool | party".into(),
+            year: Some(2024),
+            ..Default::default()
+        };
         let action = DiscoveryAction {
             category: "Latest".into(),
             filters: filters.clone(),
