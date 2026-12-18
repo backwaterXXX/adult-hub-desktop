@@ -234,7 +234,7 @@ pub(super) fn install_auth_handlers(
                 &reporter,
                 &ctx_for_logout.session_ctrl,
                 &ctx_for_logout.playback.current_playing_item,
-                Some(&ctx_for_logout.playback.quality_reported),
+                Some(&ctx_for_logout.playback_quality_sink()),
             );
             if !reporter.flush_blocking(FINAL_PROGRESS_TIMEOUT) {
                 log::warn!("Final watch progress was not confirmed before signing out");

@@ -188,13 +188,21 @@ impl PlaybackReporter {
 
     /// Flush a coalesced progress update if the reporter is due to send one.
     pub fn tick_periodic(&self) {
+        self.tick_periodic_at(Instant::now());
+    }
+
+    /// [`tick_periodic`](Self::tick_periodic) with the caller's clock, so the
+    /// coalescing window can be tested without waiting for it.
+    pub(crate) fn tick_periodic_at(&self, now: Instant) {
         let should_flush = {
             let last = self
                 .last_api_report_time
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             last.as_ref()
-                .map(|(_, t)| t.elapsed() >= PROGRESS_COALESCE_DELAY)
+                .map(|(_, reported_at)| {
+                    now.saturating_duration_since(*reported_at) >= PROGRESS_COALESCE_DELAY
+                })
                 .unwrap_or(true)
         };
         if should_flush {
@@ -215,6 +223,25 @@ impl PlaybackReporter {
         position_ms: u64,
         duration_ms: u64,
         is_played: bool,
+    ) {
+        self.report_api_progress_at(
+            video_id,
+            position_ms,
+            duration_ms,
+            is_played,
+            Instant::now(),
+        );
+    }
+
+    /// [`report_api_progress`](Self::report_api_progress) with the caller's
+    /// clock, so the coalescing decision is testable without sleeping.
+    pub(crate) fn report_api_progress_at(
+        &self,
+        video_id: &str,
+        position_ms: u64,
+        duration_ms: u64,
+        is_played: bool,
+        now: Instant,
     ) {
         let clean_id = video_id.trim();
         if clean_id.is_empty() {
@@ -252,7 +279,7 @@ impl PlaybackReporter {
                     .last_api_report_time
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *last = Some((clean_id.to_string(), Instant::now()));
+                *last = Some((clean_id.to_string(), now));
             }
             let _ = self.command_tx.send(ReportCommand::AdultHubProgress {
                 server_url,
@@ -276,14 +303,14 @@ impl PlaybackReporter {
 
         let should_send = match last_lock.as_ref() {
             Some((last_vid, last_time)) if last_vid == clean_id => {
-                last_time.elapsed() >= PROGRESS_COALESCE_DELAY
+                now.saturating_duration_since(*last_time) >= PROGRESS_COALESCE_DELAY
             }
             _ => true,
         };
 
         if should_send {
             *pending_lock = None;
-            *last_lock = Some((clean_id.to_string(), Instant::now()));
+            *last_lock = Some((clean_id.to_string(), now));
             let _ = self.command_tx.send(ReportCommand::AdultHubProgress {
                 server_url,
                 access_token,
@@ -314,14 +341,32 @@ impl PlaybackReporter {
         duration_ms: u64,
         is_played: bool,
     ) {
+        self.report_progress_checkpoint_at(
+            video_id,
+            position_ms,
+            duration_ms,
+            is_played,
+            Instant::now(),
+        );
+    }
+
+    /// [`report_progress_checkpoint`](Self::report_progress_checkpoint) with the
+    /// caller's clock, so the burst window is testable without sleeping.
+    pub(crate) fn report_progress_checkpoint_at(
+        &self,
+        video_id: &str,
+        position_ms: u64,
+        duration_ms: u64,
+        is_played: bool,
+        now: Instant,
+    ) {
         let clean_id = video_id.trim();
         if clean_id.is_empty() || duration_ms == 0 {
             return;
         }
         // Queue the position first: even when the burst window forbids an
         // immediate write, the periodic tick still sends what is pending.
-        self.report_api_progress(clean_id, position_ms, duration_ms, is_played);
-        let now = Instant::now();
+        self.report_api_progress_at(clean_id, position_ms, duration_ms, is_played, now);
         let due = {
             let last = self
                 .last_api_report_time
@@ -653,24 +698,67 @@ mod tests {
 #[cfg(test)]
 mod transport_tests {
     use super::*;
+    use std::sync::Condvar;
 
-    /// Transport double: records every write and can fail or stall, so the
-    /// logout and checkpoint rules are testable without a server.
+    /// Release gate for the transport double: a write blocks until the test
+    /// opens it, which replaces "the server is slow" without a single sleep.
+    struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gate {
+        fn closed() -> Arc<Self> {
+            Arc::new(Self {
+                open: Mutex::new(false),
+                opened: Condvar::new(),
+            })
+        }
+
+        fn open(&self) {
+            let mut open = self.open.lock().unwrap();
+            *open = true;
+            self.opened.notify_all();
+        }
+
+        fn wait(&self) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+        }
+    }
+
+    /// Transport double: records every write, can fail, and can hold a write
+    /// until the test releases it.
     struct RecordingTransport {
         calls: Mutex<Vec<(String, u64, u64, bool)>>,
         quality_calls: Mutex<Vec<String>>,
         fail: bool,
-        delay: Option<Duration>,
+        gate: Option<Arc<Gate>>,
     }
 
     impl RecordingTransport {
-        fn new(fail: bool, delay: Option<Duration>) -> Arc<Self> {
+        fn new(fail: bool) -> Arc<Self> {
             Arc::new(Self {
                 calls: Mutex::new(Vec::new()),
                 quality_calls: Mutex::new(Vec::new()),
                 fail,
-                delay,
+                gate: None,
             })
+        }
+
+        fn gated() -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                quality_calls: Mutex::new(Vec::new()),
+                fail: false,
+                gate: Some(Gate::closed()),
+            })
+        }
+
+        fn gate(&self) -> Arc<Gate> {
+            self.gate.clone().expect("this transport is gated")
         }
 
         fn calls(&self) -> Vec<(String, u64, u64, bool)> {
@@ -708,8 +796,10 @@ mod transport_tests {
             duration_ms: u64,
             is_played: bool,
         ) -> Result<(), String> {
-            if let Some(delay) = self.delay {
-                thread::sleep(delay);
+            if let Some(gate) = &self.gate {
+                // A blocked write is exactly the "server never answers" case,
+                // expressed without a timeout race.
+                gate.wait();
             }
             self.calls.lock().unwrap().push((
                 video_id.to_string(),
@@ -732,7 +822,7 @@ mod transport_tests {
 
     #[test]
     fn a_short_clip_is_marked_watched_although_it_ends_below_five_seconds() {
-        let transport = RecordingTransport::new(false, None);
+        let transport = RecordingTransport::new(false);
         let reporter = reporter_with(&transport);
 
         reporter.report_api_progress("clip-4s", 3_500, 4_000, true);
@@ -750,7 +840,7 @@ mod transport_tests {
 
     #[test]
     fn a_pause_checkpoint_is_written_before_the_next_periodic_tick() {
-        let transport = RecordingTransport::new(false, None);
+        let transport = RecordingTransport::new(false);
         let reporter = reporter_with(&transport);
 
         reporter.report_progress_checkpoint("film", 120_000, 600_000, false);
@@ -762,18 +852,34 @@ mod transport_tests {
 
     #[test]
     fn a_burst_of_pause_clicks_does_not_flood_the_server() {
-        let transport = RecordingTransport::new(false, None);
+        let transport = RecordingTransport::new(false);
         let reporter = reporter_with(&transport);
+        // A caller-supplied clock, so the window is exact instead of "probably
+        // less than 500 ms elapsed between two statements".
+        let base = Instant::now();
 
-        reporter.report_progress_checkpoint("film", 120_000, 600_000, false);
-        reporter.report_progress_checkpoint("film", 121_000, 600_000, false);
-        reporter.report_progress_checkpoint("film", 122_000, 600_000, false);
+        reporter.report_progress_checkpoint_at("film", 120_000, 600_000, false, base);
+        reporter.report_progress_checkpoint_at(
+            "film",
+            121_000,
+            600_000,
+            false,
+            base + Duration::from_millis(100),
+        );
+        reporter.report_progress_checkpoint_at(
+            "film",
+            122_000,
+            600_000,
+            false,
+            base + Duration::from_millis(200),
+        );
         assert!(reporter.flush_blocking(Duration::from_secs(2)));
 
         let calls = transport.calls();
-        assert!(
-            calls.len() < 3,
-            "three pause clicks inside the window share writes: {calls:?}"
+        assert_eq!(
+            calls.len(),
+            2,
+            "two writes for three clicks inside one window: {calls:?}"
         );
         assert_eq!(
             calls.last().map(|call| call.1),
@@ -781,14 +887,48 @@ mod transport_tests {
             "the newest position is the one that survives: {calls:?}"
         );
 
-        // Nothing is left pending once the queue drained.
+        // Outside the window a checkpoint is written immediately again.
+        reporter.report_progress_checkpoint_at(
+            "film",
+            130_000,
+            600_000,
+            false,
+            base + Duration::from_millis(1_500),
+        );
         assert!(reporter.flush_blocking(Duration::from_secs(2)));
-        assert_eq!(transport.calls().len(), calls.len());
+        assert_eq!(transport.calls().len(), 3);
+        assert_eq!(transport.calls().last().map(|call| call.1), Some(130_000));
+    }
+
+    #[test]
+    fn the_periodic_tick_honours_the_callers_clock() {
+        let transport = RecordingTransport::new(false);
+        let reporter = reporter_with(&transport);
+        let base = Instant::now();
+
+        reporter.report_api_progress_at("film", 60_000, 600_000, false, base);
+        // Inside the coalescing window the tick sends nothing…
+        reporter.tick_periodic_at(base + Duration::from_millis(100));
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+        assert_eq!(transport.calls().len(), 1);
+
+        // …and after it, the pending position is written.
+        reporter.report_api_progress_at(
+            "film",
+            61_000,
+            600_000,
+            false,
+            base + Duration::from_millis(100),
+        );
+        reporter.tick_periodic_at(base + Duration::from_secs(2));
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+        assert_eq!(transport.calls().len(), 2);
+        assert_eq!(transport.calls().last().map(|call| call.1), Some(61_000));
     }
 
     #[test]
     fn a_failing_final_write_does_not_block_logout() {
-        let transport = RecordingTransport::new(true, None);
+        let transport = RecordingTransport::new(true);
         let reporter = reporter_with(&transport);
 
         reporter.report_final_progress("film", 300_000, 600_000, false);
@@ -804,18 +944,28 @@ mod transport_tests {
 
     #[test]
     fn a_stalled_final_write_is_abandoned_after_the_deadline() {
-        let transport = RecordingTransport::new(false, Some(Duration::from_millis(400)));
+        // The transport holds the write until the test releases it, so "the
+        // server never answered" is expressed without sleeping: the only way
+        // `flush_blocking` could succeed is if the blocked write finished.
+        let transport = RecordingTransport::gated();
+        let gate = transport.gate();
         let reporter = reporter_with(&transport);
 
         reporter.report_final_progress("film", 300_000, 600_000, false);
-        let started = Instant::now();
         let drained = reporter.flush_blocking(Duration::from_millis(20));
-        let waited = started.elapsed();
-
-        assert!(!drained, "the deadline expired");
         assert!(
-            waited < Duration::from_millis(300),
-            "logout must not wait for a stalled write (waited {waited:?})"
+            !drained,
+            "logout must not wait for a write the server never accepted"
+        );
+
+        // Releasing the write proves the loss was the deadline, not a broken
+        // queue: the same reporter drains once the transport answers.
+        gate.open();
+        assert!(reporter.flush_blocking(Duration::from_secs(5)));
+        assert_eq!(
+            transport.calls().len(),
+            1,
+            "the write was attempted exactly once"
         );
     }
 
@@ -849,9 +999,12 @@ mod transport_tests {
 
     #[test]
     fn one_quality_report_per_session_reaches_the_server() {
-        let transport = RecordingTransport::new(false, None);
+        let transport = RecordingTransport::new(false);
         let reporter = reporter_with(&transport);
-        let reported = std::sync::atomic::AtomicBool::new(false);
+        let sink = crate::playback::PlaybackQualitySink::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        );
 
         let stats = adult_hub_player::PlaybackStats {
             width: Some(1920),
@@ -861,12 +1014,12 @@ mod transport_tests {
         };
 
         assert!(crate::playback::report_session_quality(
-            &reporter, &stats, &reported
+            &reporter, &stats, &sink
         ));
         // A second call for the same session must not send anything: no periodic
         // telemetry.
         assert!(!crate::playback::report_session_quality(
-            &reporter, &stats, &reported
+            &reporter, &stats, &sink
         ));
 
         assert!(reporter.flush_blocking(Duration::from_secs(2)));
@@ -877,13 +1030,16 @@ mod transport_tests {
 
     #[test]
     fn an_empty_session_reports_nothing() {
-        let transport = RecordingTransport::new(false, None);
+        let transport = RecordingTransport::new(false);
         let reporter = reporter_with(&transport);
-        let reported = std::sync::atomic::AtomicBool::new(false);
+        let sink = crate::playback::PlaybackQualitySink::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        );
 
         let stats = adult_hub_player::PlaybackStats::default();
         assert!(!crate::playback::report_session_quality(
-            &reporter, &stats, &reported
+            &reporter, &stats, &sink
         ));
         assert!(reporter.flush_blocking(Duration::from_secs(2)));
         assert!(transport.quality_sessions().is_empty());
@@ -891,7 +1047,7 @@ mod transport_tests {
 
     #[test]
     fn no_quality_report_is_queued_without_a_session() {
-        let transport = RecordingTransport::new(false, None);
+        let transport = RecordingTransport::new(false);
         let reporter = PlaybackReporter::with_transport(transport.clone());
         reporter.report_playback_quality(adult_hub_client::PlaybackQualityReport::new("x"));
         assert!(reporter.flush_blocking(Duration::from_millis(200)));

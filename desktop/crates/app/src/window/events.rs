@@ -286,7 +286,7 @@ pub(crate) fn install_window_close_handler(
     current_playing_item: &Arc<Mutex<Option<TvItem>>>,
     local_store: &Arc<LocalStore>,
     geometry_applied_successfully: &Arc<AtomicBool>,
-    quality_reported: &Arc<AtomicBool>,
+    app_context: &crate::context::AppContext,
 ) {
     // Persist playback position and flush pending progress when the user
     // closes the desktop window with the native title-bar control.
@@ -298,7 +298,7 @@ pub(crate) fn install_window_close_handler(
         let current_item = current_playing_item.clone();
         let local_store = local_store.clone();
         let geometry_applied = geometry_applied_successfully.clone();
-        let quality_reported = quality_reported.clone();
+        let app_context = app_context.clone();
         ui.window().on_close_requested(move || {
         crate::log_debug("window: native close requested");
         if let Some(ui) = weak.upgrade() {
@@ -315,7 +315,7 @@ pub(crate) fn install_window_close_handler(
                     &reporter,
                     &session_ctrl,
                     &current_item,
-                    Some(&quality_reported),
+                    Some(&app_context.playback_quality_sink()),
                 );
             }
             if let Some(player) = &player {

@@ -7,6 +7,8 @@
 
 use adult_hub_client::PlaybackQualityReport;
 use adult_hub_player::PlaybackStats;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::reporter::PlaybackReporter;
 
@@ -25,6 +27,17 @@ pub(crate) struct QualitySample {
 }
 
 impl QualitySample {
+    /// Whether every counter a v2 report must carry was really measured.
+    ///
+    /// `rebuffer_count`, `rebuffer_duration_ms` and `seek_resume_count` are
+    /// always sampled from the player; the three optional ones are not, and a
+    /// missing sample must never be sent as a zero.
+    pub(crate) fn complete_for_v2(&self) -> bool {
+        self.seek_instant_count.is_some()
+            && self.retry_count.is_some()
+            && self.dropped_frames.is_some()
+    }
+
     /// Reads the session out of the player's counters.
     ///
     /// A counter the player does not track stays `None`: "no sample" must never
@@ -51,6 +64,19 @@ impl QualitySample {
     }
 
     pub(crate) fn into_report(self, session_id: &str) -> PlaybackQualityReport {
+        self.into_report_with_version(
+            session_id,
+            adult_hub_client::PLAYBACK_QUALITY_METRICS_VERSION,
+        )
+    }
+
+    /// Builds the payload for an explicit metrics version; `2` is only reached
+    /// through [`crate::quality_metrics::metrics_version_for_report`].
+    pub(crate) fn into_report_with_version(
+        self,
+        session_id: &str,
+        metrics_version: u32,
+    ) -> PlaybackQualityReport {
         PlaybackQualityReport {
             session_id: session_id.to_string(),
             started: self.started,
@@ -62,8 +88,36 @@ impl QualitySample {
             seek_instant_count: self.seek_instant_count,
             dropped_frames: self.dropped_frames,
             retry_count: self.retry_count,
-            metrics_version: adult_hub_client::PLAYBACK_QUALITY_METRICS_VERSION,
+            metrics_version,
         }
+    }
+}
+
+/// What one playback session is allowed to report.
+///
+/// `reported` is the per-session guard; `server_metrics_version` is what the
+/// connected server announced for *this* account (`None`: nothing announced, or
+/// the cache belongs to another session).
+#[derive(Clone)]
+pub(crate) struct PlaybackQualitySink {
+    reported: Arc<AtomicBool>,
+    server_metrics_version: Option<u32>,
+}
+
+impl PlaybackQualitySink {
+    pub(crate) fn new(reported: Arc<AtomicBool>, server_metrics_version: Option<u32>) -> Self {
+        Self {
+            reported,
+            server_metrics_version,
+        }
+    }
+
+    /// Metrics version this session may use, given what it measured.
+    pub(crate) fn metrics_version(&self, sample: &QualitySample) -> u32 {
+        crate::quality_metrics::metrics_version_for_report(
+            self.server_metrics_version,
+            sample.complete_for_v2(),
+        )
     }
 }
 
@@ -73,16 +127,15 @@ pub(crate) fn new_quality_session_id() -> String {
     format!("desktop-{}", uuid::Uuid::new_v4())
 }
 
-/// Reports the quality of the session that is ending, at most once: `reported`
-/// is the per-session guard, set when the report leaves. Returns whether a
-/// report was queued.
+/// Reports the quality of the session that is ending, at most once: the sink's
+/// guard is set when the report leaves. Returns whether a report was queued.
 ///
 /// Called from the end of a playback (EOF, stop, navigation, sign-out), never
 /// from a polling tick, so no periodic telemetry is produced.
 pub(crate) fn report_session_quality(
     reporter: &PlaybackReporter,
     stats: &PlaybackStats,
-    reported: &std::sync::atomic::AtomicBool,
+    sink: &PlaybackQualitySink,
 ) -> bool {
     use std::sync::atomic::Ordering;
     let sample = QualitySample::from_stats(stats);
@@ -94,10 +147,13 @@ pub(crate) fn report_session_quality(
         // Nothing was measured at all: no request.
         return false;
     }
-    if reported.swap(true, Ordering::SeqCst) {
+    let metrics_version = sink.metrics_version(&sample);
+    if sink.reported.swap(true, Ordering::SeqCst) {
         return false;
     }
-    reporter.report_playback_quality(sample.into_report(&new_quality_session_id()));
+    reporter.report_playback_quality(
+        sample.into_report_with_version(&new_quality_session_id(), metrics_version),
+    );
     true
 }
 
@@ -169,5 +225,94 @@ mod tests {
         assert!(id.starts_with("desktop-"));
         assert_eq!(id.len(), "desktop-".len() + 36);
         assert!(!id.contains("telegram"));
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn measured_stats() -> PlaybackStats {
+        PlaybackStats {
+            width: Some(1920),
+            stall_count: 1,
+            total_stalled_duration_secs: 0.5,
+            seek_resume_count: 1,
+            seek_resume_avg_ms: Some(250.0),
+            dropped_frames: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn sink(server_metrics_version: Option<u32>) -> PlaybackQualitySink {
+        PlaybackQualitySink::new(Arc::new(AtomicBool::new(false)), server_metrics_version)
+    }
+
+    #[test]
+    fn the_player_cannot_fill_every_v2_counter_yet() {
+        let sample = QualitySample::from_stats(&measured_stats());
+        assert!(
+            !sample.complete_for_v2(),
+            "instant seeks and retries are not measured, so v2 is not claimable"
+        );
+        assert_eq!(sample.seek_instant_count, None);
+        assert_eq!(sample.retry_count, None);
+    }
+
+    #[test]
+    fn a_confirmed_server_still_gets_v1_while_a_counter_is_unmeasured() {
+        let sample = QualitySample::from_stats(&measured_stats());
+        // The server announced v2, but the sample is incomplete: the report must
+        // not claim v2 and must not invent zeros for the missing counters.
+        assert_eq!(sink(Some(2)).metrics_version(&sample), 1);
+
+        let report = sample.into_report("session-1");
+        assert_eq!(report.metrics_version, 1);
+        assert_eq!(report.seek_instant_count, None);
+        assert_eq!(report.retry_count, None);
+    }
+
+    #[test]
+    fn v2_is_used_only_when_server_and_sample_agree() {
+        let complete = QualitySample {
+            started: true,
+            first_frame_ms: Some(420),
+            rebuffer_count: 0,
+            rebuffer_duration_ms: 0,
+            seek_resume_count: 0,
+            seek_resume_avg_ms: None,
+            seek_instant_count: Some(2),
+            dropped_frames: Some(0),
+            retry_count: Some(1),
+        };
+        assert!(complete.clone().complete_for_v2());
+        assert_eq!(sink(Some(2)).metrics_version(&complete), 2);
+        assert_eq!(
+            sink(None).metrics_version(&complete),
+            1,
+            "a server that announced nothing never gets v2"
+        );
+        assert_eq!(
+            sink(Some(1)).metrics_version(&complete),
+            1,
+            "a v1-only server never gets v2"
+        );
+
+        let report = complete.into_report_with_version("session-2", 2);
+        assert_eq!(report.metrics_version, 2);
+        assert_eq!(report.seek_instant_count, Some(2));
+        assert_eq!(report.retry_count, Some(1));
+    }
+
+    #[test]
+    fn the_sink_guard_is_per_session_and_shared_between_callers() {
+        let reported = Arc::new(AtomicBool::new(false));
+        let first = PlaybackQualitySink::new(reported.clone(), Some(2));
+        let second = PlaybackQualitySink::new(reported, Some(2));
+        let sample = QualitySample::from_stats(&measured_stats());
+
+        assert_eq!(first.metrics_version(&sample), 1);
+        assert_eq!(second.metrics_version(&sample), 1);
     }
 }

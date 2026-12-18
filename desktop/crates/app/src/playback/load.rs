@@ -63,7 +63,7 @@ pub fn stop_active_playback_for_navigation(
     reporter: &PlaybackReporter,
     session_ctrl: &PlaybackSessionController,
     current_item: &Arc<Mutex<Option<TvItem>>>,
-    quality_reported: Option<&std::sync::atomic::AtomicBool>,
+    quality: Option<&crate::playback::PlaybackQualitySink>,
 ) {
     session_ctrl.next_request_id();
     let position = player
@@ -87,9 +87,10 @@ pub fn stop_active_playback_for_navigation(
             PlaybackSessionController::is_playback_completed(position_ms, duration_ms, is_ended);
         session_ctrl.checkpoint_progress(&item, position_ms, duration_ms, is_completed);
         reporter.report_api_progress(&item.id, position_ms, duration_ms, is_completed);
-        // The session is over: report what the player measured about it, once.
-        if let (Some(reported), Some(player)) = (quality_reported, player) {
-            crate::playback::report_session_quality(reporter, &player.stats(), reported);
+        // The session is over: report what the player measured about it, once,
+        // with the metrics version this server and this sample allow.
+        if let (Some(sink), Some(player)) = (quality, player) {
+            crate::playback::report_session_quality(reporter, &player.stats(), sink);
         }
     }
     session_ctrl.next_request_id();

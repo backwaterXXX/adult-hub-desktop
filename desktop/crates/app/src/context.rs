@@ -139,6 +139,9 @@ pub struct AppContext {
     pub download_manager: Arc<crate::download::DownloadManager>,
     /// What the connected server supports, learned once per server/account.
     pub catalog_capabilities: crate::handlers::browsing::capabilities::SharedCapabilities,
+    /// Which playback-quality metrics contract the server announced, cached per
+    /// server/account. Empty until a `/api/v1/version` answer says otherwise.
+    pub quality_metrics: crate::quality_metrics::SharedQualityMetrics,
     /// Ids the Home "Random picks" row showed last time. A refresh prefers
     /// unseen titles instead of re-drawing the same four cards.
     pub home_random_recent: Arc<Mutex<Vec<String>>>,
@@ -224,6 +227,9 @@ impl AppContext {
     /// then see.
     pub fn clear_session_scoped_state(&self) {
         crate::handlers::browsing::capabilities::clear_capabilities(&self.catalog_capabilities);
+        // A quality-metrics contract belongs to one server and one account; a
+        // sign-out, sign-in or server change must not carry it over.
+        crate::quality_metrics::clear_quality_metrics(&self.quality_metrics);
         self.home_random_recent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -258,6 +264,19 @@ impl AppContext {
         // so the next user cannot inherit the previous one's local position.
         self.local_store.set_account_scope("");
         self.session.end()
+    }
+
+    /// What a playback-quality report may claim right now: the per-session guard
+    /// plus the metrics contract the current server announced, or `None` when the
+    /// cache does not belong to this session.
+    pub fn playback_quality_sink(&self) -> crate::playback::PlaybackQualitySink {
+        let key = self.credential_store.get().ok().flatten().map(|session| {
+            crate::quality_metrics::scope_key(&session.server_url, &session.username)
+        });
+        crate::playback::PlaybackQualitySink::new(
+            self.playback.quality_reported.clone(),
+            crate::quality_metrics::cached_quality_metrics(&self.quality_metrics, key.as_deref()),
+        )
     }
 
     pub fn set_playback_context(&self, items: Vec<TvItem>) {

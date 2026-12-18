@@ -261,7 +261,7 @@ pub(super) fn handle_event(
                             crate::playback::report_session_quality(
                                 reporter,
                                 &player.stats(),
-                                &ctx.playback.quality_reported,
+                                &ctx.playback_quality_sink(),
                             );
                         }
 
@@ -335,7 +335,7 @@ pub(super) fn handle_event(
                         reporter,
                         session_ctrl,
                         current_item,
-                        Some(&ctx.playback.quality_reported),
+                        Some(&ctx.playback_quality_sink()),
                     );
                     ui.set_status("Video window closed".into());
                     ui.set_status_color(slint::Color::from_rgb_u8(158, 158, 158));
