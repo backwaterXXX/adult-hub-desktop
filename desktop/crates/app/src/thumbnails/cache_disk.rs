@@ -363,6 +363,14 @@ pub(crate) fn store_cached_artwork(url: &str, image: &image::RgbaImage) {
     }
 }
 
+/// Age of a cached image file, used to decide whether artwork should be
+/// revalidated with the server. `None` when nothing is cached for this URL.
+pub(crate) fn cached_entry_age(url: &str) -> Option<std::time::Duration> {
+    let path = url_to_cache_path_without_create(url);
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    std::time::SystemTime::now().duration_since(modified).ok()
+}
+
 pub(crate) fn load_cached_artwork(url: &str, max_width: u32) -> Option<DecodedArtwork> {
     let path = url_to_cache_path_without_create(url);
     let bytes = match std::fs::read(&path) {

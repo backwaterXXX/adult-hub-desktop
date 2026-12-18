@@ -23,10 +23,12 @@ pub use cache_memory::{
     cached_memory_image, remember_artwork_image, set_low_ram_mode, take_artwork_stats,
 };
 pub use decode::DecodedArtwork;
-pub use fetch::{ThumbnailFailure, fetch_and_cache_artwork, probe_image};
+pub use fetch::{
+    ThumbnailFailure, fetch_and_cache_artwork, fetch_and_cache_artwork_revalidated, probe_image,
+};
 pub use resolver::{
-    phash_thumbnail_url, resolve_resolver_thumbnail_url, set_resolver_auth_token,
-    set_resolver_base_url,
+    legacy_phash_thumbnail_url, phash_thumbnail_url, resolve_resolver_thumbnail_url,
+    set_resolver_auth_token, set_resolver_base_url,
 };
 
 #[cfg(test)]
@@ -44,8 +46,9 @@ pub(crate) use decode::{
 };
 #[cfg(test)]
 pub(crate) use fetch::{
-    diagnostic_subject, is_non_image_content_type, is_resolver_origin_request,
-    retryable_image_status, send_image_request,
+    conditional_headers, diagnostic_subject, is_non_image_content_type, is_resolver_origin_request,
+    legacy_phash_fallback, retryable_image_status, send_image_request,
+    should_revalidate_cached_artwork,
 };
 #[cfg(test)]
 pub(crate) use resolver::resolve_resolver_thumbnail_url_at;

@@ -7,7 +7,8 @@ use adult_hub_client::TvItem;
 use slint::ComponentHandle;
 
 use super::artwork::{
-    spawn_detail_backdrop_fetch, spawn_detail_size_probe, spawn_detail_thumbnail_refresh,
+    spawn_detail_backdrop_fetch, spawn_detail_refresh, spawn_detail_size_probe,
+    spawn_detail_thumbnail_refresh,
 };
 use super::performers::spawn_detail_performer_images;
 use super::related::spawn_similar_items_fetch;
@@ -166,6 +167,18 @@ fn open_item_detail(ui: &MainWindow, ctx: &AppContext, id: String) {
             artwork.performer_image_jobs.clone(),
         );
     }
+
+    // A corrected title, cast or poster under the same URL has to be visible
+    // when the user returns to this screen, without a forced refresh or a cache
+    // clear. This re-asks the one record and revalidates its artwork; it never
+    // rescans the catalog.
+    spawn_detail_refresh(
+        &weak,
+        &target_item.id,
+        &target_item,
+        &artwork.url,
+        &ctx_detail,
+    );
 }
 
 /// Asks the resolver to warm the Telegram resolve chain for this video in the
