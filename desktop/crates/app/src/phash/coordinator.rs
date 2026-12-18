@@ -123,7 +123,6 @@ enum PollOutcome {
 
 pub struct PhashCoordinator {
     store: Arc<LocalStore>,
-    resolver_client: Arc<ResolverClient>,
     phash_transport: Arc<dyn PhashTransport>,
     resolver_base_url: Arc<Mutex<String>>,
     resolver_scope: Arc<Mutex<String>>,
@@ -147,7 +146,6 @@ impl PhashCoordinator {
         let transport: Arc<dyn PhashTransport> = resolver_client.clone();
         let coordinator = Arc::new(Self {
             store,
-            resolver_client,
             phash_transport: transport,
             resolver_base_url: Arc::new(Mutex::new(resolver_base_url)),
             resolver_scope: Arc::new(Mutex::new(resolver_scope)),

@@ -27,8 +27,8 @@ pub use fetch::{
     ThumbnailFailure, fetch_and_cache_artwork, fetch_and_cache_artwork_revalidated, probe_image,
 };
 pub use resolver::{
-    legacy_phash_thumbnail_url, phash_thumbnail_url, resolve_resolver_thumbnail_url,
-    set_resolver_auth_token, set_resolver_base_url,
+    phash_thumbnail_url, resolve_resolver_thumbnail_url, set_resolver_auth_token,
+    set_resolver_base_url,
 };
 
 #[cfg(test)]

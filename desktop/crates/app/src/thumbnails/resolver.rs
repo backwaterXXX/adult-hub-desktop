@@ -53,29 +53,6 @@ pub fn phash_thumbnail_url(video_id: &str) -> Option<String> {
     ))
 }
 
-/// The pre-0.8.6 Resolver route for the same artwork. Only used after the
-/// canonical route answered 404, and only on the configured Resolver origin.
-pub fn legacy_phash_thumbnail_url(video_id: &str) -> Option<String> {
-    let base = resolver_base_url().read().ok()?.clone();
-    let video_id = video_id.trim();
-    if base.is_empty() || !video_id.starts_with("telegram:") {
-        return None;
-    }
-    if video_id
-        .trim_start_matches("telegram:")
-        .matches(':')
-        .count()
-        < 2
-    {
-        return None;
-    }
-    Some(adult_hub_client::phash_thumbnail_url(
-        &base,
-        video_id,
-        adult_hub_client::PhashApi::LegacyAdminV2,
-    ))
-}
-
 /// Resolve Resolver-provided image URLs like the Android client does. Resolver
 /// responses may contain relative paths or an `/admin/` URL generated for a
 /// different external origin than the one configured in the desktop app.
