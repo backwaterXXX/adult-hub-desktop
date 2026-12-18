@@ -133,7 +133,6 @@ pub struct PlaybackReporter {
     last_api_report_time: Arc<Mutex<Option<(String, Instant)>>>,
     pending_api_progress: Arc<Mutex<Option<PendingApiProgressRecord>>>,
     stop_signal: Arc<AtomicBool>,
-    transport: Arc<dyn ProgressTransport>,
 }
 
 impl PlaybackReporter {
@@ -171,7 +170,6 @@ impl PlaybackReporter {
             last_api_report_time,
             pending_api_progress,
             stop_signal,
-            transport,
         }
     }
 
@@ -855,10 +853,12 @@ mod transport_tests {
         let reporter = reporter_with(&transport);
         let reported = std::sync::atomic::AtomicBool::new(false);
 
-        let mut stats = adult_hub_player::PlaybackStats::default();
-        stats.width = Some(1920);
-        stats.stall_count = 2;
-        stats.total_stalled_duration_secs = 1.5;
+        let stats = adult_hub_player::PlaybackStats {
+            width: Some(1920),
+            stall_count: 2,
+            total_stalled_duration_secs: 1.5,
+            ..Default::default()
+        };
 
         assert!(crate::playback::report_session_quality(
             &reporter, &stats, &reported
