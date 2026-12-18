@@ -243,3 +243,87 @@ fn a_row_written_before_the_upgrade_stays_invisible_after_it() {
     assert!(store.get_watch_history(10).unwrap().is_empty());
     assert!(store.get_all_telegram_progress(10).unwrap().is_empty());
 }
+
+/// The `v9` schema as that build left it: no `account_scope` column anywhere.
+const V9_SCHEMA: &str = "
+    CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+    INSERT INTO schema_version (version) VALUES (9);
+
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE search_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        query TEXT UNIQUE NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE local_progress (
+        channel_id TEXT NOT NULL,
+        video_id TEXT NOT NULL,
+        position_ms INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        is_played INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL DEFAULT '',
+        thumbnail_url TEXT,
+        PRIMARY KEY (channel_id, video_id)
+    );
+    CREATE TABLE watch_history (
+        item_id TEXT PRIMARY KEY,
+        watched_at INTEGER NOT NULL,
+        item_json TEXT NOT NULL
+    );
+";
+
+#[test]
+fn the_upgrade_moves_v9_rows_into_the_anonymous_scope() {
+    // A real migration, not a shape: build the v9 database on disk, open it with
+    // the current build and read what it kept.
+    let dir = std::env::temp_dir().join(format!("ah-storage-v9-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("local.db");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(V9_SCHEMA).unwrap();
+        conn.execute_batch(
+            "
+            INSERT INTO local_progress
+                (channel_id, video_id, position_ms, duration_ms, updated_at, is_played, title, thumbnail_url)
+                VALUES ('local', 'video-v9', 420000, 600000, 1000, 0, 'Old film', NULL);
+            INSERT INTO watch_history (item_id, watched_at, item_json)
+                VALUES ('video-v9', 1000, '{\"id\":\"video-v9\"}');
+            ",
+        )
+        .unwrap();
+    }
+
+    let store = LocalStore::open(&db_path).expect("v9 database opens and migrates");
+
+    // Nothing is lost on the way: the signed-out view still holds the old rows.
+    assert_eq!(
+        store.get_progress("local", "video-v9").unwrap(),
+        Some((420000, 600000))
+    );
+    assert_eq!(store.get_watch_history(10).unwrap().len(), 1);
+
+    // The migrated rows sit in the empty scope, which no account reads.
+    store.set_account_scope(&account_scope_key(SERVER_A, "alice"));
+    assert_eq!(
+        store.get_progress("local", "video-v9").unwrap(),
+        None,
+        "the first account must not inherit the pre-upgrade position"
+    );
+    assert!(store.get_watch_history(10).unwrap().is_empty());
+
+    // Writing for the account leaves the anonymous row where it was.
+    store
+        .save_progress("local", "video-v9", 10_000, 600_000)
+        .unwrap();
+    store.set_account_scope("");
+    assert_eq!(
+        store.get_progress("local", "video-v9").unwrap(),
+        Some((420000, 600000))
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
