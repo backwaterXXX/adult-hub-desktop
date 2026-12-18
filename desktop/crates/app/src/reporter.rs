@@ -379,20 +379,6 @@ impl PlaybackReporter {
         }
     }
 
-    /// Final report of a playback session. Bypasses coalescing for `is_played`
-    /// and for the last known position, and is used before the session is
-    /// dropped (logout, window close).
-    pub fn report_final_progress(
-        &self,
-        video_id: &str,
-        position_ms: u64,
-        duration_ms: u64,
-        is_played: bool,
-    ) {
-        self.report_api_progress(video_id, position_ms, duration_ms, is_played);
-        self.flush_pending_progress();
-    }
-
     /// Queues one quality report for the session that just ended. Silent when no
     /// session is signed in: the report belongs to the account that played.
     pub fn report_playback_quality(&self, report: adult_hub_client::PlaybackQualityReport) {
@@ -931,7 +917,7 @@ mod transport_tests {
         let transport = RecordingTransport::new(true);
         let reporter = reporter_with(&transport);
 
-        reporter.report_final_progress("film", 300_000, 600_000, false);
+        reporter.report_api_progress("film", 300_000, 600_000, false);
         let drained = reporter.flush_blocking(Duration::from_secs(2));
 
         assert!(drained, "the queue drained although the write failed");
@@ -951,7 +937,7 @@ mod transport_tests {
         let gate = transport.gate();
         let reporter = reporter_with(&transport);
 
-        reporter.report_final_progress("film", 300_000, 600_000, false);
+        reporter.report_api_progress("film", 300_000, 600_000, false);
         let drained = reporter.flush_blocking(Duration::from_millis(20));
         assert!(
             !drained,
