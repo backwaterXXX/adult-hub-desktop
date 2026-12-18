@@ -203,3 +203,43 @@ fn the_scope_key_is_stable_and_server_aware() {
     assert!(!key.contains("token"));
     assert!(key.starts_with("http://hub-a.local|"));
 }
+
+#[test]
+fn a_row_written_before_the_upgrade_stays_invisible_after_it() {
+    // Exactly what schema v10 does to an existing database: the old rows keep the
+    // empty scope. Reproduced with the same raw insert a v9 build performed.
+    let store = LocalStore::open_in_memory().unwrap();
+    store
+        .execute_raw_for_test(
+            "INSERT INTO local_progress
+                (channel_id, video_id, position_ms, duration_ms, updated_at, is_played, title, thumbnail_url)
+             VALUES ('local', 'video-pre-v10', 420000, 600000, 1000, 0, 'Old row', NULL)",
+        )
+        .unwrap();
+    store
+        .execute_raw_for_test(
+            "INSERT INTO watch_history (item_id, watched_at, item_json)
+             VALUES ('video-pre-v10', 1000, '{\"id\":\"video-pre-v10\"}')",
+        )
+        .unwrap();
+
+    // Signed out (empty scope) still sees the legacy rows: the very first build
+    // without an account has to keep working.
+    assert!(
+        store
+            .get_progress("local", "video-pre-v10")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(store.get_watch_history(10).unwrap().len(), 1);
+
+    // The first account that signs in must not inherit them.
+    store.set_account_scope(&account_scope_key(SERVER_A, "alice"));
+    assert_eq!(
+        store.get_progress("local", "video-pre-v10").unwrap(),
+        None,
+        "a pre-v10 row is not this account's position"
+    );
+    assert!(store.get_watch_history(10).unwrap().is_empty());
+    assert!(store.get_all_telegram_progress(10).unwrap().is_empty());
+}
