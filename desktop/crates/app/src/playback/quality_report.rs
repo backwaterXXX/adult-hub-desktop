@@ -63,6 +63,11 @@ impl QualitySample {
         }
     }
 
+    /// The payload the client sends by default: the version it ships.
+    ///
+    /// Production always goes through [`Self::into_report_with_version`] with
+    /// the gate's answer, so only the tests build a report this way.
+    #[cfg(test)]
     pub(crate) fn into_report(self, session_id: &str) -> PlaybackQualityReport {
         self.into_report_with_version(
             session_id,
@@ -119,6 +124,16 @@ impl PlaybackQualitySink {
             sample.complete_for_v2(),
         )
     }
+
+    /// Takes the once-per-session right to report; `false` when another caller
+    /// already took it.
+    ///
+    /// The flag is shared by every clone of the sink, so two ends of one playback
+    /// (EOF and sign-out, say) cannot produce two reports for one session.
+    pub(crate) fn claim_report(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        !self.reported.swap(true, Ordering::SeqCst)
+    }
 }
 
 /// Session id for one playback: generated here, so it carries neither the
@@ -137,7 +152,6 @@ pub(crate) fn report_session_quality(
     stats: &PlaybackStats,
     sink: &PlaybackQualitySink,
 ) -> bool {
-    use std::sync::atomic::Ordering;
     let sample = QualitySample::from_stats(stats);
     if !sample.started
         && sample.rebuffer_count == 0
@@ -148,7 +162,7 @@ pub(crate) fn report_session_quality(
         return false;
     }
     let metrics_version = sink.metrics_version(&sample);
-    if sink.reported.swap(true, Ordering::SeqCst) {
+    if !sink.claim_report() {
         return false;
     }
     reporter.report_playback_quality(
@@ -231,7 +245,6 @@ mod tests {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     fn measured_stats() -> PlaybackStats {
         PlaybackStats {
@@ -306,13 +319,33 @@ mod gate_tests {
     }
 
     #[test]
-    fn the_sink_guard_is_per_session_and_shared_between_callers() {
+    fn the_once_per_session_guard_lets_only_the_first_caller_through() {
         let reported = Arc::new(AtomicBool::new(false));
         let first = PlaybackQualitySink::new(reported.clone(), Some(2));
         let second = PlaybackQualitySink::new(reported, Some(2));
         let sample = QualitySample::from_stats(&measured_stats());
 
+        // The gate itself does not consume the right to report; sending does.
         assert_eq!(first.metrics_version(&sample), 1);
         assert_eq!(second.metrics_version(&sample), 1);
+
+        assert!(first.claim_report(), "the first end of the session reports");
+        assert!(
+            !second.claim_report(),
+            "the second end must not report the same session again"
+        );
+        assert!(!first.claim_report(), "and neither may the first, twice");
+    }
+
+    #[test]
+    fn two_sessions_do_not_share_the_guard() {
+        let playback_a = sink(Some(2));
+        let playback_b = sink(Some(2));
+
+        assert!(playback_a.claim_report());
+        assert!(
+            playback_b.claim_report(),
+            "a new sink is a new playback session"
+        );
     }
 }
