@@ -665,3 +665,5 @@ mod playback_tests;
 mod quality_tests;
 #[cfg(test)]
 mod serde_tests;
+#[cfg(test)]
+mod version_tests;

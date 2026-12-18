@@ -34,6 +34,48 @@ pub(super) struct ProblemDetails {
 // Discovery DTOs
 // ---------------------------------------------------------------------------
 
+/// One entry of `capabilities` in `/api/v1/version`.
+///
+/// 0.8.x reports booleans, but 0.8.6 added numeric feature levels
+/// (`playback_quality_metrics_version`). Typing the map as `bool` would make the
+/// *whole* version response fail to deserialize on that server, which would
+/// silently drop every other capability — so the value is kept generic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CapabilityValue {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+}
+
+impl CapabilityValue {
+    /// The value as a flag; a numeric level counts as `true` only when positive.
+    pub fn as_flag(&self) -> bool {
+        match self {
+            CapabilityValue::Bool(flag) => *flag,
+            CapabilityValue::Int(level) => *level > 0,
+            CapabilityValue::Text(text) => {
+                text.eq_ignore_ascii_case("true")
+                    || text.eq_ignore_ascii_case("yes")
+                    || text.parse::<i64>().is_ok_and(|level| level > 0)
+            }
+        }
+    }
+
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            CapabilityValue::Int(level) => Some(*level),
+            CapabilityValue::Bool(_) => None,
+            CapabilityValue::Text(text) => text.trim().parse().ok(),
+        }
+    }
+}
+
+/// Name of the numeric capability that announces the quality-metrics contract.
+pub const PLAYBACK_QUALITY_METRICS_CAPABILITY: &str = "playback_quality_metrics_version";
+/// Name of the boolean capability that announces the client pHash API.
+pub const VIDEO_PHASH_CAPABILITY: &str = "video_phash";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiVersionResponse {
     pub api_version: String,
@@ -41,7 +83,7 @@ pub struct ApiVersionResponse {
     pub server_version: String,
     pub status: String,
     #[serde(default)]
-    pub capabilities: HashMap<String, bool>,
+    pub capabilities: HashMap<String, CapabilityValue>,
     #[serde(default)]
     pub endpoints: HashMap<String, String>,
 }
@@ -56,7 +98,33 @@ impl ApiVersionResponse {
     }
 
     pub fn has_capability(&self, cap: &str) -> bool {
-        self.capabilities.get(cap).copied().unwrap_or(false)
+        self.capabilities
+            .get(cap)
+            .is_some_and(CapabilityValue::as_flag)
+    }
+
+    /// Numeric value of a capability, when the server reported one.
+    pub fn capability_int(&self, cap: &str) -> Option<i64> {
+        self.capabilities.get(cap).and_then(CapabilityValue::as_int)
+    }
+
+    /// Highest quality-metrics contract this server accepts, if it announced
+    /// one. `None` means "not reported" (0.8.5 and older) and must be treated as
+    /// v1-only, never as a guess.
+    pub fn playback_quality_metrics_version(&self) -> Option<u32> {
+        self.capability_int(PLAYBACK_QUALITY_METRICS_CAPABILITY)
+            .and_then(|level| u32::try_from(level).ok())
+            .filter(|level| *level >= 1)
+    }
+
+    /// Whether the server serves the canonical client pHash API, either through
+    /// the capability or through the endpoint it publishes.
+    pub fn offers_video_phash(&self) -> bool {
+        self.has_capability(VIDEO_PHASH_CAPABILITY)
+            || self
+                .endpoints
+                .get(VIDEO_PHASH_CAPABILITY)
+                .is_some_and(|path| !path.trim().is_empty())
     }
 }
 
