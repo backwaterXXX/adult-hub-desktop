@@ -4,6 +4,8 @@ use crate::models::{
 };
 use crate::urlencoding;
 use reqwest::blocking::Client;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -46,13 +48,161 @@ impl ResolverError {
             _ => false,
         }
     }
+
+    /// True when the request may have reached the Resolver and changed state,
+    /// so repeating it could start a second job: a rejected session, a missing
+    /// route or resource, a conflict, every non-2xx status (including 401/403/
+    /// 429/5xx) and any transport failure after the request was handed to the
+    /// network (timeout, redirect, body/decode failure).
+    ///
+    /// Only a failed connection is *not* ambiguous: the Resolver never saw the
+    /// request.
+    pub fn is_ambiguous_result(&self) -> bool {
+        !self.is_safe_to_resend()
+    }
+
+    /// True only for a failure that proves the Resolver did not receive the
+    /// request: a connection that could not be established at all.
+    pub fn is_safe_to_resend(&self) -> bool {
+        match self {
+            ResolverError::Http(e) => e.is_connect(),
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ResolverError>;
 
+// ---------------------------------------------------------------------------
+// Resolver pHash endpoints
+// ---------------------------------------------------------------------------
+
+/// Which pHash route family a Resolver serves.
+///
+/// Backend 0.8.6 exposes the client pHash API under `/api/v1/video-phash/*`,
+/// authenticated with the ordinary session token (`Authorization: Bearer`).
+/// Older Resolvers only serve `/admin/api/v2/video-phash/*`, which this client
+/// keeps as a fallback and only after the canonical route answered 404.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhashApi {
+    #[default]
+    V1,
+    LegacyAdminV2,
+}
+
+impl PhashApi {
+    pub fn generate_path(self) -> &'static str {
+        match self {
+            PhashApi::V1 => "/api/v1/video-phash/generate",
+            PhashApi::LegacyAdminV2 => "/admin/api/v2/video-phash/generate",
+        }
+    }
+
+    pub fn job_path(self, job_id: &str) -> String {
+        let prefix = match self {
+            PhashApi::V1 => "/api/v1/video-phash/jobs/",
+            PhashApi::LegacyAdminV2 => "/admin/api/v2/video-phash/jobs/",
+        };
+        format!("{prefix}{}", urlencoding(job_id.trim()))
+    }
+
+    pub fn thumbnail_path(self) -> &'static str {
+        match self {
+            PhashApi::V1 => "/api/v1/video-phash/thumbnail",
+            PhashApi::LegacyAdminV2 => "/admin/api/v2/video-phash/thumbnail",
+        }
+    }
+}
+
+/// Where one pHash request goes and which headers it carries.
+///
+/// Kept separate from the send so the wire contract can be asserted without a
+/// network: the canonical route carries exactly one credential header
+/// (`Authorization: Bearer <client token>`), while the legacy alias carries the
+/// client token twice because old Resolvers only read `X-Emby-Token`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhashRequestPlan {
+    pub url: String,
+    pub headers: Vec<(&'static str, String)>,
+}
+
+/// Path of the pHash thumbnail route for a video id, without a host.
+pub fn phash_thumbnail_path(api: PhashApi, video_id: &str) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("video_id", video_id.trim())
+        .finish();
+    format!("{}?{query}", api.thumbnail_path())
+}
+
+/// Absolute pHash thumbnail URL on `base_url` for `video_id`.
+pub fn phash_thumbnail_url(base_url: &str, video_id: &str, api: PhashApi) -> String {
+    format!(
+        "{}{}",
+        base_url.trim_end_matches('/'),
+        phash_thumbnail_path(api, video_id)
+    )
+}
+
+fn phash_headers(token: &str, api: PhashApi) -> Vec<(&'static str, String)> {
+    let mut headers = vec![("Authorization", format!("Bearer {}", token.trim()))];
+    if api == PhashApi::LegacyAdminV2 {
+        headers.push(("X-Emby-Token", token.trim().to_string()));
+    }
+    headers
+}
+
+pub fn phash_generate_plan(base_url: &str, token: &str, api: PhashApi) -> PhashRequestPlan {
+    PhashRequestPlan {
+        url: format!("{}{}", base_url.trim_end_matches('/'), api.generate_path()),
+        headers: phash_headers(token, api),
+    }
+}
+
+pub fn phash_job_plan(
+    base_url: &str,
+    token: &str,
+    job_id: &str,
+    api: PhashApi,
+) -> PhashRequestPlan {
+    PhashRequestPlan {
+        url: format!("{}{}", base_url.trim_end_matches('/'), api.job_path(job_id)),
+        headers: phash_headers(token, api),
+    }
+}
+
+/// The pHash calls the coordinator needs. A trait so the polling and
+/// submit-outcome rules can be exercised with a scripted transport instead of a
+/// live Resolver.
+pub trait PhashTransport: Send + Sync {
+    fn generate_phash(
+        &self,
+        base_url: &str,
+        token: &str,
+        video_id: &str,
+        duration_us: u64,
+    ) -> Result<PhashGenerationResponse>;
+
+    fn get_phash_job(
+        &self,
+        base_url: &str,
+        token: &str,
+        job_id: &str,
+    ) -> Result<PhashJobStatusResponse>;
+}
+
+/// Which route family a Resolver host last answered on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RouteState {
+    api: PhashApi,
+    /// The route answered as a supported feature at least once, so a later 404
+    /// means "this job/route is gone" instead of "this Resolver is older".
+    confirmed: bool,
+}
+
 #[derive(Clone)]
 pub struct ResolverClient {
     client: Client,
+    phash_routes: Arc<Mutex<HashMap<String, RouteState>>>,
 }
 
 impl ResolverClient {
@@ -64,7 +214,52 @@ impl ResolverClient {
             .build()
             .unwrap_or_default();
 
-        Self { client }
+        Self {
+            client,
+            phash_routes: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn route_for(&self, base_url: &str) -> RouteState {
+        let key = base_url.trim_end_matches('/').to_string();
+        self.phash_routes
+            .lock()
+            .ok()
+            .and_then(|routes| routes.get(&key).copied())
+            .unwrap_or(RouteState {
+                api: PhashApi::V1,
+                confirmed: false,
+            })
+    }
+
+    fn remember_route(&self, base_url: &str, state: RouteState) {
+        if let Ok(mut routes) = self.phash_routes.lock() {
+            routes.insert(base_url.trim_end_matches('/').to_string(), state);
+        }
+    }
+
+    /// Forgets which pHash route a Resolver host serves (a server upgrade may
+    /// have added the canonical one).
+    pub fn forget_phash_route(&self, base_url: &str) {
+        if let Ok(mut routes) = self.phash_routes.lock() {
+            routes.remove(base_url.trim_end_matches('/'));
+        }
+    }
+
+    /// Thumbnail URLs to try, in order: the route family this Resolver answers
+    /// on first, the other one as a fallback.
+    pub fn phash_thumbnail_candidates(&self, base_url: &str, video_id: &str) -> Vec<String> {
+        let primary = self.route_for(base_url).api;
+        let (first, second) = match primary {
+            PhashApi::V1 => (PhashApi::V1, PhashApi::LegacyAdminV2),
+            PhashApi::LegacyAdminV2 => (PhashApi::LegacyAdminV2, PhashApi::V1),
+        };
+        let mut urls = vec![phash_thumbnail_url(base_url, video_id, first)];
+        let secondary = phash_thumbnail_url(base_url, video_id, second);
+        if secondary != urls[0] {
+            urls.push(secondary);
+        }
+        urls
     }
 
     pub fn get_categories(&self, base_url: &str) -> Result<Vec<CategoryDto>> {
@@ -167,22 +362,65 @@ impl ResolverClient {
         video_id: &str,
         duration_us: u64,
     ) -> Result<PhashGenerationResponse> {
-        let url = format!(
-            "{}/admin/api/v2/video-phash/generate",
-            base_url.trim_end_matches('/')
-        );
+        let route = self.route_for(base_url);
+        match self.post_generation(base_url, token, video_id, duration_us, route.api) {
+            // A Resolver without the canonical route answers 404 before the
+            // request has any effect, so the legacy alias is tried once and the
+            // choice is remembered for this host.
+            Err(ResolverError::NotFound) if route.api == PhashApi::V1 && !route.confirmed => {
+                let response = self.post_generation(
+                    base_url,
+                    token,
+                    video_id,
+                    duration_us,
+                    PhashApi::LegacyAdminV2,
+                );
+                if response.is_ok() {
+                    self.remember_route(
+                        base_url,
+                        RouteState {
+                            api: PhashApi::LegacyAdminV2,
+                            confirmed: true,
+                        },
+                    );
+                }
+                response
+            }
+            Ok(response) => {
+                self.remember_route(
+                    base_url,
+                    RouteState {
+                        api: route.api,
+                        confirmed: true,
+                    },
+                );
+                Ok(response)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn post_generation(
+        &self,
+        base_url: &str,
+        token: &str,
+        video_id: &str,
+        duration_us: u64,
+        api: PhashApi,
+    ) -> Result<PhashGenerationResponse> {
+        let plan = phash_generate_plan(base_url, token, api);
         let req_body = PhashGenerationRequest {
             video_id: video_id.to_string(),
             duration_us,
         };
-        let response = self
+        let mut request = self
             .client
-            .post(&url)
-            .header("X-Emby-Token", token)
-            .header("Content-Type", "application/json")
-            .json(&req_body)
-            .send()?;
-
+            .post(&plan.url)
+            .header("Content-Type", "application/json");
+        for (name, value) in &plan.headers {
+            request = request.header(*name, value);
+        }
+        let response = request.json(&req_body).send()?;
         let status = response.status();
         let code = status.as_u16();
 
@@ -210,12 +448,51 @@ impl ResolverClient {
         token: &str,
         job_id: &str,
     ) -> Result<PhashJobStatusResponse> {
-        let url = format!(
-            "{}/admin/api/v2/video-phash/jobs/{}",
-            base_url.trim_end_matches('/'),
-            crate::urlencoding(job_id.trim())
-        );
-        let response = self.client.get(&url).header("X-Emby-Token", token).send()?;
+        let route = self.route_for(base_url);
+        match self.get_job(base_url, token, job_id, route.api) {
+            // Only an *unconfirmed* route may fall back: once the canonical
+            // route has answered, a 404 means this job is gone and asking the
+            // legacy alias for it would only add a second round trip.
+            Err(ResolverError::NotFound) if route.api == PhashApi::V1 && !route.confirmed => {
+                let response = self.get_job(base_url, token, job_id, PhashApi::LegacyAdminV2);
+                if response.is_ok() {
+                    self.remember_route(
+                        base_url,
+                        RouteState {
+                            api: PhashApi::LegacyAdminV2,
+                            confirmed: true,
+                        },
+                    );
+                }
+                response
+            }
+            Ok(response) => {
+                self.remember_route(
+                    base_url,
+                    RouteState {
+                        api: route.api,
+                        confirmed: true,
+                    },
+                );
+                Ok(response)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn get_job(
+        &self,
+        base_url: &str,
+        token: &str,
+        job_id: &str,
+        api: PhashApi,
+    ) -> Result<PhashJobStatusResponse> {
+        let plan = phash_job_plan(base_url, token, job_id, api);
+        let mut request = self.client.get(&plan.url);
+        for (name, value) in &plan.headers {
+            request = request.header(*name, value);
+        }
+        let response = request.send()?;
 
         let status = response.status();
         let code = status.as_u16();
@@ -293,6 +570,27 @@ impl ResolverClient {
 impl Default for ResolverClient {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl PhashTransport for ResolverClient {
+    fn generate_phash(
+        &self,
+        base_url: &str,
+        token: &str,
+        video_id: &str,
+        duration_us: u64,
+    ) -> Result<PhashGenerationResponse> {
+        ResolverClient::generate_phash(self, base_url, token, video_id, duration_us)
+    }
+
+    fn get_phash_job(
+        &self,
+        base_url: &str,
+        token: &str,
+        job_id: &str,
+    ) -> Result<PhashJobStatusResponse> {
+        ResolverClient::get_phash_job(self, base_url, token, job_id)
     }
 }
 
@@ -439,5 +737,104 @@ mod tests {
             alt_url,
             "http://example.com/resolver/admin/play/telegram:-100123:456:789/stream?mode=proxy&variant=alt_5002"
         );
+    }
+
+    #[test]
+    fn phash_generate_plan_uses_client_bearer_on_the_canonical_route() {
+        let plan = phash_generate_plan("http://resolver.local:8080/", "client-token", PhashApi::V1);
+        assert_eq!(
+            plan.url,
+            "http://resolver.local:8080/api/v1/video-phash/generate"
+        );
+        assert_eq!(
+            plan.headers,
+            vec![("Authorization", "Bearer client-token".to_string())]
+        );
+        // The backend 0.8.6 route reads only the client session, so the legacy
+        // header must not be sent there at all.
+        assert!(
+            plan.headers
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("x-emby-token"))
+        );
+    }
+
+    #[test]
+    fn phash_job_and_thumbnail_paths_follow_the_route_family() {
+        assert_eq!(
+            phash_job_plan("http://r", "t", "job 1", PhashApi::V1).url,
+            "http://r/api/v1/video-phash/jobs/job%201"
+        );
+        assert_eq!(
+            phash_job_plan("http://r", "t", "job1", PhashApi::LegacyAdminV2).url,
+            "http://r/admin/api/v2/video-phash/jobs/job1"
+        );
+        assert_eq!(
+            phash_thumbnail_path(PhashApi::V1, "telegram:-1:2:3"),
+            "/api/v1/video-phash/thumbnail?video_id=telegram%3A-1%3A2%3A3"
+        );
+        assert_eq!(
+            phash_thumbnail_url("http://r/", "telegram:-1:2:3", PhashApi::LegacyAdminV2),
+            "http://r/admin/api/v2/video-phash/thumbnail?video_id=telegram%3A-1%3A2%3A3"
+        );
+    }
+
+    #[test]
+    fn legacy_plan_repeats_the_client_token_for_old_resolvers_only() {
+        let plan = phash_generate_plan("http://r", "tok", PhashApi::LegacyAdminV2);
+        assert!(
+            plan.headers
+                .contains(&("Authorization", "Bearer tok".into()))
+        );
+        assert!(plan.headers.contains(&("X-Emby-Token", "tok".into())));
+    }
+
+    #[test]
+    fn thumbnail_candidates_prefer_the_canonical_route() {
+        let client = ResolverClient::new();
+        let candidates = client.phash_thumbnail_candidates("http://r", "telegram:-1:2:3");
+        assert_eq!(
+            candidates,
+            vec![
+                "http://r/api/v1/video-phash/thumbnail?video_id=telegram%3A-1%3A2%3A3".to_string(),
+                "http://r/admin/api/v2/video-phash/thumbnail?video_id=telegram%3A-1%3A2%3A3"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(client.route_for("http://r").api, PhashApi::V1);
+        assert!(!client.route_for("http://r").confirmed);
+
+        client.remember_route(
+            "http://r/",
+            RouteState {
+                api: PhashApi::LegacyAdminV2,
+                confirmed: true,
+            },
+        );
+        assert_eq!(
+            client.route_for("http://r").api,
+            PhashApi::LegacyAdminV2,
+            "the remembered route is keyed without the trailing slash"
+        );
+        let legacy_first = client.phash_thumbnail_candidates("http://r", "telegram:-1:2:3");
+        assert!(legacy_first[0].starts_with("http://r/admin/api/v2/video-phash/thumbnail"));
+
+        client.forget_phash_route("http://r");
+        assert_eq!(client.route_for("http://r").api, PhashApi::V1);
+    }
+
+    #[test]
+    fn rejected_and_unsure_results_are_never_resent() {
+        for error in [
+            ResolverError::Auth(401),
+            ResolverError::Auth(403),
+            ResolverError::NotFound,
+            ResolverError::Conflict,
+            ResolverError::Status(429, "slow down".into()),
+            ResolverError::Status(503, "later".into()),
+        ] {
+            assert!(error.is_ambiguous_result(), "{error:?}");
+            assert!(!error.is_safe_to_resend(), "{error:?}");
+        }
     }
 }
