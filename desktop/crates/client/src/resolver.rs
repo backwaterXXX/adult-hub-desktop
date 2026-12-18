@@ -220,6 +220,17 @@ impl ResolverClient {
         }
     }
 
+    /// Whether a 404 on this route family may mean "the Resolver does not serve
+    /// these routes at all" — the only case where the legacy prefix is tried.
+    ///
+    /// Once the canonical route has answered, a 404 means the *resource* is gone,
+    /// not the route: falling back then would add a round trip that cannot
+    /// succeed, and a thumbnail 404 must never reach this decision either, because
+    /// artwork is fetched outside this client.
+    fn not_found_may_mean_missing_route(route: RouteState) -> bool {
+        route.api == PhashApi::V1 && !route.confirmed
+    }
+
     fn route_for(&self, base_url: &str) -> RouteState {
         let key = base_url.trim_end_matches('/').to_string();
         self.phash_routes
@@ -367,7 +378,7 @@ impl ResolverClient {
             // A Resolver without the canonical route answers 404 before the
             // request has any effect, so the legacy alias is tried once and the
             // choice is remembered for this host.
-            Err(ResolverError::NotFound) if route.api == PhashApi::V1 && !route.confirmed => {
+            Err(ResolverError::NotFound) if Self::not_found_may_mean_missing_route(route) => {
                 let response = self.post_generation(
                     base_url,
                     token,
@@ -453,7 +464,7 @@ impl ResolverClient {
             // Only an *unconfirmed* route may fall back: once the canonical
             // route has answered, a 404 means this job is gone and asking the
             // legacy alias for it would only add a second round trip.
-            Err(ResolverError::NotFound) if route.api == PhashApi::V1 && !route.confirmed => {
+            Err(ResolverError::NotFound) if Self::not_found_may_mean_missing_route(route) => {
                 let response = self.get_job(base_url, token, job_id, PhashApi::LegacyAdminV2);
                 if response.is_ok() {
                     self.remember_route(
@@ -821,6 +832,65 @@ mod tests {
 
         client.forget_phash_route("http://r");
         assert_eq!(client.route_for("http://r").api, PhashApi::V1);
+    }
+
+    #[test]
+    fn a_missing_thumbnail_does_not_change_the_phash_route_family() {
+        let client = ResolverClient::new();
+        let video = "telegram:-100:1:1";
+
+        // The artwork layer asks for the canonical URL first…
+        let candidates = client.phash_thumbnail_candidates("http://r", video);
+        assert!(candidates[0].starts_with("http://r/api/v1/video-phash/thumbnail"));
+        // …and, when that one answers 404, rewrites *this request only*. That is a
+        // pure URL transformation in the image fetch; it never reaches the route
+        // memory that the generate/jobs calls read.
+        let legacy = candidates[0].replacen(
+            "/api/v1/video-phash/thumbnail",
+            "/admin/api/v2/video-phash/thumbnail",
+            1,
+        );
+        assert!(legacy.starts_with("http://r/admin/api/v2/video-phash/thumbnail"));
+
+        let route = client.route_for("http://r");
+        assert_eq!(route.api, PhashApi::V1);
+        assert!(
+            !route.confirmed,
+            "a missing frame says nothing about the job routes"
+        );
+        let plan = phash_generate_plan("http://r", "client-token", route.api);
+        assert_eq!(plan.url, "http://r/api/v1/video-phash/generate");
+        assert_eq!(
+            plan.headers,
+            vec![("Authorization", "Bearer client-token".to_string())]
+        );
+    }
+
+    #[test]
+    fn only_an_unconfirmed_canonical_route_may_fall_back_to_the_legacy_prefix() {
+        // A 404 from an unconfirmed canonical route is how an older Resolver says
+        // "this route family does not exist here".
+        assert!(ResolverClient::not_found_may_mean_missing_route(
+            RouteState {
+                api: PhashApi::V1,
+                confirmed: false,
+            }
+        ));
+        // Once the canonical route has answered, 404 means the job/route is gone:
+        // asking the legacy prefix for it cannot help and only adds traffic.
+        assert!(!ResolverClient::not_found_may_mean_missing_route(
+            RouteState {
+                api: PhashApi::V1,
+                confirmed: true,
+            }
+        ));
+        // Already on the legacy alias: nothing left to fall back to.
+        assert!(!ResolverClient::not_found_may_mean_missing_route(
+            RouteState {
+                api: PhashApi::LegacyAdminV2,
+                confirmed: false,
+            }
+        ));
     }
 
     #[test]

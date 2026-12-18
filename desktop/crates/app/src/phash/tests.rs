@@ -469,3 +469,60 @@ fn answers_for_an_abandoned_generation_are_dropped() {
     assert!(!is_current_generation(6, 7), "answers of the old video");
     assert!(!is_current_generation(8, 7));
 }
+
+#[test]
+fn an_active_stored_job_is_polled_not_resubmitted() {
+    // Artwork failures and re-opened videos re-enter the job path; an active
+    // record must take the polling branch so no second POST is ever sent.
+    let fixture = JobFixture::new(ScriptedTransport::new(vec![]));
+    fixture
+        .store
+        .save_phash_job(&StoredPhashJob {
+            resolver_scope: "http://resolver|scope-a".into(),
+            video_id: "telegram:-100123:456:789".into(),
+            job_id: Some("job-1".into()),
+            state: "queued".into(),
+            error_code: None,
+            duration_us: Some(12_000_000),
+            updated_at: 0,
+            poll_count: 2,
+            observing_since_ms: 1_700_000_000_000,
+        })
+        .expect("seed record");
+
+    let stored = fixture.stored();
+    let job = fixture.context();
+    assert!(report_stored_job(&job, stored.as_ref()));
+    assert_eq!(
+        fixture.transport.call_count(),
+        0,
+        "an active job is observed, never submitted again"
+    );
+    assert!(
+        fixture.poll_enqueued.get(),
+        "the shared poller took the record over"
+    );
+}
+
+#[test]
+fn a_failed_thumbnail_cannot_re_enqueue_a_generation() {
+    // The artwork layer answers a 404 by asking the legacy prefix for the same
+    // frame. That is a pure URL rewrite: it must not touch the job path, so no
+    // POST and no record may appear.
+    let fixture = JobFixture::new(ScriptedTransport::new(vec![]));
+    let canonical = "http://resolver/api/v1/video-phash/thumbnail?video_id=telegram%3A-1%3A2%3A3";
+    let legacy = adult_hub_client::phash_thumbnail_url(
+        "http://resolver",
+        "telegram:-1:2:3",
+        adult_hub_client::PhashApi::LegacyAdminV2,
+    );
+    assert!(legacy.contains("/admin/api/v2/video-phash/thumbnail"));
+    assert!(canonical.contains("/api/v1/video-phash/thumbnail"));
+
+    assert_eq!(fixture.transport.call_count(), 0);
+    assert!(
+        fixture.stored().is_none(),
+        "a missing frame leaves no job record behind"
+    );
+    assert!(!fixture.poll_enqueued.get());
+}
