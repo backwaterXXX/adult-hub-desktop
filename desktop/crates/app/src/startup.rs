@@ -850,20 +850,17 @@ fn publish_catalog_capabilities(
     use crate::handlers::browsing::capabilities;
     // One probe answers both questions, so it is repeated only while either
     // answer is missing.
+    let quality_key = crate::quality_metrics::scope_key(&session.server_url, &session.username);
     if capabilities::cached_capabilities(capabilities).is_some()
         && crate::quality_metrics::cached_quality_metrics(
             quality_metrics,
-            Some(&crate::quality_metrics::scope_key(
-                &session.server_url,
-                &session.username,
-            )),
+            Some(quality_key.as_str()),
         )
         .is_some()
     {
         return;
     }
     let server_url = session.server_url.clone();
-    let quality_key = crate::quality_metrics::scope_key(&session.server_url, &session.username);
     let capabilities = capabilities.clone();
     let quality_metrics = quality_metrics.clone();
     let weak = ui.as_weak();

@@ -288,7 +288,7 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             .is_none()
             || crate::quality_metrics::cached_quality_metrics(
                 &ctx_home.quality_metrics,
-                Some(&quality_key),
+                Some(quality_key.as_str()),
             )
             .is_none();
         // A cloned handle, so the other tasks keep borrowing the same client.

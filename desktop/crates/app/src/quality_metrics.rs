@@ -142,14 +142,20 @@ mod tests {
         let key = scope_key("http://hub-a.local/", "alice");
         remember_from_version(&cache, &key, &version_response(V2_SERVER));
 
-        assert_eq!(cached_quality_metrics(&cache, Some(&key)), Some(2));
+        assert_eq!(cached_quality_metrics(&cache, Some(key.as_str())), Some(2));
         assert_eq!(
-            cached_quality_metrics(&cache, Some(&scope_key("http://hub-b.local", "alice"))),
+            cached_quality_metrics(
+                &cache,
+                Some(scope_key("http://hub-b.local", "alice").as_str())
+            ),
             None,
             "another server never inherits the announcement"
         );
         assert_eq!(
-            cached_quality_metrics(&cache, Some(&scope_key("http://hub-a.local", "bob"))),
+            cached_quality_metrics(
+                &cache,
+                Some(scope_key("http://hub-a.local", "bob").as_str())
+            ),
             None,
             "another account never inherits the announcement"
         );
@@ -167,18 +173,18 @@ mod tests {
         remember_from_version(&cache, &key, &version_response(LEGACY_SERVER));
 
         // 0.8.5: the server answered, but announced no contract.
-        assert_eq!(cached_quality_metrics(&cache, Some(&key)), None);
+        assert_eq!(cached_quality_metrics(&cache, Some(key.as_str())), None);
         assert_eq!(
-            metrics_version_for_report(cached_quality_metrics(&cache, Some(&key)), true),
+            metrics_version_for_report(cached_quality_metrics(&cache, Some(key.as_str())), true),
             1,
             "a v1-only server is never sent a v2 report"
         );
 
         // A failed probe leaves the cache empty instead of guessing.
         let empty = new_shared_quality_metrics();
-        assert_eq!(cached_quality_metrics(&empty, Some(&key)), None);
+        assert_eq!(cached_quality_metrics(&empty, Some(key.as_str())), None);
         assert_eq!(
-            metrics_version_for_report(cached_quality_metrics(&empty, Some(&key)), true),
+            metrics_version_for_report(cached_quality_metrics(&empty, Some(key.as_str())), true),
             1
         );
     }
@@ -188,10 +194,10 @@ mod tests {
         let cache = new_shared_quality_metrics();
         let key = scope_key("http://hub-a.local", "alice");
         remember_from_version(&cache, &key, &version_response(V2_SERVER));
-        assert_eq!(cached_quality_metrics(&cache, Some(&key)), Some(2));
+        assert_eq!(cached_quality_metrics(&cache, Some(key.as_str())), Some(2));
 
         clear_quality_metrics(&cache);
-        assert_eq!(cached_quality_metrics(&cache, Some(&key)), None);
+        assert_eq!(cached_quality_metrics(&cache, Some(key.as_str())), None);
     }
 
     #[test]
@@ -202,8 +208,8 @@ mod tests {
         remember_from_version(&cache, &alice, &version_response(V2_SERVER));
         remember_from_version(&cache, &bob, &version_response(LEGACY_SERVER));
 
-        assert_eq!(cached_quality_metrics(&cache, Some(&alice)), None);
-        assert_eq!(cached_quality_metrics(&cache, Some(&bob)), None);
+        assert_eq!(cached_quality_metrics(&cache, Some(alice.as_str())), None);
+        assert_eq!(cached_quality_metrics(&cache, Some(bob.as_str())), None);
     }
 
     #[test]
