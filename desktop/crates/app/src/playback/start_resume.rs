@@ -514,6 +514,11 @@ fn start(
                     }
                 }
 
+                // A new playback session starts with no quality report sent.
+                ctx_clone
+                    .playback
+                    .quality_reported
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 let phash_enabled = ctx_clone
                     .local_store
                     .get_setting("phash_on_playback")

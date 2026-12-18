@@ -256,6 +256,13 @@ pub(super) fn handle_event(
                                 );
                             session_ctrl.checkpoint_progress(item, pos_ms, dur_ms, is_completed);
                             reporter.report_api_progress(&item.id, pos_ms, dur_ms, is_completed);
+                            // End of the session: one quality report from what
+                            // the player measured, never a periodic one.
+                            crate::playback::report_session_quality(
+                                reporter,
+                                &player.stats(),
+                                &ctx.playback.quality_reported,
+                            );
                         }
 
                         ui.set_playback_ended_visible(false);
@@ -328,6 +335,7 @@ pub(super) fn handle_event(
                         reporter,
                         session_ctrl,
                         current_item,
+                        Some(&ctx.playback.quality_reported),
                     );
                     ui.set_status("Video window closed".into());
                     ui.set_status_color(slint::Color::from_rgb_u8(158, 158, 158));

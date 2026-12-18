@@ -24,7 +24,6 @@ fn quality_report_omits_metrics_that_were_never_measured() {
         "first_frame_ms",
         "seek_resume_avg_ms",
         "dropped_frames",
-        "seek_resume_count",
         "seek_instant_count",
         "retry_count",
     ] {
@@ -50,6 +49,10 @@ fn quality_report_keeps_real_zero_measurements_and_measured_options() {
     assert_eq!(json["dropped_frames"], 0);
     assert_eq!(json["seek_resume_avg_ms"], 420);
     assert_eq!(json["seek_resume_count"], 0);
+    assert!(
+        json.get("seek_instant_count").is_none(),
+        "an unmeasured count is omitted, not sent as zero"
+    );
 }
 
 #[test]

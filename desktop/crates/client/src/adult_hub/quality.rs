@@ -27,10 +27,17 @@ pub struct PlaybackQualityReport {
     pub seek_resume_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seek_resume_avg_ms: Option<u64>,
-    pub seek_instant_count: u32,
+    /// Seeks that resumed without a stall. The desktop player cannot tell an
+    /// instant seek from a stalled one, so this stays `None` instead of
+    /// claiming zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seek_instant_count: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dropped_frames: Option<u64>,
-    pub retry_count: u32,
+    /// Playback attempts after the first one. Not counted by the desktop player
+    /// yet, so it is omitted rather than reported as zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_count: Option<u32>,
     pub metrics_version: u32,
 }
 
@@ -50,9 +57,9 @@ impl PlaybackQualityReport {
             || self.rebuffer_count > 0
             || self.rebuffer_duration_ms > 0
             || self.seek_resume_count > 0
-            || self.seek_instant_count > 0
+            || self.seek_instant_count.is_some_and(|count| count > 0)
             || self.dropped_frames.is_some()
-            || self.retry_count > 0
+            || self.retry_count.is_some_and(|count| count > 0)
     }
 }
 

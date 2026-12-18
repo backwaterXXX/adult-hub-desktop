@@ -19,8 +19,8 @@ const MIN_REPORTED_POSITION_MS: u64 = 5000;
 /// anyway. A failing or hanging write must never block signing out.
 pub const FINAL_PROGRESS_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// One `PUT /api/v1/user/watch/{id}`. Behind a trait so the queueing and the
-/// logout path can be tested without a server.
+/// Writes the reporter knows how to make. Behind a trait so the queueing, the
+/// logout deadline and the quality report can be tested without a server.
 pub trait ProgressTransport: Send + Sync {
     fn put_watch_progress(
         &self,
@@ -30,6 +30,13 @@ pub trait ProgressTransport: Send + Sync {
         position_ms: u64,
         duration_ms: u64,
         is_played: bool,
+    ) -> Result<(), String>;
+
+    fn post_playback_quality(
+        &self,
+        server_url: &str,
+        access_token: &str,
+        report: &adult_hub_client::PlaybackQualityReport,
     ) -> Result<(), String>;
 }
 
@@ -61,6 +68,20 @@ impl ProgressTransport for HttpProgressTransport {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+
+    fn post_playback_quality(
+        &self,
+        server_url: &str,
+        access_token: &str,
+        report: &adult_hub_client::PlaybackQualityReport,
+    ) -> Result<(), String> {
+        let client =
+            adult_hub_client::AdultHubClient::new(server_url).map_err(|e| e.to_string())?;
+        client
+            .with_token(access_token.to_string())
+            .post_playback_quality(report)
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Decides whether a checkpoint may be sent right now, so a burst of pause
@@ -89,6 +110,13 @@ enum ReportCommand {
         position_ms: u64,
         duration_ms: u64,
         is_played: bool,
+    },
+    /// One minimal quality report for a playback session that just ended,
+    /// carrying the session it belongs to.
+    PlaybackQualityWithAuth {
+        server_url: String,
+        access_token: String,
+        report: adult_hub_client::PlaybackQualityReport,
     },
     /// Drained the commands sent so far; used by logout to wait a short, bounded
     /// time for the final progress write.
@@ -322,6 +350,28 @@ impl PlaybackReporter {
         self.flush_pending_progress();
     }
 
+    /// Queues one quality report for the session that just ended. Silent when no
+    /// session is signed in: the report belongs to the account that played.
+    pub fn report_playback_quality(&self, report: adult_hub_client::PlaybackQualityReport) {
+        let auth = {
+            let lock = self
+                .server_auth
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lock.clone()
+        };
+        let Some((server_url, access_token)) = auth else {
+            return;
+        };
+        let _ = self
+            .command_tx
+            .send(ReportCommand::PlaybackQualityWithAuth {
+                server_url,
+                access_token,
+                report,
+            });
+    }
+
     /// Waits at most `timeout` for the worker to drain everything queued so far.
     /// `false` means the deadline passed (or the worker is gone); the caller
     /// carries on regardless — a failing progress write must never block
@@ -405,6 +455,17 @@ fn worker_loop(
 
         match cmd {
             ReportCommand::Shutdown => break,
+            ReportCommand::PlaybackQualityWithAuth {
+                server_url,
+                access_token,
+                report,
+            } => {
+                if let Err(err) =
+                    transport.post_playback_quality(&server_url, &access_token, &report)
+                {
+                    log::debug!("Playback quality report was not accepted: {}", err);
+                }
+            }
             ReportCommand::Barrier(ack) => {
                 // Everything queued before the barrier has been written by now.
                 let _ = ack.send(());
@@ -599,6 +660,7 @@ mod transport_tests {
     /// logout and checkpoint rules are testable without a server.
     struct RecordingTransport {
         calls: Mutex<Vec<(String, u64, u64, bool)>>,
+        quality_calls: Mutex<Vec<String>>,
         fail: bool,
         delay: Option<Duration>,
     }
@@ -607,6 +669,7 @@ mod transport_tests {
         fn new(fail: bool, delay: Option<Duration>) -> Arc<Self> {
             Arc::new(Self {
                 calls: Mutex::new(Vec::new()),
+                quality_calls: Mutex::new(Vec::new()),
                 fail,
                 delay,
             })
@@ -615,9 +678,29 @@ mod transport_tests {
         fn calls(&self) -> Vec<(String, u64, u64, bool)> {
             self.calls.lock().unwrap().clone()
         }
+
+        fn quality_sessions(&self) -> Vec<String> {
+            self.quality_calls.lock().unwrap().clone()
+        }
     }
 
     impl ProgressTransport for RecordingTransport {
+        fn post_playback_quality(
+            &self,
+            _server_url: &str,
+            _access_token: &str,
+            report: &adult_hub_client::PlaybackQualityReport,
+        ) -> Result<(), String> {
+            self.quality_calls
+                .lock()
+                .unwrap()
+                .push(report.session_id.clone());
+            if self.fail {
+                return Err("server rejected the report".into());
+            }
+            Ok(())
+        }
+
         fn put_watch_progress(
             &self,
             _server_url: &str,
@@ -764,5 +847,54 @@ mod transport_tests {
             base,
             CHECKPOINT_MIN_INTERVAL
         ));
+    }
+
+    #[test]
+    fn one_quality_report_per_session_reaches_the_server() {
+        let transport = RecordingTransport::new(false, None);
+        let reporter = reporter_with(&transport);
+        let reported = std::sync::atomic::AtomicBool::new(false);
+
+        let mut stats = adult_hub_player::PlaybackStats::default();
+        stats.width = Some(1920);
+        stats.stall_count = 2;
+        stats.total_stalled_duration_secs = 1.5;
+
+        assert!(crate::playback::report_session_quality(
+            &reporter, &stats, &reported
+        ));
+        // A second call for the same session must not send anything: no periodic
+        // telemetry.
+        assert!(!crate::playback::report_session_quality(
+            &reporter, &stats, &reported
+        ));
+
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+        let sessions = transport.quality_sessions();
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert!(sessions[0].starts_with("desktop-"));
+    }
+
+    #[test]
+    fn an_empty_session_reports_nothing() {
+        let transport = RecordingTransport::new(false, None);
+        let reporter = reporter_with(&transport);
+        let reported = std::sync::atomic::AtomicBool::new(false);
+
+        let stats = adult_hub_player::PlaybackStats::default();
+        assert!(!crate::playback::report_session_quality(
+            &reporter, &stats, &reported
+        ));
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+        assert!(transport.quality_sessions().is_empty());
+    }
+
+    #[test]
+    fn no_quality_report_is_queued_without_a_session() {
+        let transport = RecordingTransport::new(false, None);
+        let reporter = PlaybackReporter::with_transport(transport.clone());
+        reporter.report_playback_quality(adult_hub_client::PlaybackQualityReport::new("x"));
+        assert!(reporter.flush_blocking(Duration::from_millis(200)));
+        assert!(transport.quality_sessions().is_empty());
     }
 }

@@ -382,6 +382,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &current_playing_item,
         &local_store,
         &geometry_applied_successfully,
+        &ctx.playback.quality_reported,
     );
 
     let pending_http_restore = Arc::new(Mutex::new(None::<Session>));
