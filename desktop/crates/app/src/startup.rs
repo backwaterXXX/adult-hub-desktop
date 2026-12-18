@@ -800,6 +800,12 @@ fn activate_session(
         session.server_url.clone(),
         session.username.clone(),
     ));
+    // A restored session reads the same per-account local rows as a fresh
+    // sign-in, and never the rows of the account before it.
+    local_store.set_account_scope(&adult_hub_storage::account_scope_key(
+        &session.server_url,
+        &session.username,
+    ));
     reporter.set_auth(
         Some(session.server_url.clone()),
         Some(session.access_token.clone()),

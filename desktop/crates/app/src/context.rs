@@ -237,12 +237,22 @@ impl AppContext {
     /// reset cannot be forgotten in one of them.
     pub fn begin_session(&self, identity: SessionIdentity) -> u64 {
         self.clear_session_scoped_state();
+        // Local playback state and watch history are per account: from here on
+        // every read and write addresses this account's rows only.
+        self.local_store
+            .set_account_scope(&adult_hub_storage::account_scope_key(
+                &identity.server_url,
+                &identity.username,
+            ));
         self.session.begin(identity)
     }
 
     /// Ends the session and forgets everything scoped to it.
     pub fn end_session(&self) -> u64 {
         self.clear_session_scoped_state();
+        // Nothing is read or written for an account while nobody is signed in,
+        // so the next user cannot inherit the previous one's local position.
+        self.local_store.set_account_scope("");
         self.session.end()
     }
 
