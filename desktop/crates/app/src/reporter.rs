@@ -4,7 +4,81 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// A queued report leaves at most this long after the last one.
 const PROGRESS_COALESCE_DELAY: Duration = Duration::from_millis(500);
+
+/// A pause checkpoint is sent immediately, but repeated pause clicks within
+/// this window share one PUT instead of flooding the server.
+const CHECKPOINT_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Server progress below this position is noise, except for a play-through that
+/// ended early (a clip shorter than the threshold) — those arrive as `is_played`.
+const MIN_REPORTED_POSITION_MS: u64 = 5000;
+
+/// How long logout waits for the final progress write before it goes ahead
+/// anyway. A failing or hanging write must never block signing out.
+pub const FINAL_PROGRESS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// One `PUT /api/v1/user/watch/{id}`. Behind a trait so the queueing and the
+/// logout path can be tested without a server.
+pub trait ProgressTransport: Send + Sync {
+    fn put_watch_progress(
+        &self,
+        server_url: &str,
+        access_token: &str,
+        video_id: &str,
+        position_ms: u64,
+        duration_ms: u64,
+        is_played: bool,
+    ) -> Result<(), String>;
+}
+
+/// The production transport: the ordinary Adult Hub client.
+pub struct HttpProgressTransport;
+
+impl ProgressTransport for HttpProgressTransport {
+    fn put_watch_progress(
+        &self,
+        server_url: &str,
+        access_token: &str,
+        video_id: &str,
+        position_ms: u64,
+        duration_ms: u64,
+        is_played: bool,
+    ) -> Result<(), String> {
+        let client =
+            adult_hub_client::AdultHubClient::new(server_url).map_err(|e| e.to_string())?;
+        let authed = client.with_token(access_token.to_string());
+        let request = adult_hub_client::WatchProgressUpsertRequest {
+            position_seconds: position_ms / 1000,
+            duration_seconds: duration_ms / 1000,
+            is_played,
+            played_percentage: None,
+            last_watched_at: None,
+        };
+        authed
+            .put_watch_progress(video_id, &request)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Decides whether a checkpoint may be sent right now, so a burst of pause
+/// clicks cannot turn into a burst of PUTs. Deterministic on purpose: the caller
+/// passes `now`.
+fn checkpoint_is_due(
+    last: Option<&(String, Instant)>,
+    video_id: &str,
+    now: Instant,
+    min_interval: Duration,
+) -> bool {
+    match last {
+        Some((last_video, last_time)) if last_video == video_id => {
+            now.saturating_duration_since(*last_time) >= min_interval
+        }
+        _ => true,
+    }
+}
 
 #[derive(Debug)]
 enum ReportCommand {
@@ -16,6 +90,9 @@ enum ReportCommand {
         duration_ms: u64,
         is_played: bool,
     },
+    /// Drained the commands sent so far; used by logout to wait a short, bounded
+    /// time for the final progress write.
+    Barrier(Sender<()>),
     Shutdown,
 }
 
@@ -28,10 +105,17 @@ pub struct PlaybackReporter {
     last_api_report_time: Arc<Mutex<Option<(String, Instant)>>>,
     pending_api_progress: Arc<Mutex<Option<PendingApiProgressRecord>>>,
     stop_signal: Arc<AtomicBool>,
+    transport: Arc<dyn ProgressTransport>,
 }
 
 impl PlaybackReporter {
     pub fn new() -> Self {
+        Self::with_transport(Arc::new(HttpProgressTransport))
+    }
+
+    /// Builds a reporter with an explicit transport; the production path always
+    /// uses [`HttpProgressTransport`].
+    pub(crate) fn with_transport(transport: Arc<dyn ProgressTransport>) -> Self {
         let (command_tx, command_rx) = mpsc::channel::<ReportCommand>();
         let server_auth = Arc::new(Mutex::new(None));
         let last_api_report_time = Arc::new(Mutex::new(None));
@@ -40,10 +124,11 @@ impl PlaybackReporter {
 
         let worker_handle = {
             let stop_signal = stop_signal.clone();
+            let worker_transport = transport.clone();
 
             thread::Builder::new()
                 .name("playback-reporter".into())
-                .spawn(move || worker_loop(command_rx, stop_signal))
+                .spawn(move || worker_loop(command_rx, stop_signal, worker_transport))
                 .map_err(|e| {
                     log::error!("Failed to spawn playback-reporter thread: {e}");
                     e
@@ -58,6 +143,7 @@ impl PlaybackReporter {
             last_api_report_time,
             pending_api_progress,
             stop_signal,
+            transport,
         }
     }
 
@@ -93,9 +179,10 @@ impl PlaybackReporter {
     /// Asynchronously reports watch progress to the Adult Hub server via a
     /// background worker.
     ///
-    /// Ignores unknown duration (0) or position < 5s, captures
-    /// (server_url, access_token) in each queued command, and coalesces
-    /// in-progress reports without blocking playback.
+    /// Ignores an unknown duration (0) and positions below 5 s, except when the
+    /// play-through finished (`is_played`): a clip shorter than 5 s still has to
+    /// be marked watched. Captures (server_url, access_token) in each queued
+    /// command, and coalesces in-progress reports without blocking playback.
     pub fn report_api_progress(
         &self,
         video_id: &str,
@@ -107,7 +194,12 @@ impl PlaybackReporter {
         if clean_id.is_empty() {
             return;
         }
-        if duration_ms == 0 || position_ms < 5000 {
+        if duration_ms == 0 {
+            return;
+        }
+        if position_ms < MIN_REPORTED_POSITION_MS && !is_played {
+            // Short clips report `is_played`; a mid-playback 2 s position is not
+            // worth a write.
             return;
         }
         let auth = {
@@ -186,6 +278,67 @@ impl PlaybackReporter {
         }
     }
 
+    /// Sends a checkpoint right away (pause, explicit stop) instead of waiting
+    /// for the periodic report. Repeats inside [`CHECKPOINT_MIN_INTERVAL`] are
+    /// coalesced so a burst of pause clicks cannot become a burst of PUTs.
+    pub fn report_progress_checkpoint(
+        &self,
+        video_id: &str,
+        position_ms: u64,
+        duration_ms: u64,
+        is_played: bool,
+    ) {
+        let clean_id = video_id.trim();
+        if clean_id.is_empty() || duration_ms == 0 {
+            return;
+        }
+        // Queue the position first: even when the burst window forbids an
+        // immediate write, the periodic tick still sends what is pending.
+        self.report_api_progress(clean_id, position_ms, duration_ms, is_played);
+        let now = Instant::now();
+        let due = {
+            let last = self
+                .last_api_report_time
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            checkpoint_is_due(last.as_ref(), clean_id, now, CHECKPOINT_MIN_INTERVAL)
+        };
+        if due {
+            self.flush_pending_progress();
+        }
+    }
+
+    /// Final report of a playback session. Bypasses coalescing for `is_played`
+    /// and for the last known position, and is used before the session is
+    /// dropped (logout, window close).
+    pub fn report_final_progress(
+        &self,
+        video_id: &str,
+        position_ms: u64,
+        duration_ms: u64,
+        is_played: bool,
+    ) {
+        self.report_api_progress(video_id, position_ms, duration_ms, is_played);
+        self.flush_pending_progress();
+    }
+
+    /// Waits at most `timeout` for the worker to drain everything queued so far.
+    /// `false` means the deadline passed (or the worker is gone); the caller
+    /// carries on regardless — a failing progress write must never block
+    /// signing out or closing the app.
+    pub fn flush_blocking(&self, timeout: Duration) -> bool {
+        self.flush_pending_progress();
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self
+            .command_tx
+            .send(ReportCommand::Barrier(ack_tx))
+            .is_err()
+        {
+            return false;
+        }
+        ack_rx.recv_timeout(timeout).is_ok()
+    }
+
     pub fn flush_pending_progress(&self) {
         let pending = {
             let mut lock = self
@@ -233,7 +386,11 @@ impl Drop for PlaybackReporter {
     }
 }
 
-fn worker_loop(rx: Receiver<ReportCommand>, stop_signal: Arc<AtomicBool>) {
+fn worker_loop(
+    rx: Receiver<ReportCommand>,
+    stop_signal: Arc<AtomicBool>,
+    transport: Arc<dyn ProgressTransport>,
+) {
     loop {
         let cmd = match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(cmd) => cmd,
@@ -248,6 +405,10 @@ fn worker_loop(rx: Receiver<ReportCommand>, stop_signal: Arc<AtomicBool>) {
 
         match cmd {
             ReportCommand::Shutdown => break,
+            ReportCommand::Barrier(ack) => {
+                // Everything queued before the barrier has been written by now.
+                let _ = ack.send(());
+            }
             ReportCommand::AdultHubProgress {
                 server_url,
                 access_token,
@@ -255,28 +416,22 @@ fn worker_loop(rx: Receiver<ReportCommand>, stop_signal: Arc<AtomicBool>) {
                 position_ms,
                 duration_ms,
                 is_played,
-            } => match adult_hub_client::AdultHubClient::new(&server_url) {
-                Ok(client) => {
-                    let authed = client.with_token(access_token);
-                    let req = adult_hub_client::WatchProgressUpsertRequest {
-                        position_seconds: position_ms / 1000,
-                        duration_seconds: duration_ms / 1000,
-                        is_played,
-                        played_percentage: None,
-                        last_watched_at: None,
-                    };
-                    if let Err(err) = authed.put_watch_progress(&video_id, &req) {
-                        log::warn!(
-                            "Failed to report Adult Hub watch progress for {}: {}",
-                            video_id,
-                            err
-                        );
-                    }
+            } => {
+                if let Err(err) = transport.put_watch_progress(
+                    &server_url,
+                    &access_token,
+                    &video_id,
+                    position_ms,
+                    duration_ms,
+                    is_played,
+                ) {
+                    log::warn!(
+                        "Failed to report Adult Hub watch progress for {}: {}",
+                        video_id,
+                        err
+                    );
                 }
-                Err(err) => {
-                    log::warn!("Invalid Adult Hub service URL: {}", err);
-                }
-            },
+            }
         }
     }
 }
@@ -433,5 +588,181 @@ mod tests {
         if positions.len() == 2 {
             assert_eq!(*positions.last().unwrap(), 5);
         }
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    /// Transport double: records every write and can fail or stall, so the
+    /// logout and checkpoint rules are testable without a server.
+    struct RecordingTransport {
+        calls: Mutex<Vec<(String, u64, u64, bool)>>,
+        fail: bool,
+        delay: Option<Duration>,
+    }
+
+    impl RecordingTransport {
+        fn new(fail: bool, delay: Option<Duration>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                fail,
+                delay,
+            })
+        }
+
+        fn calls(&self) -> Vec<(String, u64, u64, bool)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ProgressTransport for RecordingTransport {
+        fn put_watch_progress(
+            &self,
+            _server_url: &str,
+            _access_token: &str,
+            video_id: &str,
+            position_ms: u64,
+            duration_ms: u64,
+            is_played: bool,
+        ) -> Result<(), String> {
+            if let Some(delay) = self.delay {
+                thread::sleep(delay);
+            }
+            self.calls.lock().unwrap().push((
+                video_id.to_string(),
+                position_ms,
+                duration_ms,
+                is_played,
+            ));
+            if self.fail {
+                return Err("server rejected the write".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn reporter_with(transport: &Arc<RecordingTransport>) -> PlaybackReporter {
+        let reporter = PlaybackReporter::with_transport(transport.clone());
+        reporter.set_auth(Some("http://hub.local".into()), Some("token-a".into()));
+        reporter
+    }
+
+    #[test]
+    fn a_short_clip_is_marked_watched_although_it_ends_below_five_seconds() {
+        let transport = RecordingTransport::new(false, None);
+        let reporter = reporter_with(&transport);
+
+        reporter.report_api_progress("clip-4s", 3_500, 4_000, true);
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 1, "is_played below 5 s reaches the server");
+        assert_eq!(calls[0].0, "clip-4s");
+        assert!(calls[0].3, "the clip is reported as played");
+
+        // A mid-playback position below the threshold is still not worth a write.
+        reporter.report_api_progress("clip-4s-mid", 3_500, 4_000, false);
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+        assert_eq!(transport.calls().len(), 1);
+    }
+
+    #[test]
+    fn a_pause_checkpoint_is_written_before_the_next_periodic_tick() {
+        let transport = RecordingTransport::new(false, None);
+        let reporter = reporter_with(&transport);
+
+        reporter.report_progress_checkpoint("film", 120_000, 600_000, false);
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, 120_000);
+    }
+
+    #[test]
+    fn a_burst_of_pause_clicks_does_not_flood_the_server() {
+        let transport = RecordingTransport::new(false, None);
+        let reporter = reporter_with(&transport);
+
+        reporter.report_progress_checkpoint("film", 120_000, 600_000, false);
+        reporter.report_progress_checkpoint("film", 121_000, 600_000, false);
+        reporter.report_progress_checkpoint("film", 122_000, 600_000, false);
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+
+        let calls = transport.calls();
+        assert!(
+            calls.len() < 3,
+            "three pause clicks inside the window share writes: {calls:?}"
+        );
+        assert_eq!(
+            calls.last().map(|call| call.1),
+            Some(122_000),
+            "the newest position is the one that survives: {calls:?}"
+        );
+
+        // Nothing is left pending once the queue drained.
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+        assert_eq!(transport.calls().len(), calls.len());
+    }
+
+    #[test]
+    fn a_failing_final_write_does_not_block_logout() {
+        let transport = RecordingTransport::new(true, None);
+        let reporter = reporter_with(&transport);
+
+        reporter.report_final_progress("film", 300_000, 600_000, false);
+        let drained = reporter.flush_blocking(Duration::from_secs(2));
+
+        assert!(drained, "the queue drained although the write failed");
+        assert_eq!(
+            transport.calls().len(),
+            1,
+            "the final progress was attempted exactly once"
+        );
+    }
+
+    #[test]
+    fn a_stalled_final_write_is_abandoned_after_the_deadline() {
+        let transport = RecordingTransport::new(false, Some(Duration::from_millis(400)));
+        let reporter = reporter_with(&transport);
+
+        reporter.report_final_progress("film", 300_000, 600_000, false);
+        let started = Instant::now();
+        let drained = reporter.flush_blocking(Duration::from_millis(20));
+        let waited = started.elapsed();
+
+        assert!(!drained, "the deadline expired");
+        assert!(
+            waited < Duration::from_millis(300),
+            "logout must not wait for a stalled write (waited {waited:?})"
+        );
+    }
+
+    #[test]
+    fn the_checkpoint_window_is_decided_by_the_caller_clock() {
+        let base = Instant::now();
+        let last = ("film".to_string(), base);
+        assert!(checkpoint_is_due(
+            Some(&last),
+            "film",
+            base + Duration::from_millis(1_000),
+            CHECKPOINT_MIN_INTERVAL
+        ));
+        assert!(!checkpoint_is_due(
+            Some(&last),
+            "film",
+            base + Duration::from_millis(999),
+            CHECKPOINT_MIN_INTERVAL
+        ));
+        assert!(
+            checkpoint_is_due(Some(&last), "another-video", base, CHECKPOINT_MIN_INTERVAL),
+            "a different video is never throttled by the previous one"
+        );
+        assert!(checkpoint_is_due(
+            None,
+            "film",
+            base,
+            CHECKPOINT_MIN_INTERVAL
+        ));
     }
 }

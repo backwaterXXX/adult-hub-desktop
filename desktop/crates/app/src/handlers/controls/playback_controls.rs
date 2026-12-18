@@ -25,6 +25,34 @@ fn compute_volume_state(vol: f32, muted: bool) -> (f32, bool) {
     (clamped, new_muted)
 }
 
+/// Records the position reached when the user pauses: the local checkpoint and
+/// one immediate progress report, both for the item that is playing.
+fn checkpoint_pause_position(ctx: &AppContext, player: &adult_hub_player::Player) {
+    let Some(item) = ctx
+        .playback
+        .current_playing_item
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+    else {
+        return;
+    };
+    let position_ms = (player.position().unwrap_or(0.0).max(0.0) * 1000.0) as u64;
+    let duration_ms = (player.duration().unwrap_or(0.0).max(0.0) * 1000.0) as u64;
+    if duration_ms == 0 {
+        return;
+    }
+    let completed = crate::session::PlaybackSessionController::is_playback_completed(
+        position_ms,
+        duration_ms,
+        false,
+    );
+    ctx.session_ctrl
+        .checkpoint_progress(&item, position_ms, duration_ms, completed);
+    ctx.reporter
+        .report_progress_checkpoint(&item.id, position_ms, duration_ms, completed);
+}
+
 /// Play/pause, retry, seeking and volume.
 pub(super) fn install_playback_transport_handlers(ui: &MainWindow, ctx: &AppContext) {
     let player = ctx.player.clone();
@@ -34,6 +62,7 @@ pub(super) fn install_playback_transport_handlers(ui: &MainWindow, ctx: &AppCont
     {
         let weak = ui.as_weak();
         let player = player.clone();
+        let ctx_toggle = ctx.clone();
         ui.on_toggle_play(move || {
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_player_media_loaded() {
@@ -58,6 +87,11 @@ pub(super) fn install_playback_transport_handlers(ui: &MainWindow, ctx: &AppCont
                     } else {
                         "playing".into()
                     });
+                    if paused {
+                        // Checkpoint on pause instead of waiting for the next
+                        // periodic tick, which can be up to 10 s away.
+                        checkpoint_pause_position(&ctx_toggle, player);
+                    }
                 }
                 Err(error) => show_error(&ui, error.to_string()),
             }
