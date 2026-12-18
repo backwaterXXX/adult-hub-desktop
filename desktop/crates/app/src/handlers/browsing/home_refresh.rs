@@ -931,6 +931,7 @@ mod tests {
             shuffle_engine: Arc::new(crate::shuffle::ShuffleEngine::default()),
             download_manager: Arc::new(crate::download::DownloadManager::new()),
             catalog_capabilities: capabilities::new_shared_capabilities(),
+            quality_metrics: crate::quality_metrics::new_shared_quality_metrics(),
             home_random_recent: Arc::new(Mutex::new(Vec::new())),
             session: SessionState::default(),
         }
