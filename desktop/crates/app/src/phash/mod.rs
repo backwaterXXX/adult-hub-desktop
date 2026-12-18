@@ -1,5 +1,6 @@
 //! Phash (video matching) coordinator and the pieces a job is built from.
 
+mod budget;
 mod coordinator;
 mod ids;
 mod inputs;

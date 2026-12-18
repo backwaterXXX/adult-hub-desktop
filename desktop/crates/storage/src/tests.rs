@@ -468,6 +468,8 @@ fn phash_jobs_persistence() {
         error_code: None,
         duration_us: Some(120_000_000),
         updated_at: 1000,
+        poll_count: 0,
+        observing_since_ms: 0,
     };
     store.save_phash_job(&job1).unwrap();
 
@@ -488,6 +490,8 @@ fn phash_jobs_persistence() {
         error_code: None,
         duration_us: Some(120_000_000),
         updated_at: 2000,
+        poll_count: 3,
+        observing_since_ms: 1_700_000_000_000,
     };
     store.save_phash_job(&job_updated).unwrap();
     let loaded2 = store
@@ -495,6 +499,10 @@ fn phash_jobs_persistence() {
         .unwrap()
         .expect("job updated");
     assert_eq!(loaded2.state, "done");
+    // The observation budget survives a reload: an app restart must continue the
+    // poll count instead of resetting it.
+    assert_eq!(loaded2.poll_count, 3);
+    assert_eq!(loaded2.observing_since_ms, 1_700_000_000_000);
 
     let all = store.get_phash_jobs_for_scope("resolver-a:user-a").unwrap();
     assert_eq!(all.len(), 1);

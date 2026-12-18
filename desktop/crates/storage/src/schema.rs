@@ -275,6 +275,21 @@ impl LocalStore {
             tx.commit()?;
         }
 
+        // The observation budget of a stored pHash job has to survive an app
+        // restart, otherwise a restart resets the poll count and one job can be
+        // polled forever.
+        if current_version < 9 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "
+                ALTER TABLE phash_jobs ADD COLUMN poll_count INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE phash_jobs ADD COLUMN observing_since_ms INTEGER NOT NULL DEFAULT 0;
+                INSERT INTO schema_version (version) VALUES (9);
+                ",
+            )?;
+            tx.commit()?;
+        }
+
         Ok(())
     }
     pub fn execute_raw_for_test(&self, sql: &str) -> Result<()> {

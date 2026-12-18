@@ -12,6 +12,12 @@ pub struct StoredPhashJob {
     pub error_code: Option<String>,
     pub duration_us: Option<u64>,
     pub updated_at: u64,
+    /// Status polls already spent on this job. Persisted so a restart cannot
+    /// reset the observation budget and poll a task forever.
+    pub poll_count: usize,
+    /// Unix milliseconds when this client started observing the job; `0` means
+    /// "not started yet" and is stamped on the first poll.
+    pub observing_since_ms: u64,
 }
 
 impl LocalStore {
@@ -28,14 +34,16 @@ impl LocalStore {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO phash_jobs (resolver_scope, video_id, job_id, state, error_code, duration_us, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO phash_jobs (resolver_scope, video_id, job_id, state, error_code, duration_us, updated_at, poll_count, observing_since_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(resolver_scope, video_id) DO UPDATE SET
                 job_id = ?3,
                 state = ?4,
                 error_code = ?5,
                 duration_us = ?6,
-                updated_at = ?7",
+                updated_at = ?7,
+                poll_count = ?8,
+                observing_since_ms = ?9",
             params![
                 job.resolver_scope,
                 job.video_id,
@@ -44,6 +52,8 @@ impl LocalStore {
                 job.error_code,
                 job.duration_us.map(|d| d as i64),
                 now,
+                job.poll_count as i64,
+                job.observing_since_ms as i64,
             ],
         )?;
 
@@ -64,7 +74,7 @@ impl LocalStore {
     ) -> Result<Option<StoredPhashJob>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT resolver_scope, video_id, job_id, state, error_code, duration_us, updated_at
+            "SELECT resolver_scope, video_id, job_id, state, error_code, duration_us, updated_at, poll_count, observing_since_ms
              FROM phash_jobs WHERE resolver_scope = ?1 AND video_id = ?2",
         )?;
         let mut rows = stmt.query(params![resolver_scope, video_id])?;
@@ -76,6 +86,8 @@ impl LocalStore {
             let error_code: Option<String> = row.get(4)?;
             let dur: Option<i64> = row.get(5)?;
             let updated: i64 = row.get(6)?;
+            let polls: i64 = row.get(7)?;
+            let observing_since_ms: i64 = row.get(8)?;
             Ok(Some(StoredPhashJob {
                 resolver_scope,
                 video_id,
@@ -84,6 +96,8 @@ impl LocalStore {
                 error_code,
                 duration_us: dur.map(|d| d.max(0) as u64),
                 updated_at: updated.max(0) as u64,
+                poll_count: polls.max(0) as usize,
+                observing_since_ms: observing_since_ms.max(0) as u64,
             }))
         } else {
             Ok(None)
@@ -92,7 +106,7 @@ impl LocalStore {
     pub fn get_phash_jobs_for_scope(&self, resolver_scope: &str) -> Result<Vec<StoredPhashJob>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT resolver_scope, video_id, job_id, state, error_code, duration_us, updated_at
+            "SELECT resolver_scope, video_id, job_id, state, error_code, duration_us, updated_at, poll_count, observing_since_ms
              FROM phash_jobs WHERE resolver_scope = ?1 ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map(params![resolver_scope], |row| {
@@ -103,6 +117,8 @@ impl LocalStore {
             let error_code: Option<String> = row.get(4)?;
             let dur: Option<i64> = row.get(5)?;
             let updated: i64 = row.get(6)?;
+            let polls: i64 = row.get(7)?;
+            let observing_since_ms: i64 = row.get(8)?;
             Ok(StoredPhashJob {
                 resolver_scope,
                 video_id,
@@ -111,6 +127,8 @@ impl LocalStore {
                 error_code,
                 duration_us: dur.map(|d| d.max(0) as u64),
                 updated_at: updated.max(0) as u64,
+                poll_count: polls.max(0) as usize,
+                observing_since_ms: observing_since_ms.max(0) as u64,
             })
         })?;
         let mut results = Vec::new();
