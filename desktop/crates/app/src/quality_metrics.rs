@@ -16,12 +16,12 @@ use adult_hub_client::ApiVersionResponse;
 use std::sync::{Arc, Mutex};
 
 /// Identity a cached answer belongs to: normalised server address and account.
+///
+/// Deliberately the same string the local store scopes progress and history by:
+/// one definition means the cache and the database can never disagree about
+/// which account a server address belongs to.
 pub(crate) fn scope_key(server_url: &str, username: &str) -> String {
-    format!(
-        "{}|{}",
-        server_url.trim().trim_end_matches('/').to_ascii_lowercase(),
-        username.trim()
-    )
+    adult_hub_storage::account_scope_key(server_url, username)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
