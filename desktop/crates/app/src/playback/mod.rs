@@ -26,7 +26,7 @@ pub use errors::{format_safe_adult_hub_error, show_error, show_playback_error};
 pub use load::{load_media, stop_active_playback_for_navigation};
 pub use quality::switch_video_quality;
 pub(crate) use quality_report::{PlaybackQualitySink, report_session_quality};
-pub(crate) use seek::{QuietOutcome, SEEK_TRAILING_QUIET_MS, SeekCoordinator, clamp_position};
+pub(crate) use seek::{QuietOutcome, SEEK_TRAILING_QUIET_MS, SeekCoordinator};
 pub use start::{start_item_playback, start_item_playback_ctx};
 pub(crate) use start_resume::start_handoff;
 pub use start_resume::start_item_playback_with_resume_ctx;

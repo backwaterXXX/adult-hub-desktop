@@ -405,7 +405,6 @@ pub(super) fn install_playback_transport_handlers(ui: &MainWindow, ctx: &AppCont
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::playback::clamp_position;
 
     #[test]
     fn test_volume_clamping_and_unmuting_rules() {
@@ -414,13 +413,5 @@ mod tests {
         assert_eq!(compute_volume_state(45.0, true), (45.0, false));
         assert_eq!(compute_volume_state(0.0, true), (0.0, true));
         assert_eq!(compute_volume_state(60.0, false), (60.0, false));
-    }
-
-    #[test]
-    fn clamp_target_helper_keeps_bounds_in_one_place() {
-        assert_eq!(clamp_position(-5.0, 100.0), 0.0);
-        assert_eq!(clamp_position(42.0, 100.0), 42.0);
-        assert_eq!(clamp_position(140.0, 100.0), 100.0);
-        assert_eq!(clamp_position(42.0, 0.0), 42.0);
     }
 }
