@@ -16,12 +16,14 @@ pub use config::AppConfigExport;
 pub use error::{Result, StorageError};
 pub use phash_jobs::StoredPhashJob;
 pub use progress::{TelegramProgressRecord, normalize_telegram_provider_id};
-pub use schema::{LocalStore, default_db_path};
+pub use schema::{LocalStore, account_scope_key, default_db_path};
 pub use session::{CredentialStore, Session, default_session_file};
 
 #[cfg(test)]
 pub(crate) use config::validate_imported_resolver_url;
 
+#[cfg(test)]
+mod account_scope_tests;
 #[cfg(test)]
 mod config_tests;
 #[cfg(test)]

@@ -283,14 +283,32 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         let categories_task = scope.spawn(|| cached_home_categories(&client, &session));
         // Cheap and unauthenticated, and asked only until the capability cache
         // holds this session's answer: no refresh repeats it afterwards.
-        let needs_version =
-            capabilities::cached_capabilities(&ctx_home.catalog_capabilities).is_none();
+        let quality_key = crate::quality_metrics::scope_key(&session.server_url, &session.username);
+        let needs_version = capabilities::cached_capabilities(&ctx_home.catalog_capabilities)
+            .is_none()
+            || crate::quality_metrics::cached_quality_metrics(
+                &ctx_home.quality_metrics,
+                Some(quality_key.as_str()),
+            )
+            .is_none();
         // A cloned handle, so the other tasks keep borrowing the same client.
         let version_client = client.clone();
+        let quality_metrics = ctx_home.quality_metrics.clone();
         let version_task = scope.spawn(move || {
-            needs_version
+            let version = needs_version
                 .then(|| version_client.discover_version().ok())
-                .flatten()
+                .flatten();
+            // The probe answers two questions. The entry carries this account's
+            // key, so a worker whose session was replaced cannot teach the next
+            // one what this server announced.
+            if let Some(version) = version.as_ref() {
+                crate::quality_metrics::remember_from_version(
+                    &quality_metrics,
+                    &quality_key,
+                    version,
+                );
+            }
+            version
         });
         let history_task = scope.spawn(|| {
             client.get_catalog_videos(&adult_hub_client::CatalogVideosQuery {
@@ -913,6 +931,7 @@ mod tests {
             shuffle_engine: Arc::new(crate::shuffle::ShuffleEngine::default()),
             download_manager: Arc::new(crate::download::DownloadManager::new()),
             catalog_capabilities: capabilities::new_shared_capabilities(),
+            quality_metrics: crate::quality_metrics::new_shared_quality_metrics(),
             home_random_recent: Arc::new(Mutex::new(Vec::new())),
             session: SessionState::default(),
         }

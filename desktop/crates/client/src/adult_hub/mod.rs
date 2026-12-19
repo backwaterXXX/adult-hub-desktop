@@ -122,6 +122,8 @@ mod handoff;
 mod inflight;
 pub use handoff::HandoffCommand;
 mod library;
+mod quality;
+pub use quality::{PLAYBACK_QUALITY_METRICS_VERSION, PlaybackQualityReport};
 mod streams;
 mod taxonomy;
 
@@ -660,4 +662,8 @@ mod library_tests;
 #[cfg(test)]
 mod playback_tests;
 #[cfg(test)]
+mod quality_tests;
+#[cfg(test)]
 mod serde_tests;
+#[cfg(test)]
+mod version_tests;

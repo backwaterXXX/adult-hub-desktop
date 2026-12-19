@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::CARD_ARTWORK_WIDTH;
-use super::cache_disk::{load_cached_artwork, store_cached_artwork};
+use super::cache_disk::{cached_entry_age, load_cached_artwork, store_cached_artwork};
 use super::cache_memory::{STAT_DOWNLOADS, decode_permit, network_permit, record_decode};
 use super::decode::{
     DecodedArtwork, artwork_from_rgba, decode_dynamic_image, rgba_from_dynamic, rgba_is_poor,
@@ -141,6 +141,24 @@ pub(crate) fn send_image_request(
     url: &str,
     token: Option<&str>,
 ) -> Result<reqwest::blocking::Response, ImageRequestError> {
+    send_image_request_conditional(url, token, None)
+}
+
+/// `If-None-Match` for a cached image, when the server named an ETag for it.
+/// Anything else means the request is unconditional and the server answers 200
+/// with the whole file.
+pub(crate) fn conditional_headers(etag: Option<&str>) -> Option<(&'static str, String)> {
+    etag.filter(|value| !value.trim().is_empty())
+        .map(|value| ("If-None-Match", value.trim().to_string()))
+}
+
+/// Same as [`send_image_request`], plus an optional `If-None-Match` header so an
+/// unchanged artwork answers 304 instead of a full body.
+pub(crate) fn send_image_request_conditional(
+    url: &str,
+    token: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Result<reqwest::blocking::Response, ImageRequestError> {
     let original = url::Url::parse(url).map_err(|_| ImageRequestError::InvalidRedirect)?;
     if !matches!(original.scheme(), "http" | "https")
         || !original.username().is_empty()
@@ -169,6 +187,9 @@ pub(crate) fn send_image_request(
                 request = request
                     .header("X-Emby-Token", &token)
                     .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            if let Some((name, value)) = conditional_headers(if_none_match) {
+                request = request.header(name, value);
             }
         }
         let response = request.send().map_err(ImageRequestError::Transport)?;
@@ -331,6 +352,51 @@ fn download_image_bytes(url: &str, token: Option<&str>) -> Result<Vec<u8>, Thumb
     Ok(bytes)
 }
 
+/// The legacy Resolver route for the same artwork, derived from a canonical
+/// pHash thumbnail URL. `None` when the URL is not a pHash thumbnail at all, so
+/// no other artwork request is ever retried against the old prefix.
+pub(crate) fn legacy_phash_fallback(url: &str) -> Option<String> {
+    url.contains("/api/v1/video-phash/thumbnail").then(|| {
+        url.replacen(
+            "/api/v1/video-phash/thumbnail",
+            "/admin/api/v2/video-phash/thumbnail",
+            1,
+        )
+    })
+}
+
+/// ETag last seen per artwork URL, kept for the life of the process. The disk
+/// cache stays a plain image file, so nothing has to change on disk.
+fn artwork_etags() -> &'static Mutex<std::collections::HashMap<String, String>> {
+    static ETAGS: OnceLock<Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
+    ETAGS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn remember_artwork_etag(url: &str, etag: &str) {
+    if let Ok(mut etags) = artwork_etags().lock() {
+        if etags.len() > 512 {
+            etags.clear();
+        }
+        etags.insert(url.to_string(), etag.to_string());
+    }
+}
+
+pub(crate) fn known_artwork_etag(url: &str) -> Option<String> {
+    artwork_etags()
+        .lock()
+        .ok()
+        .and_then(|etags| etags.get(url).cloned())
+}
+
+/// Whether a cached image is old enough to ask the server again. The window is
+/// deliberately long: this protects against artwork replaced under the same
+/// URL, not against the cache itself.
+const ARTWORK_REVALIDATE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
+
+pub(crate) fn should_revalidate_cached_artwork(age: Option<Duration>) -> bool {
+    matches!(age, Some(age) if age >= ARTWORK_REVALIDATE_AFTER)
+}
+
 /// Fetch (or reuse from disk) artwork and return it decoded once, at most
 /// `max_width` pixels wide, together with the "poor artwork" verdict.
 pub fn fetch_and_cache_artwork(
@@ -339,6 +405,75 @@ pub fn fetch_and_cache_artwork(
     max_width: u32,
 ) -> Result<DecodedArtwork, ThumbnailFailure> {
     fetch_image_artwork(url, token, max_width, true, true)
+}
+
+/// Variant for screens the user returns to (details): when the cached image is
+/// older than the revalidation window, ask the server whether it changed
+/// (`If-None-Match` when an ETag is known) instead of trusting the cache
+/// forever. A 304 — or any failure — keeps the cached image, so a flaky server
+/// never blanks a poster.
+pub fn fetch_and_cache_artwork_revalidated(
+    url: &str,
+    token: Option<&str>,
+    max_width: u32,
+) -> Result<DecodedArtwork, ThumbnailFailure> {
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(ThumbnailFailure::InvalidUrl);
+    }
+    let request_url = with_artwork_width(url, max_width);
+    let Some(cached) = load_cached_artwork(&request_url, max_width) else {
+        return fetch_image_artwork(url, token, max_width, true, true);
+    };
+    if !should_revalidate_cached_artwork(cached_entry_age(&request_url)) {
+        return Ok(cached);
+    }
+    match revalidate_artwork(&request_url, token, max_width) {
+        Some(fresh) => Ok(fresh),
+        None => Ok(cached),
+    }
+}
+
+/// One conditional request for a cached image. `None` means "keep the cached
+/// image": the server said 304, or the request failed.
+fn revalidate_artwork(
+    request_url: &str,
+    token: Option<&str>,
+    max_width: u32,
+) -> Option<DecodedArtwork> {
+    let etag = known_artwork_etag(request_url);
+    let response = send_image_request_conditional(request_url, token, etag.as_deref()).ok()?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return None;
+    }
+    if !status.is_success() {
+        return None;
+    }
+    if let Some(etag) = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+    {
+        remember_artwork_etag(request_url, etag);
+    }
+    let mut bytes = Vec::new();
+    let mut limited = response.take(MAX_IMAGE_BYTES as u64 + 1);
+    limited.read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let image = rgba_from_dynamic(decode_dynamic_image(&bytes)?);
+    let poor = rgba_is_poor(&image);
+    store_cached_artwork(request_url, &image);
+    crate::diagnostics::GLOBAL_LOG.i(
+        "Thumbnail",
+        &format!(
+            "{}: revalidated artwork replaced the cached copy",
+            diagnostic_subject(request_url)
+        ),
+    );
+    Some(artwork_from_rgba(image, max_width, poor))
 }
 
 /// Connection diagnostic fetch: fresh download, failure reported by category,
@@ -368,7 +503,17 @@ fn fetch_image_artwork(
     }
 
     STAT_DOWNLOADS.fetch_add(1, Ordering::Relaxed);
-    let bytes = download_image_bytes(&request_url, token)?;
+    let bytes = match download_image_bytes(&request_url, token) {
+        Ok(bytes) => bytes,
+        // A canonical pHash thumbnail route that does not exist on this
+        // Resolver (pre-0.8.6) is asked once on the legacy prefix; every other
+        // 404 is final.
+        Err(ThumbnailFailure::HttpStatus(404)) => match legacy_phash_fallback(&request_url) {
+            Some(legacy) => download_image_bytes(&legacy, token)?,
+            None => return Err(ThumbnailFailure::HttpStatus(404)),
+        },
+        Err(other) => return Err(other),
+    };
     let image = {
         let _permit = decode_permit();
         let started = std::time::Instant::now();

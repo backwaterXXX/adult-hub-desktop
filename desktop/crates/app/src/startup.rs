@@ -456,6 +456,7 @@ pub(super) fn restore_saved_session(
                 &local_store,
                 &home_catalog,
                 &catalog_capabilities,
+                &ctx.quality_metrics,
                 &ctx.session,
             );
             // A session saved by a pre-API build can point at a Jellyfin
@@ -564,6 +565,7 @@ pub(super) fn install_shell_handlers(
     let local_store = ctx.local_store.clone();
     let home_catalog = ctx.catalog.home_catalog.clone();
     let catalog_capabilities = ctx.catalog_capabilities.clone();
+    let quality_metrics = ctx.quality_metrics.clone();
     let reporter = ctx.reporter.clone();
     let session_state = ctx.session.clone();
     let initial_resolver_url = initial_resolver_url.to_string();
@@ -653,6 +655,7 @@ pub(super) fn install_shell_handlers(
                             &local_store,
                             &home_catalog,
                             &catalog_capabilities,
+                            &quality_metrics,
                             &session_state,
                         );
                     }
@@ -790,6 +793,7 @@ fn activate_session(
     local_store: &LocalStore,
     home_catalog: &Arc<Mutex<Vec<TvItem>>>,
     catalog_capabilities: &crate::handlers::browsing::capabilities::SharedCapabilities,
+    quality_metrics: &crate::quality_metrics::SharedQualityMetrics,
     session_state: &crate::context::SessionState,
 ) {
     // A restored session is a session like any other: it opens a generation, so
@@ -799,6 +803,12 @@ fn activate_session(
     session_state.begin(crate::context::SessionIdentity::new(
         session.server_url.clone(),
         session.username.clone(),
+    ));
+    // A restored session reads the same per-account local rows as a fresh
+    // sign-in, and never the rows of the account before it.
+    local_store.set_account_scope(&adult_hub_storage::account_scope_key(
+        &session.server_url,
+        &session.username,
     ));
     reporter.set_auth(
         Some(session.server_url.clone()),
@@ -823,7 +833,7 @@ fn activate_session(
     );
     ui.invoke_filter_category("Latest".into());
     ui.invoke_refresh_home();
-    publish_catalog_capabilities(ui, session, catalog_capabilities);
+    publish_catalog_capabilities(ui, session, catalog_capabilities, quality_metrics);
 }
 
 /// Asks the server what it supports and reflects that in the filter chips.
@@ -835,13 +845,24 @@ fn publish_catalog_capabilities(
     ui: &MainWindow,
     session: &Session,
     capabilities: &crate::handlers::browsing::capabilities::SharedCapabilities,
+    quality_metrics: &crate::quality_metrics::SharedQualityMetrics,
 ) {
     use crate::handlers::browsing::capabilities;
-    if capabilities::cached_capabilities(capabilities).is_some() {
+    // One probe answers both questions, so it is repeated only while either
+    // answer is missing.
+    let quality_key = crate::quality_metrics::scope_key(&session.server_url, &session.username);
+    if capabilities::cached_capabilities(capabilities).is_some()
+        && crate::quality_metrics::cached_quality_metrics(
+            quality_metrics,
+            Some(quality_key.as_str()),
+        )
+        .is_some()
+    {
         return;
     }
     let server_url = session.server_url.clone();
     let capabilities = capabilities.clone();
+    let quality_metrics = quality_metrics.clone();
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         let Ok(client) = adult_hub_client::AdultHubClient::new(&server_url) else {
@@ -852,6 +873,9 @@ fn publish_catalog_capabilities(
         };
         let caps = capabilities::capabilities_for_version(&version.server_version);
         capabilities::remember_capabilities(&capabilities, caps);
+        // A server that announced no metrics contract stores `None`, which keeps
+        // every later report on v1 instead of guessing.
+        crate::quality_metrics::remember_from_version(&quality_metrics, &quality_key, &version);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_catalog_extended_filters_available(caps.extended_filters);

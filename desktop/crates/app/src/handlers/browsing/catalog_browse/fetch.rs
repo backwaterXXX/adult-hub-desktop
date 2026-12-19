@@ -110,6 +110,13 @@ pub(super) fn fetch_category_page(
                         &ctx.catalog_capabilities,
                         capabilities::capabilities_for_version(&version.server_version),
                     );
+                    // The same answer says which quality-metrics contract this
+                    // server accepts; it is cached for this account only.
+                    crate::quality_metrics::remember_from_version(
+                        &ctx.quality_metrics,
+                        &crate::quality_metrics::scope_key(&session.server_url, &session.username),
+                        &version,
+                    );
                 }
             }
         }

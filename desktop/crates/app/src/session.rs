@@ -13,6 +13,9 @@ pub const COMPLETION_FRACTION: f64 = 0.90;
 /// writes land in exactly the order the UI thread issued them.
 enum CheckpointCommand {
     Write {
+        /// Account scope captured when the position was reached, so a queued
+        /// write cannot land in the scope of the account that signs in next.
+        scope: String,
         item: Box<TvItem>,
         position_ms: u64,
         duration_ms: u64,
@@ -201,12 +204,21 @@ impl PlaybackSessionController {
         duration_ms: u64,
         is_ended: bool,
     ) {
+        let scope = self.local_store.account_scope();
         let Some(tx) = &self.checkpoint_tx else {
             // No worker: apply inline, preserving the old synchronous path.
-            Self::apply_checkpoint(&self.local_store, item, position_ms, duration_ms, is_ended);
+            Self::apply_checkpoint(
+                &self.local_store,
+                &scope,
+                item,
+                position_ms,
+                duration_ms,
+                is_ended,
+            );
             return;
         };
         let _ = tx.send(CheckpointCommand::Write {
+            scope,
             item: Box::new(item.clone()),
             position_ms,
             duration_ms,
@@ -218,6 +230,7 @@ impl PlaybackSessionController {
     /// thread (or inline when the worker is unavailable).
     fn apply_checkpoint(
         local_store: &LocalStore,
+        scope: &str,
         item: &TvItem,
         position_ms: u64,
         duration_ms: u64,
@@ -226,7 +239,8 @@ impl PlaybackSessionController {
         // The local row keyed by item.id is written for EVERY item, so a
         // position saved on one surface is found by every other surface even
         // before the server reports progress back.
-        let _ = local_store.save_progress("local", &item.id, position_ms, duration_ms);
+        let _ =
+            local_store.save_progress_in_scope(scope, "local", &item.id, position_ms, duration_ms);
 
         let prov_id = item
             .provider_video_id
@@ -241,7 +255,8 @@ impl PlaybackSessionController {
         };
 
         if Self::is_playback_completed(position_ms, duration_ms, is_ended) {
-            let _ = local_store.mark_telegram_played(
+            let _ = local_store.mark_telegram_played_in_scope(
+                scope,
                 prov_id,
                 true,
                 Some(&item.title),
@@ -259,7 +274,7 @@ impl PlaybackSessionController {
                 is_played: false,
                 updated_at: 0,
             };
-            let _ = local_store.save_telegram_progress(&rec);
+            let _ = local_store.save_telegram_progress_in_scope(scope, &rec);
         }
     }
 
@@ -313,6 +328,7 @@ fn checkpoint_worker_loop(store: Arc<LocalStore>, rx: Receiver<CheckpointCommand
         };
         match command {
             CheckpointCommand::Write {
+                scope,
                 item,
                 position_ms,
                 duration_ms,
@@ -320,6 +336,7 @@ fn checkpoint_worker_loop(store: Arc<LocalStore>, rx: Receiver<CheckpointCommand
             } => {
                 PlaybackSessionController::apply_checkpoint(
                     &store,
+                    &scope,
                     &item,
                     position_ms,
                     duration_ms,

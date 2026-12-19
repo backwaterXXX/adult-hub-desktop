@@ -10,7 +10,10 @@ pub const CLIENT_NAME: &str = "Adult Hub Desktop";
 pub use adult_hub::*;
 pub use models::*;
 pub use policy::{ServiceUrl, ServiceUrlPolicy, ServiceUrlValidation};
-pub use resolver::{ResolverClient, ResolverError};
+pub use resolver::{
+    PhashApi, PhashRequestPlan, PhashTransport, ResolverClient, ResolverError, phash_generate_plan,
+    phash_job_plan, phash_thumbnail_path, phash_thumbnail_url,
+};
 
 /// Bare Telegram provider reference (`<channel>:<message>:<file>`) for any
 /// spelling a caller may hold: the reference itself, the catalog id

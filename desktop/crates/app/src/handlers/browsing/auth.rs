@@ -3,6 +3,7 @@ use super::*;
 
 use crate::context::SessionIdentity;
 use crate::playback::show_error;
+use crate::reporter::FINAL_PROGRESS_TIMEOUT;
 
 /// Sign-in and sign-out, including the post-login Home rebuild.
 pub(super) fn install_auth_handlers(
@@ -223,7 +224,22 @@ pub(super) fn install_auth_handlers(
             // this sign-out: its attempt number is stale from here on, and its
             // publish step finds an empty credential store and stays silent.
             login_attempts.fetch_add(1, Ordering::SeqCst);
-            // Credentials go first: nothing may be shown for a session the
+            // Playback stops *before* the session is dropped: the last position
+            // is saved for the account that was watching, not for whoever signs
+            // in next. The write gets a short deadline — a broken server or a
+            // slow network must never keep the user signed in.
+            crate::playback::stop_active_playback_for_navigation(
+                &ui,
+                ctx_for_logout.player.as_deref(),
+                &reporter,
+                &ctx_for_logout.session_ctrl,
+                &ctx_for_logout.playback.current_playing_item,
+                Some(&ctx_for_logout.playback_quality_sink()),
+            );
+            if !reporter.flush_blocking(FINAL_PROGRESS_TIMEOUT) {
+                log::warn!("Final watch progress was not confirmed before signing out");
+            }
+            // Credentials go next: nothing may be shown for a session the
             // store no longer holds.
             let _ = local_store.clear_session();
             let _ = credential_store.clear();

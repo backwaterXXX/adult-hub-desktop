@@ -58,6 +58,26 @@ impl LocalStore {
         position_ms: u64,
         duration_ms: u64,
     ) -> Result<()> {
+        self.save_progress_in_scope(
+            &self.account_scope(),
+            channel_id,
+            video_id,
+            position_ms,
+            duration_ms,
+        )
+    }
+
+    /// Writes progress for an explicit account scope. The background checkpoint
+    /// worker uses this so a row written after an account switch still belongs
+    /// to the account that was watching.
+    pub fn save_progress_in_scope(
+        &self,
+        scope: &str,
+        channel_id: &str,
+        video_id: &str,
+        position_ms: u64,
+        duration_ms: u64,
+    ) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -65,22 +85,30 @@ impl LocalStore {
 
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO local_progress (channel_id, video_id, position_ms, duration_ms, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(channel_id, video_id) DO UPDATE SET
-                position_ms = ?3,
-                duration_ms = ?4,
-                updated_at = ?5",
-            params![channel_id, video_id, position_ms as i64, duration_ms as i64, now],
+            "INSERT INTO local_progress (account_scope, channel_id, video_id, position_ms, duration_ms, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_scope, channel_id, video_id) DO UPDATE SET
+                position_ms = ?4,
+                duration_ms = ?5,
+                updated_at = ?6",
+            params![
+                scope,
+                channel_id,
+                video_id,
+                position_ms as i64,
+                duration_ms as i64,
+                now
+            ],
         )?;
         Ok(())
     }
     pub fn get_progress(&self, channel_id: &str, video_id: &str) -> Result<Option<(u64, u64)>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT position_ms, duration_ms FROM local_progress WHERE channel_id = ?1 AND video_id = ?2",
+            "SELECT position_ms, duration_ms FROM local_progress
+             WHERE account_scope = ?1 AND channel_id = ?2 AND video_id = ?3",
         )?;
-        let mut rows = stmt.query(params![channel_id, video_id])?;
+        let mut rows = stmt.query(params![self.account_scope(), channel_id, video_id])?;
         if let Some(row) = rows.next()? {
             let pos: i64 = row.get(0)?;
             let dur: i64 = row.get(1)?;
@@ -90,6 +118,15 @@ impl LocalStore {
         }
     }
     pub fn save_telegram_progress(&self, record: &TelegramProgressRecord) -> Result<()> {
+        self.save_telegram_progress_in_scope(&self.account_scope(), record)
+    }
+
+    /// Writes a Telegram progress row for an explicit account scope.
+    pub fn save_telegram_progress_in_scope(
+        &self,
+        scope: &str,
+        record: &TelegramProgressRecord,
+    ) -> Result<()> {
         let channel = record.channel_id.as_deref().unwrap_or("telegram");
         let is_played = if record.is_played { 1 } else { 0 };
         let now = if record.updated_at > 0 {
@@ -110,16 +147,17 @@ impl LocalStore {
         };
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO local_progress (channel_id, video_id, position_ms, duration_ms, updated_at, is_played, title, thumbnail_url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(channel_id, video_id) DO UPDATE SET
-                position_ms = ?3,
-                duration_ms = ?4,
-                updated_at = ?5,
-                is_played = ?6,
-                title = CASE WHEN ?7 != '' THEN ?7 ELSE title END,
-                thumbnail_url = COALESCE(?8, thumbnail_url)",
+            "INSERT INTO local_progress (account_scope, channel_id, video_id, position_ms, duration_ms, updated_at, is_played, title, thumbnail_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(account_scope, channel_id, video_id) DO UPDATE SET
+                position_ms = ?4,
+                duration_ms = ?5,
+                updated_at = ?6,
+                is_played = ?7,
+                title = CASE WHEN ?8 != '' THEN ?8 ELSE title END,
+                thumbnail_url = COALESCE(?9, thumbnail_url)",
             params![
+                scope,
                 channel,
                 key,
                 record.position_ms as i64,
@@ -134,14 +172,24 @@ impl LocalStore {
         // would otherwise produce a second, unusable resume card.
         let [_, prefixed, doubled] = telegram_key_variants(&key);
         tx.execute(
-            "DELETE FROM local_progress WHERE channel_id = ?1 AND video_id IN (?2, ?3)",
-            params![channel, prefixed, doubled],
+            "DELETE FROM local_progress
+             WHERE account_scope = ?1 AND channel_id = ?2 AND video_id IN (?3, ?4)",
+            params![scope, channel, prefixed, doubled],
         )?;
         tx.commit()?;
         Ok(())
     }
     pub fn get_telegram_progress(
         &self,
+        provider_video_id: &str,
+    ) -> Result<Option<TelegramProgressRecord>> {
+        self.get_telegram_progress_in_scope(&self.account_scope(), provider_video_id)
+    }
+
+    /// Reads a Telegram progress row of an explicit account scope.
+    pub fn get_telegram_progress_in_scope(
+        &self,
+        scope: &str,
         provider_video_id: &str,
     ) -> Result<Option<TelegramProgressRecord>> {
         let conn = self.conn()?;
@@ -155,10 +203,10 @@ impl LocalStore {
         let mut stmt = conn.prepare(
             "SELECT channel_id, video_id, position_ms, duration_ms, updated_at, is_played, title, thumbnail_url
              FROM local_progress
-             WHERE video_id IN (?1, ?2, ?3)
+             WHERE account_scope = ?1 AND video_id IN (?2, ?3, ?4)
              ORDER BY updated_at DESC LIMIT 1",
         )?;
-        let mut rows = stmt.query(params![bare_key, prefixed, doubled])?;
+        let mut rows = stmt.query(params![scope, bare_key, prefixed, doubled])?;
         if let Some(row) = rows.next()? {
             let channel_id: String = row.get(0)?;
             let video_id: String = row.get(1)?;
@@ -191,7 +239,28 @@ impl LocalStore {
         thumbnail_url: Option<&str>,
         channel_id: Option<&str>,
     ) -> Result<()> {
-        let existing = self.get_telegram_progress(provider_video_id)?;
+        self.mark_telegram_played_in_scope(
+            &self.account_scope(),
+            provider_video_id,
+            is_played,
+            title,
+            thumbnail_url,
+            channel_id,
+        )
+    }
+
+    /// Marks a Telegram item played or unwatched inside an explicit account
+    /// scope.
+    pub fn mark_telegram_played_in_scope(
+        &self,
+        scope: &str,
+        provider_video_id: &str,
+        is_played: bool,
+        title: Option<&str>,
+        thumbnail_url: Option<&str>,
+        channel_id: Option<&str>,
+    ) -> Result<()> {
+        let existing = self.get_telegram_progress_in_scope(scope, provider_video_id)?;
         let channel = channel_id
             .map(str::to_string)
             .or_else(|| existing.as_ref().and_then(|e| e.channel_id.clone()))
@@ -220,7 +289,7 @@ impl LocalStore {
             is_played,
             updated_at: 0,
         };
-        self.save_telegram_progress(&record)
+        self.save_telegram_progress_in_scope(scope, &record)
     }
     /// Move local playback state and watch-history rows from a stale item id
     /// (for example a legacy Telegram hash) to the canonical catalog id.
@@ -231,12 +300,13 @@ impl LocalStore {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
 
+        let scope = self.account_scope();
         let progress_rows = {
             let mut stmt = tx.prepare(
                 "SELECT channel_id, position_ms, duration_ms, updated_at, is_played, title, thumbnail_url
-                 FROM local_progress WHERE video_id = ?1",
+                 FROM local_progress WHERE account_scope = ?1 AND video_id = ?2",
             )?;
-            let rows = stmt.query_map(params![old_id], |row| {
+            let rows = stmt.query_map(params![scope, old_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
@@ -254,9 +324,9 @@ impl LocalStore {
         {
             tx.execute(
                 "INSERT INTO local_progress
-                    (channel_id, video_id, position_ms, duration_ms, updated_at, is_played, title, thumbnail_url)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(channel_id, video_id) DO UPDATE SET
+                    (account_scope, channel_id, video_id, position_ms, duration_ms, updated_at, is_played, title, thumbnail_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(account_scope, channel_id, video_id) DO UPDATE SET
                     position_ms = excluded.position_ms,
                     duration_ms = excluded.duration_ms,
                     updated_at = MAX(updated_at, excluded.updated_at),
@@ -264,6 +334,7 @@ impl LocalStore {
                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE local_progress.title END,
                     thumbnail_url = COALESCE(excluded.thumbnail_url, local_progress.thumbnail_url)",
                 params![
+                    scope,
                     channel_id,
                     new_id,
                     position_ms,
@@ -276,13 +347,13 @@ impl LocalStore {
             )?;
         }
         tx.execute(
-            "DELETE FROM local_progress WHERE video_id = ?1",
-            params![old_id],
+            "DELETE FROM local_progress WHERE account_scope = ?1 AND video_id = ?2",
+            params![scope, old_id],
         )?;
 
         let history_json = match tx.query_row(
-            "SELECT item_json FROM watch_history WHERE item_id = ?1",
-            params![old_id],
+            "SELECT item_json FROM watch_history WHERE account_scope = ?1 AND item_id = ?2",
+            params![scope, old_id],
             |row| row.get::<_, String>(0),
         ) {
             Ok(json) => Some(json),
@@ -307,14 +378,14 @@ impl LocalStore {
                 .unwrap_or_default()
                 .as_secs() as i64;
             tx.execute(
-                "INSERT INTO watch_history (item_id, watched_at, item_json)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(item_id) DO UPDATE SET watched_at = ?2, item_json = ?3",
-                params![new_id, now, rewritten],
+                "INSERT INTO watch_history (account_scope, item_id, watched_at, item_json)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_scope, item_id) DO UPDATE SET watched_at = ?3, item_json = ?4",
+                params![scope, new_id, now, rewritten],
             )?;
             tx.execute(
-                "DELETE FROM watch_history WHERE item_id = ?1",
-                params![old_id],
+                "DELETE FROM watch_history WHERE account_scope = ?1 AND item_id = ?2",
+                params![scope, old_id],
             )?;
         }
         tx.commit()?;
@@ -325,9 +396,10 @@ impl LocalStore {
         let mut stmt = conn.prepare(
             "SELECT channel_id, video_id, position_ms, duration_ms, updated_at, is_played, title, thumbnail_url
              FROM local_progress
-             ORDER BY updated_at DESC LIMIT ?1",
+             WHERE account_scope = ?1
+             ORDER BY updated_at DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let rows = stmt.query_map(params![self.account_scope(), limit as i64], |row| {
             let channel_id: String = row.get(0)?;
             let video_id: String = row.get(1)?;
             let pos: i64 = row.get(2)?;
@@ -383,12 +455,16 @@ impl LocalStore {
         ids.dedup();
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
+        let scope = self.account_scope();
         for id in ids {
             tx.execute(
-                "DELETE FROM local_progress WHERE video_id = ?1",
-                params![id],
+                "DELETE FROM local_progress WHERE account_scope = ?1 AND video_id = ?2",
+                params![scope, id],
             )?;
-            tx.execute("DELETE FROM watch_history WHERE item_id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM watch_history WHERE account_scope = ?1 AND item_id = ?2",
+                params![scope, id],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -403,24 +479,46 @@ impl LocalStore {
         };
         let [bare_key, prefixed, doubled] = telegram_key_variants(&key);
         conn.execute(
-            "DELETE FROM local_progress WHERE video_id IN (?1, ?2, ?3)",
-            params![bare_key, prefixed, doubled],
+            "DELETE FROM local_progress
+             WHERE account_scope = ?1 AND video_id IN (?2, ?3, ?4)",
+            params![self.account_scope(), bare_key, prefixed, doubled],
         )?;
         Ok(())
     }
+    /// Clears the local progress of the signed-in account only: the rows of
+    /// another account are not this user's to delete.
     pub fn clear_all_progress(&self) -> Result<()> {
         let conn = self.conn()?;
-        conn.execute("DELETE FROM local_progress", [])?;
+        conn.execute(
+            "DELETE FROM local_progress WHERE account_scope = ?1",
+            params![self.account_scope()],
+        )?;
         Ok(())
     }
     pub fn clear_played_history(&self) -> Result<()> {
         let conn = self.conn()?;
-        conn.execute_batch(
-            "DELETE FROM watch_history; DELETE FROM local_progress WHERE is_played = 1;",
+        conn.execute(
+            "DELETE FROM watch_history WHERE account_scope = ?1",
+            params![self.account_scope()],
+        )?;
+        conn.execute(
+            "DELETE FROM local_progress WHERE account_scope = ?1 AND is_played = 1",
+            params![self.account_scope()],
         )?;
         Ok(())
     }
     pub fn record_watch_history(&self, item_id: &str, item_json: &str) -> Result<()> {
+        self.record_watch_history_in_scope(&self.account_scope(), item_id, item_json)
+    }
+
+    /// Records watch history for an explicit account scope, so a row written
+    /// after an account switch still belongs to the account that watched.
+    pub fn record_watch_history_in_scope(
+        &self,
+        scope: &str,
+        item_id: &str,
+        item_json: &str,
+    ) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -428,24 +526,31 @@ impl LocalStore {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO watch_history (item_id, watched_at, item_json) VALUES (?1, ?2, ?3)
-             ON CONFLICT(item_id) DO UPDATE SET watched_at = ?2, item_json = ?3",
-            params![item_id, now, item_json],
+            "INSERT INTO watch_history (account_scope, item_id, watched_at, item_json)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_scope, item_id) DO UPDATE SET watched_at = ?3, item_json = ?4",
+            params![scope, item_id, now, item_json],
         )?;
+        // The history cap applies per account.
         tx.execute(
-            "DELETE FROM watch_history WHERE item_id IN (
-                SELECT item_id FROM watch_history ORDER BY watched_at DESC LIMIT -1 OFFSET 100
+            "DELETE FROM watch_history WHERE account_scope = ?1 AND item_id IN (
+                SELECT item_id FROM watch_history
+                WHERE account_scope = ?1 ORDER BY watched_at DESC LIMIT -1 OFFSET 100
             )",
-            [],
+            params![scope],
         )?;
         tx.commit()?;
         Ok(())
     }
     pub fn get_watch_history(&self, limit: usize) -> Result<Vec<String>> {
         let conn = self.conn()?;
-        let mut stmt =
-            conn.prepare("SELECT item_json FROM watch_history ORDER BY watched_at DESC LIMIT ?1")?;
-        let rows = stmt.query_map(params![limit as i64], |row| row.get(0))?;
+        let mut stmt = conn.prepare(
+            "SELECT item_json FROM watch_history
+             WHERE account_scope = ?1 ORDER BY watched_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![self.account_scope(), limit as i64], |row| {
+            row.get(0)
+        })?;
         let mut items = Vec::new();
         for row in rows {
             items.push(row?);

@@ -57,6 +57,30 @@ The app is a client. You provide the Adult Hub server and, when needed, a separa
 ### 🔄 Signed In-App Updates
 
 - Check for new releases on GitHub and verify the update signature and package hash before installation.
+- An update is announced, never forced: the app checks for a newer release (at start-up when
+  automatic checks are on) and only downloads and installs it after you choose to.
+
+### ⚠️ Before updating to 0.2.100 (or from anything older) — back up the profile
+
+0.2.100 moves the local database to schema **v10**, which keys playback progress and watch history
+by account instead of by device. The upgrade runs once, inside one SQLite transaction, and rewrites
+both tables in place. **There is no automatic file copy of the database**, so make your own copy of
+the profile before the first start of 0.2.100. The file is `store.db` in `%APPDATA%\AdultHubDesktop\`
+on Windows and in `~/.local/share/adult-hub-desktop/` on Linux; copy the whole folder while the app
+is closed.
+
+The move is one-way in practice:
+
+- rows written by an older build belong to the empty account scope, which no signed-in account reads,
+  so after the upgrade they are kept but no longer shown as your history;
+- going back to 0.2.99 after 0.2.100 has opened the database is **not** a supported downgrade. The
+  older build writes progress with a key that no longer matches the v10 primary key (its insert
+  fails with `ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint`), its plain
+  writes land in the empty scope where nobody sees them, and deleting one film's progress it issues
+  by film id removes the progress of **every** account. Its migrator only checks whether the stored
+  schema version is below 1, so it opens a v10 file without a warning and the damage is silent.
+
+Restoring the folder you copied is the only supported way back.
 
 ## Supported Platforms
 

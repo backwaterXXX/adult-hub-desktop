@@ -46,10 +46,11 @@ pub fn phash_thumbnail_url(video_id: &str) -> Option<String> {
     {
         return None;
     }
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("video_id", video_id)
-        .finish();
-    Some(format!("{base}/admin/api/v2/video-phash/thumbnail?{query}"))
+    Some(adult_hub_client::phash_thumbnail_url(
+        &base,
+        video_id,
+        adult_hub_client::PhashApi::V1,
+    ))
 }
 
 /// Resolve Resolver-provided image URLs like the Android client does. Resolver

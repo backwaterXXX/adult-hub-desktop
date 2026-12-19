@@ -6,7 +6,7 @@ use super::coordinator::PollQueue;
 use super::inputs::GenerationInputs;
 use super::status::{is_active_state, is_success_state, is_terminal_state, status_key};
 use crate::diagnostics::GLOBAL_LOG;
-use adult_hub_client::{PhashGenerationResponse, ResolverClient, ResolverError};
+use adult_hub_client::{PhashGenerationResponse, PhashTransport, ResolverError};
 use adult_hub_storage::{LocalStore, StoredPhashJob};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -23,7 +23,7 @@ pub(super) struct PhashJobContext<'a> {
     pub(super) resolver_url: &'a str,
     pub(super) token: Option<&'a str>,
     pub(super) store: &'a LocalStore,
-    pub(super) client: &'a ResolverClient,
+    pub(super) client: &'a dyn PhashTransport,
     pub(super) statuses: &'a RwLock<HashMap<String, PhashUiStatus>>,
     pub(super) cancelled: &'a AtomicBool,
     /// The shared status-poll queue the job hands active tasks to.
@@ -31,6 +31,9 @@ pub(super) struct PhashJobContext<'a> {
     /// Set when a poll task was queued, so the job thread knows the in-flight
     /// key now belongs to the poller and must not be released on exit.
     pub(super) poll_enqueued: &'a Cell<bool>,
+    /// Request generation the job started in. A poll queued here must not
+    /// publish for a video or account the user has already left.
+    pub(super) generation: u64,
 }
 
 pub(super) const SUPPORTED_DECODER_PROFILES: [&str; 2] =
@@ -40,7 +43,7 @@ pub(super) const SUPPORTED_DECODER_PROFILES: [&str; 2] =
 pub(super) enum SubmitOutcome {
     /// The attempt settled the job and published its status.
     Handled,
-    /// Nothing was published, so the attempt may be retried.
+    /// The Resolver provably never received the request, so it may be retried.
     Retryable { error_code: Option<u16> },
 }
 
@@ -88,6 +91,12 @@ pub(super) fn report_stored_job(
         publish_phash_status(job, PhashCoordinator::status_for(st));
         return true;
     }
+    // A stored "unconfirmed" record (the POST went out, no answer came back)
+    // must not be sent again: the Resolver may already own that task.
+    if st.state.eq_ignore_ascii_case("unconfirmed") {
+        publish_phash_status(job, PhashCoordinator::status_for(st));
+        return true;
+    }
     false
 }
 
@@ -103,11 +112,15 @@ pub(super) fn announce_generation(job: &PhashJobContext<'_>, duration_us: u64) {
         error_code: None,
         duration_us: Some(duration_us),
         updated_at: 0,
+        poll_count: 0,
+        observing_since_ms: 0,
     });
 }
 
-/// Attempts the submit up to three times with exponential delay, then reports the
-/// resolver as unavailable.
+/// Attempts the submit, retrying only a request the Resolver provably never
+/// received. Every other outcome — rejected session, missing route, 429, 5xx,
+/// timeout, redirect — may already have created a job, so re-sending it could
+/// duplicate the task; those are recorded as unconfirmed instead.
 pub(super) fn submit_generation_task(job: &PhashJobContext<'_>, inputs: &GenerationInputs<'_>) {
     let mut last_error_code: Option<u16> = None;
     for attempt in 0..3 {
@@ -161,6 +174,18 @@ pub(super) fn submit_generation_attempt(
             );
             SubmitOutcome::Handled
         }
+        Err(ResolverError::NotFound) => {
+            // The Resolver serves no pHash route (older build, or the feature is
+            // switched off). That is not a task failure: forget the record and
+            // say so, without spending a retry.
+            let _ = job.store.remove_phash_job(job.resolver_scope, job.video_id);
+            publish_phash_message(
+                job,
+                "Resolver does not offer video matching (HTTP 404)",
+                false,
+            );
+            SubmitOutcome::Handled
+        }
         Err(ResolverError::Conflict) => {
             let _ = job.store.save_phash_job(&StoredPhashJob {
                 resolver_scope: job.resolver_scope.to_string(),
@@ -170,6 +195,8 @@ pub(super) fn submit_generation_attempt(
                 error_code: Some("terminal_job".into()),
                 duration_us: Some(inputs.duration_us),
                 updated_at: 0,
+                poll_count: 0,
+                observing_since_ms: 0,
             });
             publish_phash_message(
                 job,
@@ -178,18 +205,42 @@ pub(super) fn submit_generation_attempt(
             );
             SubmitOutcome::Handled
         }
-        Err(e) => {
-            let error_code = match e {
-                ResolverError::Status(c, _) => Some(c),
+        Err(error) => {
+            let error_code = match &error {
+                ResolverError::Status(code, _) => Some(*code),
                 _ => None,
             };
-            if !e.is_retryable() {
-                let _ = job.store.remove_phash_job(job.resolver_scope, job.video_id);
-                publish_phash_message(job, format!("Resolver rejected the task ({e})"), false);
-                return SubmitOutcome::Handled;
+            if error.is_safe_to_resend() {
+                // The connection never opened, so this request cannot have
+                // created a job: trying again costs nothing.
+                GLOBAL_LOG.i("PlaybackPhash", &format!("enqueue request retry: {error}"));
+                return SubmitOutcome::Retryable { error_code };
             }
-            GLOBAL_LOG.i("PlaybackPhash", &format!("enqueue request retry: {e}"));
-            SubmitOutcome::Retryable { error_code }
+            // 401/403/429/5xx, timeout, redirect or an unreadable answer: the
+            // Resolver may already own this task. Record it as unconfirmed so
+            // no later run sends the POST again, and keep the record so the UI
+            // can say what happened.
+            GLOBAL_LOG.i(
+                "PlaybackPhash",
+                &format!("enqueue result unconfirmed ({error}); not re-sending"),
+            );
+            let _ = job.store.save_phash_job(&StoredPhashJob {
+                resolver_scope: job.resolver_scope.to_string(),
+                video_id: job.video_id.to_string(),
+                job_id: None,
+                state: "unconfirmed".into(),
+                error_code: error_code.map(|code| code.to_string()),
+                duration_us: Some(inputs.duration_us),
+                updated_at: 0,
+                poll_count: 0,
+                observing_since_ms: 0,
+            });
+            publish_phash_message(
+                job,
+                "Resolver did not confirm the task; it will not be re-sent",
+                false,
+            );
+            SubmitOutcome::Handled
         }
     }
 }
@@ -223,6 +274,8 @@ pub(super) fn handle_generate_response(
             error_code: None,
             duration_us: Some(inputs.duration_us),
             updated_at: 0,
+            poll_count: 0,
+            observing_since_ms: 0,
         });
         publish_phash_message(job, "Video matching complete", true);
     } else {
@@ -247,6 +300,8 @@ pub(super) fn record_accepted_generation(
         error_code: response.error_code.clone(),
         duration_us: Some(inputs.duration_us),
         updated_at: 0,
+        poll_count: 0,
+        observing_since_ms: 0,
     };
     let _ = job.store.save_phash_job(&rec);
 

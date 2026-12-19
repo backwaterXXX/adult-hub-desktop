@@ -8,6 +8,18 @@ use std::sync::Mutex;
 
 pub struct LocalStore {
     conn: Mutex<Connection>,
+    /// Account (server + user) the local playback state belongs to. Rows are
+    /// stored with this scope, so nothing written by one account can be read by
+    /// the next one.
+    account_scope: Mutex<String>,
+}
+
+/// Stable scope key for one account: the normalised server address and the
+/// account name, nothing more. It is a local database key, never a credential,
+/// so no token reaches this value.
+pub fn account_scope_key(server_url: &str, username: &str) -> String {
+    let normalized_server = server_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    format!("{normalized_server}|{}", username.trim())
 }
 
 /// Tune the SQLite connection for a desktop app that reads on the UI thread
@@ -72,6 +84,7 @@ impl LocalStore {
         tune_connection(&conn)?;
         let store = Self {
             conn: Mutex::new(conn),
+            account_scope: Mutex::new(String::new()),
         };
         store.run_migrations()?;
         Ok(store)
@@ -81,9 +94,26 @@ impl LocalStore {
         tune_connection(&conn)?;
         let store = Self {
             conn: Mutex::new(conn),
+            account_scope: Mutex::new(String::new()),
         };
         store.run_migrations()?;
         Ok(store)
+    }
+
+    /// Points local playback state at an account. An empty scope means "nobody
+    /// is signed in": rows written before the first sign-in and rows of another
+    /// account stay invisible.
+    pub fn set_account_scope(&self, scope: &str) {
+        if let Ok(mut current) = self.account_scope.lock() {
+            *current = scope.trim().to_string();
+        }
+    }
+
+    pub fn account_scope(&self) -> String {
+        self.account_scope
+            .lock()
+            .map(|scope| scope.clone())
+            .unwrap_or_default()
     }
     fn run_migrations(&self) -> Result<()> {
         let mut conn = self.conn()?;
@@ -270,6 +300,76 @@ impl LocalStore {
                 CREATE INDEX IF NOT EXISTS idx_local_progress_video_id
                     ON local_progress (video_id);
                 INSERT INTO schema_version (version) VALUES (8);
+                ",
+            )?;
+            tx.commit()?;
+        }
+
+        // The observation budget of a stored pHash job has to survive an app
+        // restart, otherwise a restart resets the poll count and one job can be
+        // polled forever.
+        if current_version < 9 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "
+                ALTER TABLE phash_jobs ADD COLUMN poll_count INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE phash_jobs ADD COLUMN observing_since_ms INTEGER NOT NULL DEFAULT 0;
+                INSERT INTO schema_version (version) VALUES (9);
+                ",
+            )?;
+            tx.commit()?;
+        }
+
+        // Per-account isolation of local playback state and watch history.
+        // Rows written before this migration keep the empty scope, which no
+        // signed-in account reads, so an old installation's anonymous history
+        // can never be attributed to the next user.
+        if current_version < 10 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "
+                ALTER TABLE local_progress RENAME TO local_progress_v9;
+                CREATE TABLE local_progress (
+                    account_scope TEXT NOT NULL DEFAULT '',
+                    channel_id TEXT NOT NULL,
+                    video_id TEXT NOT NULL,
+                    position_ms INTEGER NOT NULL,
+                    duration_ms INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    is_played INTEGER NOT NULL DEFAULT 0,
+                    title TEXT NOT NULL DEFAULT '',
+                    thumbnail_url TEXT,
+                    PRIMARY KEY (account_scope, channel_id, video_id)
+                );
+                INSERT INTO local_progress
+                    (account_scope, channel_id, video_id, position_ms, duration_ms, updated_at, is_played, title, thumbnail_url)
+                    SELECT '', channel_id, video_id, position_ms, duration_ms, updated_at, is_played, title, thumbnail_url
+                    FROM local_progress_v9;
+                DROP TABLE local_progress_v9;
+
+                ALTER TABLE watch_history RENAME TO watch_history_v9;
+                CREATE TABLE watch_history (
+                    account_scope TEXT NOT NULL DEFAULT '',
+                    item_id TEXT NOT NULL,
+                    watched_at INTEGER NOT NULL,
+                    item_json TEXT NOT NULL,
+                    PRIMARY KEY (account_scope, item_id)
+                );
+                INSERT INTO watch_history (account_scope, item_id, watched_at, item_json)
+                    SELECT '', item_id, watched_at, item_json FROM watch_history_v9;
+                DROP TABLE watch_history_v9;
+
+                CREATE INDEX IF NOT EXISTS idx_local_progress_updated_at
+                    ON local_progress (updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_local_progress_video_id
+                    ON local_progress (video_id);
+                CREATE INDEX IF NOT EXISTS idx_local_progress_scope
+                    ON local_progress (account_scope, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_watch_history_watched_at
+                    ON watch_history (watched_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_watch_history_scope
+                    ON watch_history (account_scope, watched_at DESC);
+                INSERT INTO schema_version (version) VALUES (10);
                 ",
             )?;
             tx.commit()?;

@@ -502,3 +502,49 @@ fn memory_cache_entry_is_shared_across_width_requests() {
         super::memory_cache_key("https://hub.example/api/v1/artwork/video/a/primary", 1280)
     );
 }
+
+#[test]
+fn conditional_artwork_request_only_carries_a_real_etag() {
+    assert_eq!(
+        crate::thumbnails::conditional_headers(Some("\"abc123\"")),
+        Some(("If-None-Match", "\"abc123\"".to_string()))
+    );
+    assert_eq!(crate::thumbnails::conditional_headers(Some("   ")), None);
+    assert_eq!(crate::thumbnails::conditional_headers(None), None);
+}
+
+#[test]
+fn cached_artwork_is_revalidated_only_after_the_window() {
+    use std::time::Duration;
+    assert!(!crate::thumbnails::should_revalidate_cached_artwork(None));
+    assert!(!crate::thumbnails::should_revalidate_cached_artwork(Some(
+        Duration::from_secs(60)
+    )));
+    assert!(crate::thumbnails::should_revalidate_cached_artwork(Some(
+        Duration::from_secs(7 * 60 * 60)
+    )));
+}
+
+#[test]
+fn only_the_canonical_phash_route_falls_back_to_the_legacy_prefix() {
+    let canonical =
+        "http://resolver.local/api/v1/video-phash/thumbnail?video_id=telegram%3A-1%3A2%3A3";
+    assert_eq!(
+        crate::thumbnails::legacy_phash_fallback(canonical).as_deref(),
+        Some(
+            "http://resolver.local/admin/api/v2/video-phash/thumbnail?video_id=telegram%3A-1%3A2%3A3"
+        )
+    );
+
+    for untouched in [
+        "http://resolver.local/api/v1/artwork/video/x/poster?w=480",
+        "http://resolver.local/admin/api/v2/video-phash/thumbnail?video_id=telegram%3A-1%3A2%3A3",
+        "http://cdn.local/poster.jpg",
+    ] {
+        assert_eq!(
+            crate::thumbnails::legacy_phash_fallback(untouched),
+            None,
+            "{untouched}"
+        );
+    }
+}

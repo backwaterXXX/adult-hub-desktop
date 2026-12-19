@@ -298,6 +298,7 @@ fn test_find_catalog_item_from_home_or_history_not_in_browse() {
         shuffle_engine: Arc::new(crate::shuffle::ShuffleEngine::default()),
         download_manager: Arc::new(download::DownloadManager::new()),
         catalog_capabilities: crate::handlers::browsing::capabilities::new_shared_capabilities(),
+        quality_metrics: crate::quality_metrics::new_shared_quality_metrics(),
         home_random_recent: Arc::new(Mutex::new(Vec::new())),
         session: crate::context::SessionState::default(),
     };
