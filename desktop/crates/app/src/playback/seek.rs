@@ -1,0 +1,495 @@
+//! Pure seek intent coordination for the desktop player.
+//!
+//! Repeated relative seeks are accumulated from the target the viewer already
+//! chose, not from libmpv's delayed `time-pos`. The first seek of a burst is
+//! sent immediately; later intents in the same burst replace the pending target
+//! and one trailing seek is committed after a short quiet window. An absolute
+//! seek (timeline release or handoff) cancels the burst and commits once.
+
+use std::time::{Duration, Instant};
+
+pub(crate) const SEEK_TRAILING_QUIET_MS: u64 = 160;
+const SEEK_REPEAT_WINDOW: Duration = Duration::from_secs(1);
+const MAX_SEEK_STEP_SECONDS: i32 = 60;
+const SEEK_PREVIEW_REACH_TOLERANCE: f64 = 0.75;
+const SEEK_PREVIEW_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SeekOutcome {
+    pub target: f64,
+    pub signed_delta: f64,
+    /// True only for the first intent of a burst that actually moved the target.
+    pub send: bool,
+    /// Invalidates an older quiet-window timer.
+    pub token: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum QuietOutcome {
+    Idle,
+    Issue(f64),
+    Reschedule(Duration),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SeekCoordinator {
+    generation: u64,
+    timer_token: u64,
+    burst_open: bool,
+    pending_target: Option<f64>,
+    preview_target: Option<f64>,
+    preview_started_at: Option<Instant>,
+    last_intent_at: Option<Instant>,
+    last_issued_target: Option<f64>,
+    last_player_position: Option<f64>,
+    repeat_direction: i32,
+    repeat_base_step: i32,
+    repeat_next_step: i32,
+    repeat_last_at: Option<Instant>,
+}
+
+impl SeekCoordinator {
+    fn clear_state(&mut self) {
+        self.timer_token = self.timer_token.wrapping_add(1);
+        self.burst_open = false;
+        self.pending_target = None;
+        self.preview_target = None;
+        self.preview_started_at = None;
+        self.last_intent_at = None;
+        self.last_issued_target = None;
+        self.last_player_position = None;
+        self.repeat_direction = 0;
+        self.repeat_base_step = 0;
+        self.repeat_next_step = 0;
+        self.repeat_last_at = None;
+    }
+
+    fn sync_generation(&mut self, generation: u64) {
+        if self.generation != 0 && self.generation != generation {
+            self.clear_state();
+        }
+        self.generation = generation;
+    }
+
+    fn bump_token(&mut self) -> u64 {
+        self.timer_token = self.timer_token.wrapping_add(1);
+        self.timer_token
+    }
+
+    fn accelerated_step_seconds(
+        &mut self,
+        direction: i32,
+        base_step_seconds: i32,
+        now: Instant,
+    ) -> i32 {
+        let is_repeat = self.repeat_direction == direction
+            && self.repeat_base_step == base_step_seconds
+            && self
+                .repeat_last_at
+                .is_some_and(|last| now.saturating_duration_since(last) <= SEEK_REPEAT_WINDOW);
+        let step = if is_repeat {
+            self.repeat_next_step.max(base_step_seconds)
+        } else {
+            base_step_seconds
+        };
+        self.repeat_direction = direction;
+        self.repeat_base_step = base_step_seconds;
+        self.repeat_next_step = (step + base_step_seconds).min(MAX_SEEK_STEP_SECONDS);
+        self.repeat_last_at = Some(now);
+        step
+    }
+
+    fn relative_target(
+        &mut self,
+        delta: f64,
+        signed_delta: f64,
+        duration: f64,
+        player_position: f64,
+        now: Instant,
+    ) -> SeekOutcome {
+        let anchor = self.preview_target.unwrap_or(player_position);
+        let target = clamp_position(anchor + delta, duration);
+        let moved = (target - anchor).abs() > 0.0001;
+        let token = self.bump_token();
+        self.preview_target = Some(target);
+        self.preview_started_at = Some(now);
+        self.last_intent_at = Some(now);
+        if self.burst_open {
+            self.pending_target = Some(target);
+            SeekOutcome {
+                target,
+                signed_delta,
+                send: false,
+                token,
+            }
+        } else {
+            self.burst_open = true;
+            self.pending_target = None;
+            if moved {
+                self.last_issued_target = Some(target);
+            }
+            SeekOutcome {
+                target,
+                signed_delta,
+                send: moved,
+                token,
+            }
+        }
+    }
+
+    /// Records an accelerated or fixed-step relative seek intent.
+    pub(crate) fn seek_relative(
+        &mut self,
+        direction: i32,
+        base_step_seconds: i32,
+        accelerate: bool,
+        duration: f64,
+        player_position: f64,
+        now: Instant,
+        generation: u64,
+    ) -> Option<SeekOutcome> {
+        if !matches!(direction, -1 | 1) || base_step_seconds < 1 {
+            return None;
+        }
+        self.sync_generation(generation);
+        let base_step_seconds = base_step_seconds.clamp(1, MAX_SEEK_STEP_SECONDS);
+        let step = if accelerate {
+            self.accelerated_step_seconds(direction, base_step_seconds, now)
+        } else {
+            base_step_seconds
+        };
+        let delta = f64::from(direction * step);
+        Some(self.relative_target(delta, delta, duration, player_position, now))
+    }
+
+    /// Records a fixed relative seek (for example the bracket shortcuts).
+    pub(crate) fn seek_relative_fixed(
+        &mut self,
+        seconds: f64,
+        duration: f64,
+        player_position: f64,
+        now: Instant,
+        generation: u64,
+    ) -> Option<SeekOutcome> {
+        if !seconds.is_finite() || seconds == 0.0 {
+            return None;
+        }
+        self.sync_generation(generation);
+        Some(self.relative_target(seconds, seconds, duration, player_position, now))
+    }
+
+    /// Cancels a relative burst and commits one absolute target immediately.
+    pub(crate) fn seek_absolute(
+        &mut self,
+        seconds: f64,
+        duration: f64,
+        now: Instant,
+        generation: u64,
+    ) -> f64 {
+        self.sync_generation(generation);
+        let target = clamp_position(seconds, duration);
+        self.timer_token = self.timer_token.wrapping_add(1);
+        self.burst_open = false;
+        self.pending_target = None;
+        self.last_intent_at = None;
+        self.last_issued_target = Some(target);
+        self.last_player_position = None;
+        self.preview_target = Some(target);
+        self.preview_started_at = Some(now);
+        self.repeat_direction = 0;
+        self.repeat_base_step = 0;
+        self.repeat_next_step = 0;
+        self.repeat_last_at = None;
+        target
+    }
+
+    /// Called when the burst's quiet timer expires.
+    pub(crate) fn close_burst(
+        &mut self,
+        token: u64,
+        now: Instant,
+        generation: u64,
+    ) -> QuietOutcome {
+        if self.generation != 0 && self.generation != generation {
+            self.clear_state();
+            self.generation = generation;
+            return QuietOutcome::Idle;
+        }
+        if token != self.timer_token || !self.burst_open {
+            return QuietOutcome::Idle;
+        }
+        let elapsed = self
+            .last_intent_at
+            .map_or(Duration::MAX, |last| now.saturating_duration_since(last));
+        let quiet = Duration::from_millis(SEEK_TRAILING_QUIET_MS);
+        if elapsed < quiet {
+            return QuietOutcome::Reschedule(quiet - elapsed);
+        }
+        self.burst_open = false;
+        self.last_intent_at = None;
+        if let Some(target) = self.pending_target.take() {
+            let should_issue = self
+                .last_issued_target
+                .is_none_or(|last| (last - target).abs() > 0.001);
+            if should_issue {
+                self.last_issued_target = Some(target);
+                self.preview_started_at = Some(now);
+                return QuietOutcome::Issue(target);
+            }
+        }
+        QuietOutcome::Idle
+    }
+
+    /// Returns true while the UI should keep showing the requested target.
+    pub(crate) fn on_player_position(
+        &mut self,
+        position: Option<f64>,
+        mpv_seeking: bool,
+        now: Instant,
+        generation: u64,
+    ) -> bool {
+        if self.generation != 0 && self.generation != generation {
+            self.clear_state();
+            self.generation = generation;
+            return false;
+        }
+        let Some(preview) = self.preview_target else {
+            return false;
+        };
+        if self.burst_open && self.pending_target.is_some() {
+            self.last_player_position = position;
+            return true;
+        }
+        if mpv_seeking {
+            self.last_player_position = position;
+            return true;
+        }
+        let elapsed = self.preview_started_at.map_or(Duration::ZERO, |started| {
+            now.saturating_duration_since(started)
+        });
+        let stale = elapsed >= SEEK_PREVIEW_TIMEOUT;
+        if let Some(pos) = position {
+            let near = (pos - preview).abs() <= SEEK_PREVIEW_REACH_TOLERANCE;
+            let crossed = self.last_player_position.is_some_and(|previous| {
+                if previous <= preview {
+                    preview <= pos
+                } else {
+                    preview >= pos
+                }
+            });
+            self.last_player_position = Some(pos);
+            if near || crossed || stale {
+                self.preview_target = None;
+                self.preview_started_at = None;
+                return false;
+            }
+        } else if stale {
+            self.preview_target = None;
+            self.preview_started_at = None;
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn preview_target(&self) -> Option<f64> {
+        self.preview_target
+    }
+
+    /// Clears every pending intent, preview and acceleration state.
+    pub(crate) fn cancel_pending(&mut self) {
+        self.clear_state();
+    }
+}
+
+pub(crate) fn clamp_position(position: f64, duration: f64) -> f64 {
+    if !position.is_finite() {
+        return 0.0;
+    }
+    let lower = position.max(0.0);
+    if duration.is_finite() && duration > 0.0 {
+        lower.min(duration)
+    } else {
+        lower
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_click_is_immediate_and_single_click_has_no_trailing_duplicate() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        let first = seek
+            .seek_relative(1, 15, true, 600.0, 20.0, t0, 1)
+            .expect("first intent");
+        assert_eq!(first.target, 35.0);
+        assert_eq!(first.signed_delta, 15.0);
+        assert!(first.send);
+        assert_eq!(
+            seek.close_burst(first.token, t0 + Duration::from_millis(160), 1),
+            QuietOutcome::Idle
+        );
+        assert_eq!(seek.preview_target(), Some(35.0));
+        assert!(!seek.on_player_position(Some(35.0), false, t0 + Duration::from_millis(300), 1));
+        assert_eq!(seek.preview_target(), None);
+    }
+
+    #[test]
+    fn five_clicks_at_120ms_keep_accelerated_sum_and_issue_one_trailing_target() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        let mut last = seek
+            .seek_relative(1, 15, true, 600.0, 10.0, t0, 1)
+            .expect("first intent");
+        assert!(last.send);
+        assert_eq!(last.target, 25.0);
+        for click in 1..=4u64 {
+            let now = t0 + Duration::from_millis(120 * click);
+            let outcome = seek
+                .seek_relative(1, 15, true, 600.0, 10.0, now, 1)
+                .expect("repeat intent");
+            assert!(!outcome.send);
+            last = outcome;
+        }
+        assert_eq!(last.target, 220.0);
+        let at_last = t0 + Duration::from_millis(480);
+        assert!(matches!(
+            seek.close_burst(last.token, at_last + Duration::from_millis(40), 1),
+            QuietOutcome::Reschedule(_)
+        ));
+        assert_eq!(
+            seek.close_burst(last.token, at_last + Duration::from_millis(160), 1),
+            QuietOutcome::Issue(220.0)
+        );
+        assert_eq!(seek.preview_target(), Some(220.0));
+    }
+
+    #[test]
+    fn direction_change_resets_acceleration_but_keeps_preview_anchor() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        let a = seek
+            .seek_relative(1, 15, true, 600.0, 100.0, t0, 1)
+            .unwrap();
+        assert_eq!(a.target, 115.0);
+        let b = seek
+            .seek_relative(
+                -1,
+                15,
+                true,
+                600.0,
+                100.0,
+                t0 + Duration::from_millis(120),
+                1,
+            )
+            .unwrap();
+        assert_eq!(b.signed_delta, -15.0);
+        assert_eq!(b.target, 100.0);
+        assert_eq!(
+            seek.close_burst(b.token, t0 + Duration::from_millis(280), 1),
+            QuietOutcome::Issue(100.0)
+        );
+    }
+
+    #[test]
+    fn absolute_seek_cancels_pending_burst_and_clamps_to_duration() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        let first = seek.seek_relative(1, 15, true, 100.0, 10.0, t0, 1).unwrap();
+        let pending = seek
+            .seek_relative(1, 15, true, 100.0, 10.0, t0 + Duration::from_millis(120), 1)
+            .unwrap();
+        assert_eq!(pending.target, 55.0);
+        let target = seek.seek_absolute(250.0, 100.0, t0 + Duration::from_millis(400), 1);
+        assert_eq!(target, 100.0);
+        assert_eq!(seek.preview_target(), Some(100.0));
+        assert!(!seek.on_player_position(Some(100.0), false, t0 + Duration::from_millis(450), 1));
+        assert_eq!(seek.preview_target(), None);
+        // The timer of the original burst can no longer issue a trailing seek.
+        assert_eq!(
+            seek.close_burst(first.token, t0 + Duration::from_millis(900), 1),
+            QuietOutcome::Idle
+        );
+    }
+
+    #[test]
+    fn bounds_prevent_negative_and_beyond_end_targets() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        let left = seek
+            .seek_relative(-1, 15, false, 100.0, 5.0, t0, 1)
+            .unwrap();
+        assert_eq!(left.target, 0.0);
+        assert!(left.send);
+        let right = seek.seek_absolute(100.0, 100.0, t0 + Duration::from_millis(200), 1);
+        assert_eq!(right, 100.0);
+        let beyond = seek
+            .seek_relative(
+                1,
+                15,
+                false,
+                100.0,
+                100.0,
+                t0 + Duration::from_millis(400),
+                1,
+            )
+            .unwrap();
+        assert_eq!(beyond.target, 100.0);
+        assert!(!beyond.send);
+    }
+
+    #[test]
+    fn generation_change_drops_stale_burst_and_preview() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        let first = seek.seek_relative(1, 15, true, 600.0, 20.0, t0, 1).unwrap();
+        let pending = seek
+            .seek_relative(1, 15, true, 600.0, 20.0, t0 + Duration::from_millis(120), 1)
+            .unwrap();
+        assert_eq!(
+            seek.close_burst(pending.token, t0 + Duration::from_millis(400), 2),
+            QuietOutcome::Idle
+        );
+        assert_eq!(seek.preview_target(), None);
+        assert!(!seek.on_player_position(Some(50.0), false, t0 + Duration::from_millis(450), 2));
+        let next = seek
+            .seek_relative(
+                1,
+                15,
+                false,
+                600.0,
+                50.0,
+                t0 + Duration::from_millis(500),
+                2,
+            )
+            .unwrap();
+        assert_eq!(next.target, 65.0);
+        assert!(next.send);
+        assert_eq!(
+            seek.close_burst(first.token, t0 + Duration::from_millis(700), 2),
+            QuietOutcome::Idle
+        );
+    }
+
+    #[test]
+    fn pending_preview_is_not_overwritten_by_slow_player_position() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        let first = seek.seek_relative(1, 15, true, 600.0, 20.0, t0, 1).unwrap();
+        let second = seek
+            .seek_relative(1, 15, true, 600.0, 20.0, t0 + Duration::from_millis(120), 1)
+            .unwrap();
+        assert!(seek.on_player_position(Some(20.0), false, t0 + Duration::from_millis(200), 1));
+        assert_eq!(seek.preview_target(), Some(second.target));
+        assert_eq!(
+            seek.close_burst(first.token, t0 + Duration::from_millis(250), 1),
+            QuietOutcome::Idle
+        );
+        assert_eq!(
+            seek.close_burst(second.token, t0 + Duration::from_millis(280), 1),
+            QuietOutcome::Issue(second.target)
+        );
+    }
+}

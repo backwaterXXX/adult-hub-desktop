@@ -168,6 +168,7 @@ pub(super) fn report_player_state(
     stall_tracker: &mut StallTracker,
     seek_tracker: &mut SeekResumeTracker,
     dropouts: &mut DropoutTracker,
+    position_preview_active: bool,
 ) -> bool {
     if ui.get_player_media_loaded() {
         let cur_gen = player.load_generation();
@@ -380,7 +381,8 @@ pub(super) fn report_player_state(
         recovery.loaded_at = None;
     }
 
-    if let Some(position) = player.position()
+    if !position_preview_active
+        && let Some(position) = player.position()
         && (position - ui.get_position() as f64).abs() > 0.05
     {
         ui.set_position(position as f32);

@@ -359,6 +359,8 @@ fn make_poll_tick(
             }
         }
 
+        let seek_preview_active =
+            crate::handlers::controls::poll_pending_seek(&ui, player, &ctx_handle);
         let idle = report_player_state(
             &ui,
             player,
@@ -368,6 +370,7 @@ fn make_poll_tick(
             &mut stall_tracker,
             &mut seek_tracker,
             &mut dropouts,
+            seek_preview_active,
         );
 
         // Update pHash video matching status in player overlay
