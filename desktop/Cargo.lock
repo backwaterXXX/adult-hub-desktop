@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "adult-hub-desktop"
-version = "0.2.100"
+version = "0.2.101"
 dependencies = [
  "adult-hub-client",
  "adult-hub-player",
