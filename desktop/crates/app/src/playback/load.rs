@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use super::SeekCoordinator;
 use super::errors::show_error;
 use super::text::resolve_media_input;
 
@@ -64,10 +65,17 @@ pub fn stop_active_playback_for_navigation(
     session_ctrl: &PlaybackSessionController,
     current_item: &Arc<Mutex<Option<TvItem>>>,
     quality: Option<&crate::playback::PlaybackQualitySink>,
+    seek: Option<&Arc<Mutex<SeekCoordinator>>>,
 ) {
     session_ctrl.next_request_id();
-    let position = player
-        .and_then(Player::position)
+    let preview = seek.and_then(|state| {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preview_target()
+    });
+    let position = preview
+        .or_else(|| player.and_then(Player::position))
         .unwrap_or_else(|| ui.get_position() as f64)
         .max(0.0);
     let duration = player
@@ -94,6 +102,12 @@ pub fn stop_active_playback_for_navigation(
         }
     }
     session_ctrl.next_request_id();
+    if let Some(state) = seek {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel_pending();
+    }
     if let Some(player) = player {
         let _ = player.stop();
     }

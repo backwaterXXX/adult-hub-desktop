@@ -201,6 +201,7 @@ pub(super) fn install_screen_navigation_handlers(ui: &MainWindow, ctx: &AppConte
                     &session_ctrl,
                     &current_item,
                     Some(&ctx_switch.playback_quality_sink()),
+                    Some(&ctx_switch.playback.seek),
                 );
             }
             let target_screen = if screen == "player" && !ui.get_has_active_media() {
@@ -273,6 +274,7 @@ pub(super) fn install_screen_navigation_handlers(ui: &MainWindow, ctx: &AppConte
                     &session_ctrl,
                     &current_item,
                     Some(&ctx_nav.playback_quality_sink()),
+                    Some(&ctx_nav.playback.seek),
                 );
             }
             if let Some(dest) = ctx_nav.pop_nav_destination() {

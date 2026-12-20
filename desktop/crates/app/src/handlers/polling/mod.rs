@@ -396,7 +396,14 @@ fn make_poll_tick(
 
         // Periodic progress checkpoint and reporting every ~10 seconds (~100 ticks at 100ms)
         if tick % 100 == 0 && !idle {
-            let pos_ms = (player.position().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
+            let preview = ctx_handle
+                .playback
+                .seek
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .preview_target();
+            let pos_ms = (preview.unwrap_or_else(|| player.position().unwrap_or(0.0)) * 1000.0)
+                .max(0.0) as u64;
             let dur_ms = (player.duration().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
             rep.tick_periodic();
             if let Some(item) = cur_item
