@@ -64,7 +64,14 @@ fn start(
     ));
 
     // 1. Checkpoint outgoing video's progress BEFORE touching playback state
-    let pos = (player.position().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
+    let preview = ctx
+        .playback
+        .seek
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .preview_target();
+    let pos =
+        (preview.unwrap_or_else(|| player.position().unwrap_or(0.0)) * 1000.0).max(0.0) as u64;
     let dur = (player.duration().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
     let is_same_item = ctx
         .playback
@@ -91,6 +98,12 @@ fn start(
                 .report_api_progress(&prev.id, pos, dur, is_completed);
         }
     }
+
+    ctx.playback
+        .seek
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .cancel_pending();
 
     // Pause outgoing playback without stopping mpv pipeline or discarding buffer
     let _ = player.set_pause(true);

@@ -336,6 +336,7 @@ pub(super) fn handle_event(
                         session_ctrl,
                         current_item,
                         Some(&ctx.playback_quality_sink()),
+                        Some(&ctx.playback.seek),
                     );
                     ui.set_status("Video window closed".into());
                     ui.set_status_color(slint::Color::from_rgb_u8(158, 158, 158));

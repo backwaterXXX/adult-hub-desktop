@@ -15,6 +15,7 @@ use display::install_display_handlers;
 use downloads::install_download_handlers;
 use options::install_playback_option_handlers;
 use playback_controls::install_playback_transport_handlers;
+pub(crate) use playback_controls::poll_pending_seek;
 use sources::install_media_source_handlers;
 
 pub const ASPECTS: [(Option<&str>, &str); 4] = [

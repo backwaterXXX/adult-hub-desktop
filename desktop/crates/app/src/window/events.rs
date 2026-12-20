@@ -316,6 +316,7 @@ pub(crate) fn install_window_close_handler(
                     &session_ctrl,
                     &current_item,
                     Some(&app_context.playback_quality_sink()),
+                    Some(&app_context.playback.seek),
                 );
             }
             if let Some(player) = &player {

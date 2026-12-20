@@ -190,6 +190,8 @@ pub struct PlaybackState {
     pub autoplay_active: Arc<AtomicBool>,
     pub hwdec_active: Arc<AtomicBool>,
     pub player_paused_for_details: Arc<AtomicBool>,
+    /// Seek intents during the current player session (target preview + burst coalescing).
+    pub seek: Arc<Mutex<crate::playback::SeekCoordinator>>,
     /// Set when the playback quality of the current session has been reported,
     /// so one session produces at most one report.
     pub quality_reported: Arc<AtomicBool>,
@@ -207,6 +209,7 @@ impl Default for PlaybackState {
             autoplay_active: Arc::new(AtomicBool::new(false)),
             hwdec_active: Arc::new(AtomicBool::new(false)),
             player_paused_for_details: Arc::new(AtomicBool::new(false)),
+            seek: Arc::new(Mutex::new(crate::playback::SeekCoordinator::default())),
             quality_reported: Arc::new(AtomicBool::new(false)),
         }
     }

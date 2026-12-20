@@ -167,7 +167,7 @@ fn import_config_from_file(
 ) {
     let import_path = pick_config_file();
     let Some(json) = import_path.and_then(|p| std::fs::read_to_string(&p).ok()) else {
-        show_error(ui, "Nie wybrano pliku konfiguracji");
+        show_error(ui, "No configuration file selected");
         return;
     };
 
@@ -182,7 +182,7 @@ fn import_config_from_file(
             revalidate_imported_resolver_url(ui, local_store, credential_store, phash_coord);
             refresh_resolver_thumbnail_auth(local_store, credential_store);
         }
-        Err(err) => show_error(ui, format!("Odrzucono import konfiguracji: {err}")),
+        Err(err) => show_error(ui, format!("Configuration import rejected: {err}")),
     }
 }
 
@@ -271,7 +271,7 @@ fn revalidate_imported_resolver_url(
                 let _ = local_store.set_setting("resolver_base_url", "");
                 let _ = local_store.set_setting("resolver_url", "");
                 ui.set_resolver_url_input("".into());
-                show_error(ui, format!("Importowany adres serwera odrzucony: {error}"));
+                show_error(ui, format!("Imported server address rejected: {error}"));
             }
             _ => {}
         }

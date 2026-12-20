@@ -359,6 +359,8 @@ fn make_poll_tick(
             }
         }
 
+        let seek_preview_active =
+            crate::handlers::controls::poll_pending_seek(&ui, player, &ctx_handle);
         let idle = report_player_state(
             &ui,
             player,
@@ -368,6 +370,7 @@ fn make_poll_tick(
             &mut stall_tracker,
             &mut seek_tracker,
             &mut dropouts,
+            seek_preview_active,
         );
 
         // Update pHash video matching status in player overlay
@@ -393,7 +396,14 @@ fn make_poll_tick(
 
         // Periodic progress checkpoint and reporting every ~10 seconds (~100 ticks at 100ms)
         if tick % 100 == 0 && !idle {
-            let pos_ms = (player.position().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
+            let preview = ctx_handle
+                .playback
+                .seek
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .preview_target();
+            let pos_ms = (preview.unwrap_or_else(|| player.position().unwrap_or(0.0)) * 1000.0)
+                .max(0.0) as u64;
             let dur_ms = (player.duration().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
             rep.tick_periodic();
             if let Some(item) = cur_item

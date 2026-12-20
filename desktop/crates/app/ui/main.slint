@@ -1256,6 +1256,7 @@ component PlayerTimeline inherits Rectangle {
     clip: false;
 
     private property <bool> is-dragging: false;
+    private property <bool> skip-click-seek: false;
     private property <float> drag-val: 0;
     private property <float> hover-val: 0;
     private property <bool> is-hovered: touch.has-hover;
@@ -1344,16 +1345,22 @@ component PlayerTimeline inherits Rectangle {
             root.hover-val = Math.max(0.0, Math.min(root.maximum, (self.mouse-x / root.width) * root.maximum));
             if (event.kind == PointerEventKind.down) {
                 root.is-dragging = true;
+                root.skip-click-seek = false;
                 root.drag-val = root.hover-val;
                 root.dragging(true);
             } else if (event.kind == PointerEventKind.up) {
                 if (root.is-dragging) {
+                    // Commit the release position here; the synthesized clicked
+                    // event that follows must not apply the same seek a second time.
+                    root.drag-val = root.hover-val;
                     root.seek(root.drag-val);
                     root.is-dragging = false;
+                    root.skip-click-seek = true;
                     root.dragging(false);
                 }
             } else if (event.kind == PointerEventKind.cancel) {
                 root.is-dragging = false;
+                root.skip-click-seek = false;
                 root.dragging(false);
             }
         }
@@ -1369,8 +1376,11 @@ component PlayerTimeline inherits Rectangle {
         }
         clicked => {
             root.activity();
-            let click-val = Math.max(0.0, Math.min(root.maximum, (self.mouse-x / root.width) * root.maximum));
-            root.seek(click-val);
+            if (!root.skip-click-seek) {
+                let click-val = Math.max(0.0, Math.min(root.maximum, (self.mouse-x / root.width) * root.maximum));
+                root.seek(click-val);
+            }
+            root.skip-click-seek = false;
             root.is-dragging = false;
             root.dragging(false);
         }

@@ -2,21 +2,129 @@
 
 use crate::MainWindow;
 use crate::context::AppContext;
-use crate::playback::show_error;
+use crate::playback::{
+    QuietOutcome, SEEK_TRAILING_QUIET_MS, SeekCoordinator, format_time, show_error,
+};
+use adult_hub_player::Player;
 use slint::ComponentHandle;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use std::time::Instant;
 
-#[derive(Default)]
-struct SeekRepeatState {
-    direction: i32,
-    base_step_seconds: i32,
-    next_step_seconds: i32,
-    last_seek_at: Option<Instant>,
+fn lock_seek(state: &Arc<Mutex<SeekCoordinator>>) -> MutexGuard<'_, SeekCoordinator> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn current_position(player: &Player, ui: &MainWindow) -> f64 {
+    player
+        .position()
+        .filter(|value| value.is_finite())
+        .unwrap_or_else(|| ui.get_position() as f64)
+        .max(0.0)
+}
+
+fn current_duration(player: &Player, ui: &MainWindow) -> f64 {
+    player
+        .duration()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or_else(|| ui.get_duration() as f64)
+}
+
+fn show_seek_preview(ui: &MainWindow, target: f64) {
+    ui.set_position(target as f32);
+    ui.set_position_text(format_time(target).into());
+}
+
+fn commit_absolute_seek(
+    ui: &MainWindow,
+    player: &Player,
+    seek_state: &Arc<Mutex<SeekCoordinator>>,
+    target: f64,
+) -> bool {
+    if let Err(error) = player.seek_absolute(target) {
+        show_error(ui, error.to_string());
+        lock_seek(seek_state).cancel_pending();
+        return false;
+    }
+    true
+}
+
+fn schedule_quiet_timer(
+    weak: slint::Weak<MainWindow>,
+    player: Option<Arc<Player>>,
+    seek_state: Arc<Mutex<SeekCoordinator>>,
+    timer_slot: Rc<RefCell<Option<slint::Timer>>>,
+    token: u64,
+    delay: Duration,
+) {
+    let timer = slint::Timer::default();
+    let weak_next = weak.clone();
+    let player_next = player.clone();
+    let state_next = seek_state.clone();
+    let slot_next = timer_slot.clone();
+    timer.start(slint::TimerMode::SingleShot, delay, move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let Some(player) = player.as_ref() else {
+            return;
+        };
+        if !ui.get_has_active_media() || !ui.get_player_media_loaded() {
+            lock_seek(&seek_state).cancel_pending();
+            return;
+        }
+        let now = Instant::now();
+        let outcome = {
+            let mut state = lock_seek(&seek_state);
+            state.close_burst(token, now, player.load_generation())
+        };
+        match outcome {
+            QuietOutcome::Idle => {}
+            QuietOutcome::Issue(target) => {
+                if commit_absolute_seek(&ui, player, &seek_state, target) {
+                    if let Some(preview) = lock_seek(&seek_state).preview_target() {
+                        show_seek_preview(&ui, preview);
+                    }
+                }
+            }
+            QuietOutcome::Reschedule(remaining) => {
+                schedule_quiet_timer(
+                    weak_next.clone(),
+                    player_next.clone(),
+                    state_next.clone(),
+                    slot_next.clone(),
+                    token,
+                    remaining,
+                );
+            }
+        }
+    });
+    *timer_slot.borrow_mut() = Some(timer);
+}
+
+/// Polling hook: retires a seek preview once libmpv reaches the requested target.
+/// Returns true while polling must keep showing the preview instead of stale `time-pos`.
+pub(crate) fn poll_pending_seek(ui: &MainWindow, player: &Player, ctx: &AppContext) -> bool {
+    if !ui.get_has_active_media() || !ui.get_player_media_loaded() {
+        lock_seek(&ctx.playback.seek).cancel_pending();
+        return false;
+    }
+    let now = Instant::now();
+    let position = player.position();
+    let seeking = player.get_string("seeking").as_deref() == Some("yes");
+    let (preview_active, preview) = {
+        let mut state = lock_seek(&ctx.playback.seek);
+        let active = state.on_player_position(position, seeking, now, player.load_generation());
+        (active, state.preview_target())
+    };
+    if preview_active && let Some(target) = preview {
+        show_seek_preview(ui, target);
+    }
+    preview_active
 }
 
 fn compute_volume_state(vol: f32, muted: bool) -> (f32, bool) {
@@ -27,7 +135,7 @@ fn compute_volume_state(vol: f32, muted: bool) -> (f32, bool) {
 
 /// Records the position reached when the user pauses: the local checkpoint and
 /// one immediate progress report, both for the item that is playing.
-fn checkpoint_pause_position(ctx: &AppContext, player: &adult_hub_player::Player) {
+fn checkpoint_pause_position(ctx: &AppContext, player: &Player) {
     let Some(item) = ctx
         .playback
         .current_playing_item
@@ -37,7 +145,11 @@ fn checkpoint_pause_position(ctx: &AppContext, player: &adult_hub_player::Player
     else {
         return;
     };
-    let position_ms = (player.position().unwrap_or(0.0).max(0.0) * 1000.0) as u64;
+    let pending_preview = lock_seek(&ctx.playback.seek).preview_target();
+    let position_seconds = pending_preview
+        .unwrap_or_else(|| player.position().unwrap_or(0.0).max(0.0))
+        .max(0.0);
+    let position_ms = (position_seconds * 1000.0) as u64;
     let duration_ms = (player.duration().unwrap_or(0.0).max(0.0) * 1000.0) as u64;
     if duration_ms == 0 {
         return;
@@ -56,7 +168,8 @@ fn checkpoint_pause_position(ctx: &AppContext, player: &adult_hub_player::Player
 /// Play/pause, retry, seeking and volume.
 pub(super) fn install_playback_transport_handlers(ui: &MainWindow, ctx: &AppContext) {
     let player = ctx.player.clone();
-    let seek_repeat_state = Arc::new(Mutex::new(SeekRepeatState::default()));
+    let seek_state = ctx.playback.seek.clone();
+    let seek_timer_slot: Rc<RefCell<Option<slint::Timer>>> = Rc::new(RefCell::new(None));
     let seek_feedback_generation = Arc::new(AtomicU64::new(0));
 
     {
@@ -128,14 +241,26 @@ pub(super) fn install_playback_transport_handlers(ui: &MainWindow, ctx: &AppCont
     {
         let weak = ui.as_weak();
         let player = player.clone();
+        let seek_state = seek_state.clone();
+        let seek_timer_slot = seek_timer_slot.clone();
         ui.on_seek_to(move |seconds| {
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_player_media_loaded() {
                 return;
             }
-            let Some(player) = &player else { return };
-            if let Err(error) = player.seek_absolute(seconds as f64) {
-                show_error(&ui, error.to_string());
+            let Some(player) = player.as_ref() else {
+                return;
+            };
+            let now = Instant::now();
+            let duration = current_duration(player, &ui);
+            let target = {
+                let mut state = lock_seek(&seek_state);
+                state.seek_absolute(seconds as f64, duration, now, player.load_generation())
+            };
+            // A slider release commits one absolute target; an older burst timer is stale.
+            seek_timer_slot.borrow_mut().take();
+            if commit_absolute_seek(&ui, player, &seek_state, target) {
+                show_seek_preview(&ui, target);
             }
         });
     }
@@ -143,22 +268,54 @@ pub(super) fn install_playback_transport_handlers(ui: &MainWindow, ctx: &AppCont
     {
         let weak = ui.as_weak();
         let player = player.clone();
+        let seek_state = seek_state.clone();
+        let seek_timer_slot = seek_timer_slot.clone();
         ui.on_seek_relative(move |seconds| {
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_player_media_loaded() {
                 return;
             }
-            let Some(player) = &player else { return };
-            if let Err(error) = player.seek_relative(seconds as f64) {
-                show_error(&ui, error.to_string());
+            let Some(active_player) = player.as_ref() else {
+                return;
+            };
+            let now = Instant::now();
+            let duration = current_duration(active_player, &ui);
+            let position = current_position(active_player, &ui);
+            let outcome = {
+                let mut state = lock_seek(&seek_state);
+                state.seek_relative_fixed(
+                    seconds as f64,
+                    duration,
+                    position,
+                    now,
+                    active_player.load_generation(),
+                )
+            };
+            let Some(outcome) = outcome else { return };
+            if outcome.send
+                && !commit_absolute_seek(&ui, active_player, &seek_state, outcome.target)
+            {
+                return;
             }
+            if let Some(preview) = lock_seek(&seek_state).preview_target() {
+                show_seek_preview(&ui, preview);
+            }
+            schedule_quiet_timer(
+                weak.clone(),
+                player.clone(),
+                seek_state.clone(),
+                seek_timer_slot.clone(),
+                outcome.token,
+                Duration::from_millis(SEEK_TRAILING_QUIET_MS),
+            );
         });
     }
 
     {
         let weak = ui.as_weak();
         let player = player.clone();
-        let seek_repeat_state = seek_repeat_state.clone();
+        let seek_state = seek_state.clone();
+        let seek_timer_slot = seek_timer_slot.clone();
         let seek_feedback_generation = seek_feedback_generation.clone();
         ui.on_seek_with_acceleration(move |direction| {
             let Some(ui) = weak.upgrade() else { return };
@@ -167,36 +324,44 @@ pub(super) fn install_playback_transport_handlers(ui: &MainWindow, ctx: &AppCont
             {
                 return;
             }
-            let Some(player) = &player else { return };
+            let Some(active_player) = player.as_ref() else {
+                return;
+            };
             let base_step = ui.get_seek_step_sec().max(1);
             let now = Instant::now();
-            let step = {
-                let Ok(mut state) = seek_repeat_state.lock() else {
-                    return;
-                };
-                let is_repeat = state.direction == direction
-                    && state.base_step_seconds == base_step
-                    && state
-                        .last_seek_at
-                        .is_some_and(|last| now.duration_since(last) <= Duration::from_secs(1));
-                let step = if is_repeat {
-                    state.next_step_seconds.max(base_step)
-                } else {
-                    base_step
-                };
-                state.direction = direction;
-                state.base_step_seconds = base_step;
-                state.next_step_seconds = (step + base_step).min(60);
-                state.last_seek_at = Some(now);
-                step
+            let duration = current_duration(active_player, &ui);
+            let position = current_position(active_player, &ui);
+            let outcome = {
+                let mut state = lock_seek(&seek_state);
+                state.seek_relative(
+                    direction,
+                    base_step,
+                    true,
+                    duration,
+                    position,
+                    now,
+                    active_player.load_generation(),
+                )
             };
-            let delta_seconds = direction * step;
-            if let Err(error) = player.seek_relative(delta_seconds as f64) {
-                show_error(&ui, error.to_string());
+            let Some(outcome) = outcome else { return };
+            if outcome.send
+                && !commit_absolute_seek(&ui, active_player, &seek_state, outcome.target)
+            {
                 return;
             }
+            if let Some(preview) = lock_seek(&seek_state).preview_target() {
+                show_seek_preview(&ui, preview);
+            }
+            schedule_quiet_timer(
+                weak.clone(),
+                player.clone(),
+                seek_state.clone(),
+                seek_timer_slot.clone(),
+                outcome.token,
+                Duration::from_millis(SEEK_TRAILING_QUIET_MS),
+            );
 
-            let feedback = format!("{delta_seconds:+}s");
+            let feedback = format!("{:+.0}s", outcome.signed_delta);
             ui.set_seek_feedback(feedback.into());
             let feedback_id = seek_feedback_generation.fetch_add(1, Ordering::SeqCst) + 1;
             let feedback_generation = seek_feedback_generation.clone();
