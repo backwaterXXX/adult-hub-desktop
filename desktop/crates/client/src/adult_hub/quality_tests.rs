@@ -68,3 +68,22 @@ fn quality_report_without_any_measurement_is_not_worth_sending() {
     measured.first_frame_ms = Some(820);
     assert!(measured.has_measurement());
 }
+
+#[test]
+fn quality_report_serializes_stage4_diagnostics_only_when_present() {
+    let mut report = PlaybackQualityReport::new("session-stage4");
+    report.started = true;
+    report.client_platform = Some("desktop".to_string());
+    report.buffer_profile = Some("standard".to_string());
+    report.bitrate_bps = Some(4_500_000);
+    report.error_category = Some("network".to_string());
+    report.playback_duration_ms = Some(120_000);
+
+    let json = payload(&report);
+    assert_eq!(json["client_platform"], "desktop");
+    assert_eq!(json["buffer_profile"], "standard");
+    assert_eq!(json["bitrate_bps"], 4_500_000);
+    assert_eq!(json["error_category"], "network");
+    assert_eq!(json["playback_duration_ms"], 120_000);
+    assert!(json.get("video_id").is_none());
+}

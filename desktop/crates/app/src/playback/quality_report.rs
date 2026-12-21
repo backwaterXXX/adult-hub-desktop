@@ -24,6 +24,11 @@ pub(crate) struct QualitySample {
     pub seek_instant_count: Option<u32>,
     pub dropped_frames: Option<u64>,
     pub retry_count: Option<u32>,
+    pub client_platform: Option<String>,
+    pub playback_duration_ms: Option<u64>,
+    pub error_category: Option<String>,
+    pub buffer_profile: Option<String>,
+    pub bitrate_bps: Option<u64>,
 }
 
 impl QualitySample {
@@ -43,6 +48,16 @@ impl QualitySample {
     /// A counter the player does not track stays `None`: "no sample" must never
     /// look like "zero".
     pub(crate) fn from_stats(stats: &PlaybackStats) -> Self {
+        let total_bitrate = [stats.video_bitrate, stats.audio_bitrate]
+            .into_iter()
+            .flatten()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .sum::<f64>();
+        let bitrate_bps = if total_bitrate > 0.0 {
+            Some((total_bitrate.round() as u64).min(500_000_000))
+        } else {
+            None
+        };
         Self {
             started: stats.width.is_some_and(|width| width > 0),
             // The player reports no first-frame timestamp of its own.
@@ -60,6 +75,15 @@ impl QualitySample {
             seek_instant_count: None,
             dropped_frames: stats.dropped_frames,
             retry_count: None,
+            client_platform: Some("desktop".to_string()),
+            playback_duration_ms: None,
+            error_category: None,
+            buffer_profile: stats
+                .buffer_profile_name
+                .as_deref()
+                .map(|name| name.trim().chars().take(32).collect::<String>())
+                .filter(|name| !name.is_empty()),
+            bitrate_bps,
         }
     }
 
@@ -94,6 +118,11 @@ impl QualitySample {
             dropped_frames: self.dropped_frames,
             retry_count: self.retry_count,
             metrics_version,
+            client_platform: self.client_platform,
+            playback_duration_ms: self.playback_duration_ms,
+            error_category: self.error_category,
+            buffer_profile: self.buffer_profile,
+            bitrate_bps: self.bitrate_bps,
         }
     }
 }
@@ -202,7 +231,24 @@ mod tests {
             Some(0),
             "a measured zero is a measurement"
         );
+        assert_eq!(report.client_platform.as_deref(), Some("desktop"));
         assert_eq!(report.metrics_version, 1);
+    }
+
+    #[test]
+    fn stage4_desktop_sample_carries_buffer_profile_and_bitrate_only_when_measured() {
+        let mut stats = stats();
+        stats.width = Some(1920);
+        stats.buffer_profile_name = Some("Large (4K)".to_string());
+        stats.video_bitrate = Some(3_500_000.0);
+        stats.audio_bitrate = Some(192_000.0);
+
+        let report = QualitySample::from_stats(&stats).into_report("session-s4");
+        assert_eq!(report.client_platform.as_deref(), Some("desktop"));
+        assert_eq!(report.buffer_profile.as_deref(), Some("Large (4K)"));
+        assert_eq!(report.bitrate_bps, Some(3_692_000));
+        assert_eq!(report.playback_duration_ms, None);
+        assert_eq!(report.error_category, None);
     }
 
     #[test]
@@ -298,6 +344,7 @@ mod gate_tests {
             seek_instant_count: Some(2),
             dropped_frames: Some(0),
             retry_count: Some(1),
+            ..Default::default()
         };
         assert!(complete.clone().complete_for_v2());
         assert_eq!(sink(Some(2)).metrics_version(&complete), 2);

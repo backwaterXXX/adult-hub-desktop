@@ -39,6 +39,16 @@ pub struct PlaybackQualityReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_count: Option<u32>,
     pub metrics_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playback_duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitrate_bps: Option<u64>,
 }
 
 impl PlaybackQualityReport {
