@@ -167,8 +167,12 @@ impl PlaybackQualitySink {
 
 /// Session id for one playback: generated here, so it carries neither the
 /// account nor the video.
+///
+/// Must stay a bare UUID: the backend accepts `session_id` only as
+/// `[A-Fa-f0-9-]{16,64}`, so any alphabetic prefix made every report here a
+/// rejected 400 that the caller logged at `debug` and dropped.
 pub(crate) fn new_quality_session_id() -> String {
-    format!("desktop-{}", uuid::Uuid::new_v4())
+    uuid::Uuid::new_v4().to_string()
 }
 
 /// Reports the quality of the session that is ending, at most once: the sink's
@@ -282,9 +286,23 @@ mod tests {
     #[test]
     fn a_session_id_never_carries_a_title_or_a_token() {
         let id = new_quality_session_id();
-        assert!(id.starts_with("desktop-"));
-        assert_eq!(id.len(), "desktop-".len() + 36);
+        assert_eq!(id.len(), 36);
+        assert!(!id.contains("desktop"));
         assert!(!id.contains("telegram"));
+    }
+
+    /// A prefix here was invisible breakage: the backend accepts `session_id`
+    /// only as `[A-Fa-f0-9-]{16,64}` and drops the rest at `debug` level.
+    #[test]
+    fn a_session_id_survives_the_backend_character_set() {
+        for _ in 0..256 {
+            let id = new_quality_session_id();
+            assert_eq!(id.len(), 36, "{id} is outside 16..=64");
+            assert!(
+                id.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+                "{id} would be rejected by the backend"
+            );
+        }
     }
 }
 

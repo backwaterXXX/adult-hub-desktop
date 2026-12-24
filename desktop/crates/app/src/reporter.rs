@@ -1011,7 +1011,11 @@ mod transport_tests {
         assert!(reporter.flush_blocking(Duration::from_secs(2)));
         let sessions = transport.quality_sessions();
         assert_eq!(sessions.len(), 1, "{sessions:?}");
-        assert!(sessions[0].starts_with("desktop-"));
+        let sent = &sessions[0];
+        assert!(
+            sent.len() == 36 && sent.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+            "backend would reject session id {sent}"
+        );
     }
 
     #[test]
