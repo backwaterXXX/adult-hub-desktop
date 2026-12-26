@@ -2,7 +2,9 @@
 
 use super::super::discovery::DiscoveryAction;
 use super::super::items::{legacy_catalog_category, synthesize_item_from_id};
-use super::super::search_context::{active_search_context, refresh_recent_searches_for_context};
+use super::super::search_context::{
+    active_search_context, catalog_generation_is_current, refresh_recent_searches_for_context,
+};
 use super::super::state::{BrowsingHandlerState, CatalogPageState, CatalogSearchState};
 use super::super::view_cache::{
     catalog_view_key, clear_saved_view_queries, restore_catalog_view, save_catalog_view,
@@ -212,7 +214,14 @@ pub(super) fn make_category_filter_handler(
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
             let cat_label = request.category.clone();
-            let data = fetch_category_page(&ctx, &credential_store, &local_store, &request);
+            // A page that costs several calls abandons them as soon as a newer
+            // catalog request bumps the generation, instead of finishing work
+            // whose result `apply_category_page` is going to throw away.
+            let stale = {
+                let generation = catalog_generation.clone();
+                move || !catalog_generation_is_current(&generation, request_id)
+            };
+            let data = fetch_category_page(&ctx, &credential_store, &local_store, &request, &stale);
             slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
                     apply_category_page(

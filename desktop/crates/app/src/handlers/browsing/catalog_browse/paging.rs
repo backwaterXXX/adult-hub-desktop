@@ -126,6 +126,9 @@ pub(super) fn install_catalog_paging_handlers(ui: &MainWindow, deps: &CatalogBro
             let performer_photo_only = ui.get_performers_photo_only();
 
             std::thread::spawn(move || {
+                // A follow-up page abandons its remaining calls as soon as
+                // `request_id` stops being current.
+                let stale = || !catalog_generation_is_current(&catalog_generation, request_id);
                 let result = credential_store
                     .get()
                     .ok()
@@ -141,6 +144,7 @@ pub(super) fn install_catalog_paging_handlers(ui: &MainWindow, deps: &CatalogBro
                             requested_page.filters.clone(),
                             performer_photo_only,
                             requested_page.random_seed.as_deref(),
+                            &stale,
                         )
                         .map(|page| (page, session.server_url, session.access_token))
                     });

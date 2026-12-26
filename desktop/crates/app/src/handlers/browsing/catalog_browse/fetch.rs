@@ -92,6 +92,7 @@ pub(super) fn fetch_category_page(
     credential_store: &adult_hub_storage::CredentialStore,
     local_store: &LocalStore,
     request: &CategoryPageRequest,
+    stale: &dyn Fn() -> bool,
 ) -> CategoryPageData {
     let cat = request.category.as_str();
     let query = request.query.as_str();
@@ -141,6 +142,7 @@ pub(super) fn fetch_category_page(
                 // Opening the tab starts a fresh shuffle sequence; paging and
                 // returning from a film reuse the seed stored in the page state.
                 None,
+                stale,
             );
             if result
                 .as_ref()
@@ -161,6 +163,7 @@ pub(super) fn fetch_category_page(
                             request.filters.clone(),
                             performers_photo_only,
                             None,
+                            stale,
                         );
                     }
                     Err(error) => {
