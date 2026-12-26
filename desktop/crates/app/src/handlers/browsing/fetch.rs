@@ -163,6 +163,7 @@ fn get_adult_hub_catalog_page(
     start_index: usize,
     filters: CatalogFilters,
     random_seed: Option<&str>,
+    stale: &dyn Fn() -> bool,
 ) -> std::result::Result<CatalogPage, CatalogError> {
     let client = adult_hub_client::AdultHubClient::new(&session.server_url)
         .map_err(|e| CatalogError::Api(format!("Failed to initialize Adult Hub client: {e}")))?
@@ -306,7 +307,7 @@ fn get_adult_hub_catalog_page(
     }
 
     if category == "Random" {
-        return random_catalog_page(&client, &filters, start_index, random_seed);
+        return random_catalog_page(&client, &filters, start_index, random_seed, stale);
     }
 
     let sort_str = match filters.sort {
@@ -490,6 +491,7 @@ fn get_catalog_page(
     start_index: usize,
     filters: CatalogFilters,
     random_seed: Option<&str>,
+    stale: &dyn Fn() -> bool,
 ) -> std::result::Result<CatalogPage, CatalogError> {
     get_adult_hub_catalog_page(
         session,
@@ -499,6 +501,7 @@ fn get_catalog_page(
         start_index,
         filters,
         random_seed,
+        stale,
     )
 }
 
@@ -775,6 +778,7 @@ pub(super) fn get_catalog_page_with_empty_page_fetch(
     filters: CatalogFilters,
     performer_photo_only: bool,
     random_seed: Option<&str>,
+    stale: &dyn Fn() -> bool,
 ) -> std::result::Result<CatalogPage, CatalogError> {
     let mut page = get_catalog_page(
         session,
@@ -784,9 +788,13 @@ pub(super) fn get_catalog_page_with_empty_page_fetch(
         start_index,
         filters.clone(),
         random_seed,
+        stale,
     )?;
 
     for _ in 0..3 {
+        if stale() {
+            break;
+        }
         let visible = filter_catalog_items(page.items.clone(), local_store);
         let has_visible_items = if category == "Performers" {
             !filter_performer_results(
@@ -818,6 +826,7 @@ pub(super) fn get_catalog_page_with_empty_page_fetch(
             previous_start,
             filters.clone(),
             sequence_seed.as_deref(),
+            stale,
         )?;
         if next_page.next_start <= previous_start {
             page.has_more = false;
