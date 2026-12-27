@@ -719,7 +719,9 @@ mod transport_tests {
     /// until the test releases it.
     struct RecordingTransport {
         calls: Mutex<Vec<(String, u64, u64, bool)>>,
-        quality_calls: Mutex<Vec<String>>,
+        /// One quality write: the session it names plus the two timing numbers it
+        /// claims.
+        quality_calls: Mutex<Vec<(String, Option<u64>, Option<u64>)>>,
         fail: bool,
         gate: Option<Arc<Gate>>,
     }
@@ -752,7 +754,22 @@ mod transport_tests {
         }
 
         fn quality_sessions(&self) -> Vec<String> {
-            self.quality_calls.lock().unwrap().clone()
+            self.quality_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(session_id, ..)| session_id.clone())
+                .collect()
+        }
+
+        /// `first_frame_ms` and `playback_duration_ms` as they left the app.
+        fn quality_timings(&self) -> Vec<(Option<u64>, Option<u64>)> {
+            self.quality_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, first_frame_ms, watched_ms)| (*first_frame_ms, *watched_ms))
+                .collect()
         }
     }
 
@@ -763,10 +780,11 @@ mod transport_tests {
             _access_token: &str,
             report: &adult_hub_client::PlaybackQualityReport,
         ) -> Result<(), String> {
-            self.quality_calls
-                .lock()
-                .unwrap()
-                .push(report.session_id.clone());
+            self.quality_calls.lock().unwrap().push((
+                report.session_id.clone(),
+                report.first_frame_ms,
+                report.playback_duration_ms,
+            ));
             if self.fail {
                 return Err("server rejected the report".into());
             }
@@ -804,6 +822,37 @@ mod transport_tests {
         let reporter = PlaybackReporter::with_transport(transport.clone());
         reporter.set_auth(Some("http://hub.local".into()), Some("token-a".into()));
         reporter
+    }
+
+    /// A sink for one finished session: a fresh once-per-session guard plus the
+    /// timeline of the movie that played.
+    fn sink_for(
+        watch: Arc<Mutex<crate::playback::WatchTimeline>>,
+    ) -> crate::playback::PlaybackQualitySink {
+        crate::playback::PlaybackQualitySink::new(Arc::new(AtomicBool::new(false)), None, watch)
+    }
+
+    /// A session that played for 40 s, saw its first frame after 1,2 s, and whose
+    /// picture was on screen the whole time.
+    fn forty_second_timeline(now: Instant) -> Arc<Mutex<crate::playback::WatchTimeline>> {
+        use crate::playback::WatchInput;
+
+        let watch = Arc::new(Mutex::new(crate::playback::WatchTimeline::default()));
+        {
+            let mut timeline = watch.lock().unwrap();
+            timeline.begin_session(now);
+            for index in 1..=400 {
+                let at = now + Duration::from_millis(index * 100);
+                // The picture appears at 1,2 s and never leaves the screen again.
+                let input = WatchInput {
+                    media_loaded: true,
+                    presented: index >= 12,
+                    ..Default::default()
+                };
+                timeline.observe(at, input, Some(now));
+            }
+        }
+        watch
     }
 
     #[test]
@@ -987,10 +1036,7 @@ mod transport_tests {
     fn one_quality_report_per_session_reaches_the_server() {
         let transport = RecordingTransport::new(false);
         let reporter = reporter_with(&transport);
-        let sink = crate::playback::PlaybackQualitySink::new(
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            None,
-        );
+        let sink = sink_for(forty_second_timeline(Instant::now()));
 
         let stats = adult_hub_player::PlaybackStats {
             width: Some(1920),
@@ -1016,16 +1062,20 @@ mod transport_tests {
             sent.len() == 36 && sent.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
             "backend would reject session id {sent}"
         );
+        assert_eq!(
+            transport.quality_timings(),
+            vec![(Some(1_200), Some(38_800))],
+            "the session's own timing has to travel with its id"
+        );
     }
 
     #[test]
     fn an_empty_session_reports_nothing() {
         let transport = RecordingTransport::new(false);
         let reporter = reporter_with(&transport);
-        let sink = crate::playback::PlaybackQualitySink::new(
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            None,
-        );
+        let sink = sink_for(Arc::new(Mutex::new(
+            crate::playback::WatchTimeline::default(),
+        )));
 
         let stats = adult_hub_player::PlaybackStats::default();
         assert!(!crate::playback::report_session_quality(
@@ -1033,6 +1083,92 @@ mod transport_tests {
         ));
         assert!(reporter.flush_blocking(Duration::from_secs(2)));
         assert!(transport.quality_sessions().is_empty());
+    }
+
+    /// A movie that played for 40 s without a single stall is the session the
+    /// denominator is missing for: the player counters say nothing, the clock says
+    /// otherwise, and the clock is what `compute_stalls_per_hour` needs.
+    #[test]
+    fn measured_watch_time_is_a_report_even_when_the_player_counters_stay_quiet() {
+        let transport = RecordingTransport::new(false);
+        let reporter = reporter_with(&transport);
+        let sink = sink_for(forty_second_timeline(Instant::now()));
+
+        let stats = adult_hub_player::PlaybackStats::default();
+        assert!(crate::playback::report_session_quality(
+            &reporter, &stats, &sink
+        ));
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+        assert_eq!(
+            transport.quality_timings(),
+            vec![(Some(1_200), Some(38_800))],
+            "{:?}",
+            transport.quality_sessions()
+        );
+    }
+
+    /// A session that never got a picture on screen has no start latency. Zero
+    /// would be the lie the backend cannot tell apart from a fast start.
+    #[test]
+    fn a_session_that_never_showed_a_frame_reports_no_start_latency() {
+        let transport = RecordingTransport::new(false);
+        let reporter = reporter_with(&transport);
+        let now = Instant::now();
+        let watch = Arc::new(Mutex::new(crate::playback::WatchTimeline::default()));
+        {
+            let mut timeline = watch.lock().unwrap();
+            timeline.begin_session(now);
+            for index in 1..=50 {
+                timeline.observe(
+                    now + Duration::from_millis(index * 100),
+                    crate::playback::WatchInput::default(),
+                    Some(now),
+                );
+            }
+        }
+        let sink = sink_for(watch);
+
+        let stats = adult_hub_player::PlaybackStats {
+            width: Some(1_920),
+            ..Default::default()
+        };
+        assert!(crate::playback::report_session_quality(
+            &reporter, &stats, &sink
+        ));
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+        assert_eq!(transport.quality_timings(), vec![(None, Some(0))]);
+    }
+
+    /// The timeline is read, not taken: the guard, not the measurement, is what
+    /// makes a second end of the same session silent.
+    #[test]
+    fn two_ends_of_one_session_share_one_measurement() {
+        let transport = RecordingTransport::new(false);
+        let reporter = reporter_with(&transport);
+        let watch = forty_second_timeline(Instant::now());
+        let at_eof = sink_for(watch.clone());
+        let at_sign_out = sink_for(watch);
+
+        let stats = adult_hub_player::PlaybackStats {
+            width: Some(1_920),
+            stall_count: 2,
+            total_stalled_duration_secs: 1.5,
+            ..Default::default()
+        };
+        assert!(crate::playback::report_session_quality(
+            &reporter, &stats, &at_eof
+        ));
+        assert!(
+            !crate::playback::report_session_quality(&reporter, &stats, &at_sign_out),
+            "one session, one report"
+        );
+        assert!(reporter.flush_blocking(Duration::from_secs(2)));
+        assert_eq!(transport.quality_timings().len(), 1);
+        assert_eq!(
+            transport.quality_timings()[0],
+            (Some(1_200), Some(38_800)),
+            "and the single report carries the whole measurement"
+        );
     }
 
     #[test]

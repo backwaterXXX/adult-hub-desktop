@@ -195,6 +195,9 @@ pub struct PlaybackState {
     /// Set when the playback quality of the current session has been reported,
     /// so one session produces at most one report.
     pub quality_reported: Arc<AtomicBool>,
+    /// Wall time and first-frame latency of the current playback session, fed by
+    /// the poll tick and read when the session ends. Reset when a new film starts.
+    pub watch: Arc<Mutex<crate::playback::WatchTimeline>>,
 }
 
 impl Default for PlaybackState {
@@ -211,6 +214,7 @@ impl Default for PlaybackState {
             player_paused_for_details: Arc::new(AtomicBool::new(false)),
             seek: Arc::new(Mutex::new(crate::playback::SeekCoordinator::default())),
             quality_reported: Arc::new(AtomicBool::new(false)),
+            watch: Arc::new(Mutex::new(crate::playback::WatchTimeline::default())),
         }
     }
 }
@@ -279,6 +283,7 @@ impl AppContext {
         crate::playback::PlaybackQualitySink::new(
             self.playback.quality_reported.clone(),
             crate::quality_metrics::cached_quality_metrics(&self.quality_metrics, key.as_deref()),
+            self.playback.watch.clone(),
         )
     }
 

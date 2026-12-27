@@ -494,6 +494,16 @@ fn start(
                         &mut stream_headers,
                     );
                 }
+                // A different film is a different session: the watch clock starts
+                // empty so no seconds and no start latency of the outgoing movie
+                // are attributed to this one. A quality switch of the same film
+                // reloads without coming here, and keeps its measurement.
+                ctx_clone
+                    .playback
+                    .watch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .begin_session(std::time::Instant::now());
                 if let Err(e) = player.load_with_start(&path, &stream_headers, start_pos_opt) {
                     // mpv never accepted the file: drop the optimistic
                     // playback flags but keep the item so the error screen's

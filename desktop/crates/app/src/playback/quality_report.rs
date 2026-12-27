@@ -8,8 +8,10 @@
 use adult_hub_client::PlaybackQualityReport;
 use adult_hub_player::PlaybackStats;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
+use crate::playback::WatchTimeline;
 use crate::reporter::PlaybackReporter;
 
 /// Measurements of one playback session, before they become a payload.
@@ -60,7 +62,8 @@ impl QualitySample {
         };
         Self {
             started: stats.width.is_some_and(|width| width > 0),
-            // The player reports no first-frame timestamp of its own.
+            // The player has no clock for either: they come from the session's
+            // [`WatchTimeline`], which [`Self::apply_watch`] merges in.
             first_frame_ms: None,
             rebuffer_count: stats.stall_count,
             rebuffer_duration_ms: (stats.total_stalled_duration_secs.max(0.0) * 1000.0).round()
@@ -76,6 +79,7 @@ impl QualitySample {
             dropped_frames: stats.dropped_frames,
             retry_count: None,
             client_platform: Some("desktop".to_string()),
+            // Filled from the session timeline, like the start latency.
             playback_duration_ms: None,
             error_category: None,
             buffer_profile: stats
@@ -85,6 +89,16 @@ impl QualitySample {
                 .filter(|name| !name.is_empty()),
             bitrate_bps,
         }
+    }
+
+    /// Merges the two session-length numbers the player cannot measure.
+    ///
+    /// A timeline that never saw a tick keeps saying nothing: an unmeasured
+    /// duration is left out of the payload instead of arriving as a zero, which
+    /// the backend would read as "watched for no time at all".
+    pub(crate) fn apply_watch(&mut self, timeline: &WatchTimeline) {
+        self.first_frame_ms = timeline.first_frame_ms();
+        self.playback_duration_ms = timeline.watched_duration_ms();
     }
 
     /// The payload the client sends by default: the version it ships.
@@ -131,18 +145,25 @@ impl QualitySample {
 ///
 /// `reported` is the per-session guard; `server_metrics_version` is what the
 /// connected server announced for *this* account (`None`: nothing announced, or
-/// the cache belongs to another session).
+/// the cache belongs to another session); `watch` is the timeline of the movie
+/// that is playing now.
 #[derive(Clone)]
 pub(crate) struct PlaybackQualitySink {
     reported: Arc<AtomicBool>,
     server_metrics_version: Option<u32>,
+    watch: Arc<Mutex<WatchTimeline>>,
 }
 
 impl PlaybackQualitySink {
-    pub(crate) fn new(reported: Arc<AtomicBool>, server_metrics_version: Option<u32>) -> Self {
+    pub(crate) fn new(
+        reported: Arc<AtomicBool>,
+        server_metrics_version: Option<u32>,
+        watch: Arc<Mutex<WatchTimeline>>,
+    ) -> Self {
         Self {
             reported,
             server_metrics_version,
+            watch,
         }
     }
 
@@ -185,11 +206,18 @@ pub(crate) fn report_session_quality(
     stats: &PlaybackStats,
     sink: &PlaybackQualitySink,
 ) -> bool {
-    let sample = QualitySample::from_stats(stats);
+    let mut sample = QualitySample::from_stats(stats);
+    let watched = sink
+        .watch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sample.apply_watch(&watched);
+    drop(watched);
     if !sample.started
         && sample.rebuffer_count == 0
         && sample.dropped_frames.is_none()
         && sample.seek_resume_count == 0
+        && sample.playback_duration_ms.unwrap_or(0) == 0
     {
         // Nothing was measured at all: no request.
         return false;
@@ -207,6 +235,8 @@ pub(crate) fn report_session_quality(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playback::WatchInput;
+    use std::time::{Duration, Instant};
 
     fn stats() -> PlaybackStats {
         PlaybackStats::default()
@@ -304,6 +334,50 @@ mod tests {
             );
         }
     }
+
+    /// The two fields that were NULL in every desktop session are the two the
+    /// session timeline fills, and they survive the trip into the payload.
+    #[test]
+    fn the_session_timeline_supplies_start_latency_and_watch_time() {
+        let base = Instant::now();
+        let mut timeline = WatchTimeline::default();
+        timeline.begin_session(base);
+        for index in 1..=20 {
+            let input = WatchInput {
+                media_loaded: true,
+                presented: index >= 4,
+                ..Default::default()
+            };
+            timeline.observe(base + Duration::from_millis(index * 100), input, Some(base));
+        }
+
+        let mut stats = stats();
+        stats.width = Some(1_280);
+        let mut sample = QualitySample::from_stats(&stats);
+        assert_eq!(
+            sample.first_frame_ms, None,
+            "the player itself still has no clock for it"
+        );
+
+        sample.apply_watch(&timeline);
+        assert_eq!(sample.first_frame_ms, Some(400));
+        assert_eq!(sample.playback_duration_ms, Some(1_600));
+
+        let report = sample.into_report("session-watch");
+        assert_eq!(report.first_frame_ms, Some(400));
+        assert_eq!(report.playback_duration_ms, Some(1_600));
+    }
+
+    #[test]
+    fn a_timeline_that_saw_nothing_adds_nothing() {
+        let mut sample = QualitySample::from_stats(&stats());
+        sample.apply_watch(&WatchTimeline::default());
+        assert_eq!(sample.first_frame_ms, None);
+        assert_eq!(
+            sample.playback_duration_ms, None,
+            "an unobserved session is absent, not a zero-length one"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -323,7 +397,15 @@ mod gate_tests {
     }
 
     fn sink(server_metrics_version: Option<u32>) -> PlaybackQualitySink {
-        PlaybackQualitySink::new(Arc::new(AtomicBool::new(false)), server_metrics_version)
+        PlaybackQualitySink::new(
+            Arc::new(AtomicBool::new(false)),
+            server_metrics_version,
+            new_watch(),
+        )
+    }
+
+    fn new_watch() -> Arc<Mutex<WatchTimeline>> {
+        Arc::new(Mutex::new(WatchTimeline::default()))
     }
 
     #[test]
@@ -386,8 +468,9 @@ mod gate_tests {
     #[test]
     fn the_once_per_session_guard_lets_only_the_first_caller_through() {
         let reported = Arc::new(AtomicBool::new(false));
-        let first = PlaybackQualitySink::new(reported.clone(), Some(2));
-        let second = PlaybackQualitySink::new(reported, Some(2));
+        let watch = new_watch();
+        let first = PlaybackQualitySink::new(reported.clone(), Some(2), watch.clone());
+        let second = PlaybackQualitySink::new(reported, Some(2), watch);
         let sample = QualitySample::from_stats(&measured_stats());
 
         // The gate itself does not consume the right to report; sending does.

@@ -7,8 +7,9 @@ use super::recovery::{
 use super::{MAX_AUTOMATIC_RETRIES, classify_stall_cause};
 use crate::MainWindow;
 use crate::context::AppContext;
-use crate::playback::{format_time, show_error, show_playback_error, stats_text};
+use crate::playback::{WatchInput, format_time, show_error, show_playback_error, stats_text};
 use adult_hub_player::Player;
+use slint::winit_030::WinitWindowAccessor;
 use std::time::{Duration, Instant};
 
 /// The position to judge an EOF by: mpv releases `time-pos` as soon as the file
@@ -156,6 +157,53 @@ pub(super) struct PlaybackRecovery {
     pub(super) load_requested_at: Option<Instant>,
 }
 
+/// A window the user is not looking at: hidden, minimised, or behind another
+/// application.
+///
+/// The software renderer draws mpv into a window of its own, so focus on the Slint
+/// window says nothing about the picture there and only visibility is trusted.
+fn window_in_background(ui: &MainWindow) -> bool {
+    if !ui.window().is_visible() {
+        return true;
+    }
+    let software_renderer = ui.get_software_ui_renderer();
+    ui.window()
+        .with_winit_window(|window| {
+            window.is_minimized().unwrap_or(false) || (!software_renderer && !window.has_focus())
+        })
+        .unwrap_or(false)
+}
+
+/// What the watch-time clock may credit for this tick.
+///
+/// A frame only exists once mpv reports decoded dimensions for the current file,
+/// so an idle or still-opening player is "loaded but not presented": the wait for
+/// the picture is measured as start latency, never as watched time.
+fn watch_input(
+    ui: &MainWindow,
+    player: &Player,
+    idle: bool,
+    paused: bool,
+    buffering: bool,
+    seeking: bool,
+) -> WatchInput {
+    let media_loaded = ui.get_player_media_loaded();
+    let presented = media_loaded
+        && !idle
+        && player
+            .get_u32("dwidth")
+            .or_else(|| player.get_u32("width"))
+            .is_some_and(|width| width > 0);
+    WatchInput {
+        media_loaded,
+        presented,
+        paused,
+        buffering,
+        seeking,
+        in_background: window_in_background(ui),
+    }
+}
+
 /// One tick's worth of player state: buffer health and stall recovery, the
 /// position/duration/volume mirroring and the HUD. Returns the `idle-active`
 /// flag the rest of the tick needs.
@@ -170,6 +218,10 @@ pub(super) fn report_player_state(
     dropouts: &mut DropoutTracker,
     position_preview_active: bool,
 ) -> bool {
+    // Whether the buffer starved at any point in this tick; it only becomes known
+    // inside the media branch but the watch clock needs it outside.
+    let mut buffering = false;
+
     if ui.get_player_media_loaded() {
         let cur_gen = player.load_generation();
         if cur_gen != stall_tracker.active_generation {
@@ -181,6 +233,7 @@ pub(super) fn report_player_state(
         }
 
         let paused_for_cache = player.get_string("paused-for-cache").as_deref() == Some("yes");
+        buffering = paused_for_cache;
         let req_id = ctx_handle.session_ctrl.current_request_id();
 
         if paused_for_cache && !player.is_paused() {
@@ -340,6 +393,19 @@ pub(super) fn report_player_state(
     }
 
     poll_seek_resume(player, ui, seek_tracker);
+
+    // The session clock, fed once per tick: it credits the interval that just
+    // ended, so pausing, seeking, buffering and a window the user walked away
+    // from stop it without any of that time being subtracted afterwards.
+    let seeking = seek_in_flight || player.get_string("seeking").as_deref() == Some("yes");
+    let load = player.last_load_time();
+    let input = watch_input(ui, player, idle, paused, buffering, seeking);
+    ctx_handle
+        .playback
+        .watch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .observe(Instant::now(), input, load);
 
     if ui.get_is_switching_movie() && ui.get_player_media_loaded() && ui.get_software_ui_renderer()
     {

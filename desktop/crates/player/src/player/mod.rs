@@ -12,6 +12,7 @@
 //! produces an actionable error instead of a loader failure before `main`.
 
 mod buffer;
+mod buffer_advice;
 mod errors;
 mod events;
 mod handle;
@@ -22,6 +23,7 @@ mod stats;
 mod url;
 
 pub use buffer::BufferProfile;
+pub use buffer_advice::{BufferAdvice, EffectiveBuffer};
 pub use errors::{PlayerError, Result};
 pub use events::PlayerEvent;
 pub use handle::{Player, Track, TrackKind};
@@ -31,5 +33,7 @@ pub use url::{LoadRequest, parse_header, sanitize_media_url};
 
 pub const CLIENT_API_VERSION: u64 = 2 << 16;
 
+#[cfg(test)]
+mod buffer_sim;
 #[cfg(test)]
 mod tests;

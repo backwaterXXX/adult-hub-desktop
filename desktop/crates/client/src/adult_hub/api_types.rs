@@ -753,6 +753,10 @@ pub struct PlaybackCapabilities {
     pub pinned_representation_required: bool,
     #[serde(default)]
     pub supports_head_requests: bool,
+    /// Server buffer recommendation (`adaptive_buffering`). Kept as JSON so the
+    /// player crate owns the interpretation.
+    #[serde(default)]
+    pub adaptive_buffering: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

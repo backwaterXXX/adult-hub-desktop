@@ -325,6 +325,12 @@ pub(crate) fn install_window_close_handler(
             // The final progress checkpoint is queued on the checkpoint
             // worker; drain it before the event loop (and the process) exits.
             session_ctrl.flush_pending_checkpoints();
+            // The quality report of the movie that was playing was queued a moment
+            // ago on the reporter worker. A process that ends without the bounded
+            // wait sign-out uses loses the last session of every closed app.
+            if !reporter.flush_blocking(crate::reporter::FINAL_PROGRESS_TIMEOUT) {
+                log::warn!("Final playback report was not confirmed before closing");
+            }
             let _ = slint::quit_event_loop();
         }
         slint::CloseRequestResponse::HideWindow

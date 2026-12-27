@@ -8,13 +8,23 @@ use std::time::Instant;
 
 impl Player {
     pub fn set_buffer_profile(&self, profile: BufferProfile) -> Result<()> {
+        self.set_buffer_params(profile, &EffectiveBuffer::from_profile(profile))
+    }
+
+    /// Applies concrete buffer values, used when the server's advice narrows the
+    /// profile defaults. The profile itself stays the reported one.
+    pub fn set_buffer_params(
+        &self,
+        profile: BufferProfile,
+        params: &EffectiveBuffer,
+    ) -> Result<()> {
         self.set_property_string("cache", "yes")?;
         self.set_property_string("cache-pause", "yes")?;
-        self.set_property_string("cache-pause-wait", profile.cache_pause_wait())?;
-        self.set_property_string("demuxer-max-bytes", profile.demuxer_max_bytes())?;
-        self.set_property_string("demuxer-max-back-bytes", profile.demuxer_max_back_bytes())?;
-        self.set_property_string("demuxer-readahead-secs", profile.demuxer_readahead_secs())?;
-        self.set_property_string("cache-secs", profile.cache_secs())?;
+        self.set_property_string("cache-pause-wait", &params.cache_pause_wait)?;
+        self.set_property_string("demuxer-max-bytes", &params.demuxer_max_bytes)?;
+        self.set_property_string("demuxer-max-back-bytes", &params.demuxer_max_back_bytes)?;
+        self.set_property_string("demuxer-readahead-secs", &params.demuxer_readahead_secs)?;
+        self.set_property_string("cache-secs", &params.cache_secs)?;
         *self
             .active_profile
             .lock()
