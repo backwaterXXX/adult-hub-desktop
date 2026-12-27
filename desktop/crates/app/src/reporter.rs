@@ -715,13 +715,17 @@ mod transport_tests {
         }
     }
 
+    /// One quality write: the session it names plus the two timing numbers it
+    /// claims.
+    type QualityWrite = (String, Option<u64>, Option<u64>);
+    /// The same two numbers without the session id, for the assertions.
+    type QualityTimings = Vec<(Option<u64>, Option<u64>)>;
+
     /// Transport double: records every write, can fail, and can hold a write
     /// until the test releases it.
     struct RecordingTransport {
         calls: Mutex<Vec<(String, u64, u64, bool)>>,
-        /// One quality write: the session it names plus the two timing numbers it
-        /// claims.
-        quality_calls: Mutex<Vec<(String, Option<u64>, Option<u64>)>>,
+        quality_calls: Mutex<Vec<QualityWrite>>,
         fail: bool,
         gate: Option<Arc<Gate>>,
     }
@@ -763,7 +767,7 @@ mod transport_tests {
         }
 
         /// `first_frame_ms` and `playback_duration_ms` as they left the app.
-        fn quality_timings(&self) -> Vec<(Option<u64>, Option<u64>)> {
+        fn quality_timings(&self) -> QualityTimings {
             self.quality_calls
                 .lock()
                 .unwrap()
