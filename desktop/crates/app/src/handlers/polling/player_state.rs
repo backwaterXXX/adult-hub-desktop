@@ -9,6 +9,7 @@ use crate::MainWindow;
 use crate::context::AppContext;
 use crate::playback::{WatchInput, format_time, show_error, show_playback_error, stats_text};
 use adult_hub_player::Player;
+use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
 use std::time::{Duration, Instant};
 

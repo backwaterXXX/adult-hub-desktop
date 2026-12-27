@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn a_session_that_was_never_observed_claims_no_duration() {
-        let mut timeline = WatchTimeline::default();
+        let timeline = WatchTimeline::default();
         assert_eq!(timeline.watched_duration_ms(), None);
         assert_eq!(timeline.first_frame_ms(), None);
     }
