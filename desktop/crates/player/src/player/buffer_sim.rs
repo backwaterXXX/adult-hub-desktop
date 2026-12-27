@@ -216,9 +216,11 @@ fn run(policy: Policy, scenario: &Scenario) -> Outcome {
         sim.pump(&bounds, rate);
         sim.consume(&policy, &bounds);
         if next < actions.len() && actions[next].0 <= sim.t {
-            let Action::Jump(target) = actions[next].1;
+            let action = actions[next].1;
             next += 1;
-            sim.apply_jump(&policy, &bounds, target);
+            match action {
+                Action::Jump(target) => sim.apply_jump(&policy, &bounds, target),
+            }
         }
         sim.peak_bytes = sim.peak_bytes.max((sim.ahead + sim.queued) * bounds.bps);
         sim.t += TICK;
