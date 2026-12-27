@@ -1143,15 +1143,14 @@ mod transport_tests {
         assert_eq!(transport.quality_timings(), vec![(None, Some(0))]);
     }
 
-    /// The timeline is read, not taken: the guard, not the measurement, is what
-    /// makes a second end of the same session silent.
+    /// A sink is cloned, not rebuilt, at every end of a session, so the second end
+    /// is silenced by the shared guard while the measurement stays readable.
     #[test]
     fn two_ends_of_one_session_share_one_measurement() {
         let transport = RecordingTransport::new(false);
         let reporter = reporter_with(&transport);
-        let watch = forty_second_timeline(Instant::now());
-        let at_eof = sink_for(watch.clone());
-        let at_sign_out = sink_for(watch);
+        let at_eof = sink_for(forty_second_timeline(Instant::now()));
+        let at_sign_out = at_eof.clone();
 
         let stats = adult_hub_player::PlaybackStats {
             width: Some(1_920),
