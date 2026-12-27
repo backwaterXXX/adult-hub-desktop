@@ -3,6 +3,7 @@
 //! The `pub use` block below is the module's API: the rest of the crate keeps importing
 //! every item through `crate::playback::…`.
 
+mod buffer_ceiling;
 mod descriptor;
 mod dialogs;
 mod end_screen;
@@ -16,6 +17,7 @@ mod start_resume;
 mod state;
 mod text;
 mod texture;
+mod watch_time;
 
 pub use descriptor::resolve_adult_hub_stream_target;
 pub(crate) use descriptor::{remap_stale_catalog_item, resolve_playback_descriptor};
@@ -32,3 +34,4 @@ pub(crate) use start_resume::start_handoff;
 pub use start_resume::start_item_playback_with_resume_ctx;
 pub use text::format_time;
 pub use texture::{stats_text, update_texture_size};
+pub(crate) use watch_time::{WatchInput, WatchTimeline};

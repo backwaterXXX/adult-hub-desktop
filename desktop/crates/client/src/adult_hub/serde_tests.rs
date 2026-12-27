@@ -192,6 +192,34 @@ fn test_deserializes_playback_capabilities() {
     assert!(caps.pinned_representation_required);
     assert!(caps.supports_head_requests);
     assert_eq!(caps.seek_alignment_bytes, Some(1048576));
+    // A server that announces no recommendation stays absent, not zeroed.
+    assert_eq!(caps.adaptive_buffering, None);
+}
+
+/// The advice object has to survive the DTO: it used to be dropped on
+/// deserialization, which is why no client could act on it.
+#[test]
+fn test_deserializes_playback_capabilities_buffer_advice() {
+    let raw = r#"{
+            "streaming_protocols": ["http_range_rfc7233"],
+            "supported_containers": ["video/mp4"],
+            "pinned_representation_required": false,
+            "supports_head_requests": true,
+            "adaptive_buffering": {
+                "recommended_profile": "low_memory",
+                "max_buffer_ms": 15000,
+                "rebuffer_ms": 2500,
+                "reason": "memory_pressure"
+            }
+        }"#;
+
+    let caps: PlaybackCapabilities = serde_json::from_str(raw).expect("parse capabilities");
+    let advice = caps
+        .adaptive_buffering
+        .expect("the advice object reaches the player crate");
+    assert_eq!(advice["max_buffer_ms"].as_u64(), Some(15_000));
+    assert_eq!(advice["rebuffer_ms"].as_u64(), Some(2_500));
+    assert_eq!(advice["reason"].as_str(), Some("memory_pressure"));
 }
 
 #[test]

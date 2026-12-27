@@ -12,6 +12,7 @@ use adult_hub_storage::LocalStore;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use super::buffer_ceiling::apply_adaptive_buffer_ceiling;
 use super::descriptor::{
     resolve_adult_hub_stream_target, resolve_playback_descriptor, route_playback_headers,
 };
@@ -146,6 +147,15 @@ pub fn start_item_playback_with_resume(
                 return;
             }
         };
+        // Server buffer advice is applied from the cache; a stale cache only
+        // schedules a background refresh, so the start path never waits on it.
+        let average_bitrate_bps = descriptor
+            .file_size_bytes
+            .zip(descriptor.duration_seconds)
+            .filter(|(_, seconds)| *seconds > 0.0)
+            .map(|(bytes, seconds)| bytes as f64 * 8.0 / seconds);
+        apply_adaptive_buffer_ceiling(player, &client, average_bitrate_bps);
+
         match resolve_adult_hub_stream_target(&client, &descriptor, None) {
             Ok(res) => res,
             Err(err) => {
