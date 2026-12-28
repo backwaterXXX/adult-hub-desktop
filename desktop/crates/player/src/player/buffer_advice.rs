@@ -135,7 +135,7 @@ impl BufferAdvice {
             .clamp(MIN_PAUSE_WAIT_SECS, MAX_PAUSE_WAIT_SECS);
 
         let max_bytes = parse_mpv_bytes(&base.demuxer_max_bytes).unwrap_or(0);
-        let max_bytes = match (self.max_buffer_ms, bitrate_bps) {
+        let capped = match (self.max_buffer_ms, bitrate_bps) {
             (Some(window_ms), Some(bitrate)) if window_ms > 0.0 && bitrate > 0.0 => {
                 let ceiling = bitrate / 8.0 * (window_ms / 1000.0);
                 let floor = bitrate / 8.0 * pause_wait;
@@ -145,7 +145,14 @@ impl BufferAdvice {
         };
 
         EffectiveBuffer {
-            demuxer_max_bytes: max_bytes.to_string(),
+            // Re-serialising an untouched profile would turn "160M" into
+            // "160000000" - a different number to mpv and a silent 4.63 % shrink -
+            // and would make every caller's "nothing changed" comparison false.
+            demuxer_max_bytes: if capped == max_bytes {
+                base.demuxer_max_bytes.clone()
+            } else {
+                capped.to_string()
+            },
             demuxer_max_back_bytes: base.demuxer_max_back_bytes.clone(),
             demuxer_readahead_secs: base.demuxer_readahead_secs.clone(),
             cache_secs: wider_cache_secs(&base.cache_secs, readahead),
@@ -240,10 +247,68 @@ mod tests {
     fn without_a_bitrate_nothing_is_capped() {
         let advice = memory_pressure();
         let effective = advice.effective(BufferProfile::Large, None);
-        assert_eq!(effective.demuxer_max_bytes, "384000000");
+        // No byte count can be derived without a bitrate, so the profile string is
+        // handed to mpv verbatim rather than re-serialised as a smaller number.
+        assert_eq!(effective.demuxer_max_bytes, "384M");
         // Untouched fields keep the profile string verbatim.
         assert_eq!(effective.demuxer_max_back_bytes, "96M");
         assert_eq!(effective.demuxer_readahead_secs, "90");
+    }
+
+    #[test]
+    fn an_inert_advice_is_exactly_the_profile() {
+        // `buffer_ceiling` skips the live rewrite by comparing against the profile,
+        // so a wide window must produce the profile's own values for every profile -
+        // including the byte field, whose decimal form would never compare equal.
+        let advice = BufferAdvice::from_json(Some(&json!({
+            "max_buffer_ms": 3_600_000.0,
+            "rebuffer_ms": 60_000.0,
+            "reason": "default"
+        })))
+        .expect("advice");
+        for profile in BufferProfile::ALL {
+            for bitrate in [None, Some(6_000_000.0)] {
+                assert_eq!(
+                    advice.effective(profile, bitrate),
+                    EffectiveBuffer::from_profile(profile),
+                    "{} must be untouched by a surplus window",
+                    profile.id()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_surplus_window_leaves_the_byte_budget_alone() {
+        // 400 s of a 6 Mbps stream is 300 MB, far above Standard's 160 M, so the
+        // profile wins and stays written as "160M" (167_772_164 B to mpv), not as a
+        // re-serialised 160_000_000.
+        let advice =
+            BufferAdvice::from_json(Some(&json!({"max_buffer_ms": 400_000.0}))).expect("advice");
+        let effective = advice.effective(BufferProfile::Standard, Some(6_000_000.0));
+        assert_eq!(effective.demuxer_max_bytes, "160M");
+    }
+
+    #[test]
+    fn cache_secs_cannot_be_outranked_by_a_fractional_readahead() {
+        // `wider_cache_secs` compares numbers, but it then rounds to one decimal, so
+        // a readahead with a fraction can still land above the window it promises to
+        // hold. Recorded here because the shipped profiles never emit fractions.
+        assert_eq!(wider_cache_secs("45", 44.9), "45");
+        assert_eq!(wider_cache_secs("45", 45.0), "45");
+        assert_eq!(wider_cache_secs("45", 45.1), "45.1");
+        assert_eq!(wider_cache_secs("45", 450.4), "450.4");
+    }
+
+    #[test]
+    fn a_profile_string_that_is_not_a_number_still_yields_a_window() {
+        // `cache-secs` arrives from the profile table, so it is parseable today; the
+        // fallback keeps the retention window above the readahead if that ever changes.
+        assert_eq!(wider_cache_secs("not-a-number", 45.0), "45");
+        assert_eq!(wider_cache_secs("NaN", 45.0), "45");
+        assert_eq!(wider_cache_secs("inf", 45.0), "45");
+        assert_eq!(wider_cache_secs("-1", 45.0), "45");
+        assert_eq!(wider_cache_secs("0", 45.0), "45");
     }
 
     #[test]

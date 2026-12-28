@@ -229,6 +229,10 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
                         return;
                     }
 
+                    // The ceiling installed for the previous rendition is priced at its
+                    // bitrate; the new source must not start under it.
+                    super::buffer_ceiling::retire_applied_ceiling(&player_clone);
+
                     let _ = player_clone.set_speed(current_speed);
                     let _ = player_clone.set_volume(current_volume);
                     let _ = player_clone.set_muted(was_muted);
