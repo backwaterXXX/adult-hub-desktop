@@ -59,7 +59,7 @@ pub(crate) enum WorkerStep {
 ///
 /// Claiming the slot under the same lock that stores the request is what keeps a
 /// switch from being recorded after the worker looked at it and before it quit.
-pub(crate) fn register_refresh(guard: &mut CachedAdvice, seq: u64, item_id: String) -> bool {
+fn register_refresh(guard: &mut CachedAdvice, seq: u64, item_id: String) -> bool {
     guard.wanted = Some((seq, item_id));
     if guard.worker {
         return false;
@@ -84,7 +84,7 @@ pub(crate) enum AdviceAnswer {
 /// received for the outgoing film describes neither the incoming one nor the memory
 /// the player has now. Such an answer is dropped, and the worker is sent back for the
 /// film the cache waits for - so a switch loses a round trip, never the refresh.
-pub(crate) fn deliver_advice(
+fn deliver_advice(
     guard: &mut CachedAdvice,
     seq: u64,
     item_id: &str,
