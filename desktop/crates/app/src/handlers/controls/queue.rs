@@ -75,13 +75,23 @@ pub fn trigger_movie_switch(ui: &MainWindow, ctx: &AppContext, is_random: bool) 
     // 1. Invalidate previous in-flight requests immediately
     let request_id = ctx.session_ctrl.next_request_id();
 
-    // 2. Checkpoint outgoing item's progress BEFORE touching playback state
-    let pos = ctx
-        .player
-        .as_ref()
-        .and_then(|p| p.position())
-        .unwrap_or(0.0)
-        .max(0.0);
+    // 2. Checkpoint outgoing item's progress BEFORE touching playback state.
+    //    A seek the viewer has not finished landing has no `time-pos` for its
+    //    target yet, so the requested target is where they got to; without one,
+    //    mpv's reading answers for the film on screen only while a file is loaded.
+    let preview = ctx
+        .playback
+        .seek
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .preview_target();
+    let pos = crate::playback::creditable_position(
+        ui.get_player_media_loaded(),
+        preview,
+        ctx.player.as_ref().and_then(|p| p.position()),
+    )
+    .unwrap_or(0.0)
+    .max(0.0);
     let dur = ctx
         .player
         .as_ref()
@@ -103,6 +113,14 @@ pub fn trigger_movie_switch(ui: &MainWindow, ctx: &AppContext, is_random: bool) 
                 .checkpoint_progress(prev, pos_ms, dur_ms, false);
         }
     }
+
+    // The outgoing film's seek target must not outlive it: it would otherwise be
+    // read back as the incoming item's position by the next checkpoint.
+    ctx.playback
+        .seek
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .cancel_pending();
 
     // 3. Pause active audio/video without stopping mpv pipeline or discarding buffer in background
     if let Some(player) = &ctx.player {

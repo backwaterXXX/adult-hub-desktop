@@ -402,17 +402,25 @@ fn make_poll_tick(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .preview_target();
-            let pos_ms = (preview.unwrap_or_else(|| player.position().unwrap_or(0.0)) * 1000.0)
-                .max(0.0) as u64;
-            let dur_ms = (player.duration().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
             rep.tick_periodic();
-            if let Some(item) = cur_item
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-            {
-                sctrl.checkpoint_progress(item, pos_ms, dur_ms, false);
-                rep.report_api_progress(&item.id, pos_ms, dur_ms, false);
+            // While the incoming film is still resolving, mpv plays the outgoing one, so
+            // its `time-pos` is not this item's position. Saving it would move the wrong
+            // film's clock onto the title the viewer has only just started.
+            if let Some(position) = crate::playback::creditable_position(
+                ui.get_player_media_loaded(),
+                preview,
+                player.position(),
+            ) {
+                let pos_ms = (position.max(0.0) * 1000.0) as u64;
+                let dur_ms = (player.duration().unwrap_or(0.0).max(0.0) * 1000.0) as u64;
+                if let Some(item) = cur_item
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                {
+                    sctrl.checkpoint_progress(item, pos_ms, dur_ms, false);
+                    rep.report_api_progress(&item.id, pos_ms, dur_ms, false);
+                }
             }
         }
     }

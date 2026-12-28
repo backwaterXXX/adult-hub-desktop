@@ -9,10 +9,13 @@
 //! A ceiling that outlives the situation it was measured in is a defect, so the cached
 //! copy carries two guards: the film it was received for and its age. Either can retire
 //! it, and retiring one that is still written into mpv restores the profile defaults.
+//! The same binding cancels a refresh that is still on the wire when the viewer moves on:
+//! its answer describes a film nobody is watching, and the film being watched is the one
+//! the worker asks about next.
 
 use adult_hub_client::AdultHubClient;
 use adult_hub_player::{BufferAdvice, BufferProfile, EffectiveBuffer, Player};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -30,13 +33,90 @@ struct CachedAdvice {
     /// Whether the player currently holds advice-derived values instead of the
     /// profile's own.
     applied: bool,
+    /// The request the cache is still waiting for, as `(sequence, film)`.
+    wanted: Option<(u64, String)>,
+    /// Whether one worker owns the single `capabilities` slot.
+    worker: bool,
 }
 
 static CACHE: OnceLock<Mutex<CachedAdvice>> = OnceLock::new();
-static REFRESH_RUNNING: AtomicBool = AtomicBool::new(false);
+static REFRESH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn cache() -> &'static Mutex<CachedAdvice> {
-    CACHE.get_or_init(|| Mutex::new(CachedAdvice::default()))
+    CACHE.get_or_init(|| Mutex::new(CachedAdvice::default()));
+}
+
+/// What the worker does after an answer reaches the cache.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkerStep {
+    /// Nothing newer is waiting: the worker may exit and release its slot.
+    Done,
+    /// A later film superseded this request; ask again for the one being waited for.
+    Refetch,
+}
+
+/// Records a request and reports whether the caller has to start the worker.
+///
+/// Claiming the slot under the same lock that stores the request is what keeps a
+/// switch from being recorded after the worker looked at it and before it quit.
+pub(crate) fn register_refresh(guard: &mut CachedAdvice, seq: u64, item_id: String) -> bool {
+    guard.wanted = Some((seq, item_id));
+    if guard.worker {
+        return false;
+    }
+    guard.worker = true;
+    true
+}
+
+/// What a `capabilities` round trip brought back.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AdviceAnswer {
+    /// The backend answered. `None` inside it means it declares no advice at all,
+    /// which retires the remembered ceiling instead of confirming it.
+    Received(Option<BufferAdvice>),
+    /// The request did not get through: nothing was learned about this film.
+    Unreachable,
+}
+
+/// Writes an arriving answer, if it is the answer anybody still waits for.
+///
+/// The viewer can change the film while the request is on the wire, and an advice
+/// received for the outgoing film describes neither the incoming one nor the memory
+/// the player has now. Such an answer is dropped, and the worker is sent back for the
+/// film the cache waits for - so a switch loses a round trip, never the refresh.
+pub(crate) fn deliver_advice(
+    guard: &mut CachedAdvice,
+    seq: u64,
+    item_id: &str,
+    answer: AdviceAnswer,
+) -> WorkerStep {
+    match &guard.wanted {
+        // Somebody changed the film while this request was in flight.
+        Some((wanted, _)) if *wanted != seq => return WorkerStep::Refetch,
+        // Already published, or nothing waits for it any more.
+        None => {
+            guard.worker = false;
+            return WorkerStep::Done;
+        }
+        Some(_) => {}
+    }
+    guard.wanted = None;
+    // Releasing the slot below the same lock: a request arriving now either sees the
+    // worker still holding it or claims it and spawns a worker of its own.
+    guard.worker = false;
+    match answer {
+        // Nothing was learned, so nothing is rewritten: a remembered ceiling stays
+        // usable only until its TTL, which is what retires it if the server is gone.
+        AdviceAnswer::Unreachable => {}
+        // A backend that declares nothing clears the cached advice, so the next start
+        // runs on the profile instead of on a remembered ceiling.
+        AdviceAnswer::Received(advice) => {
+            guard.advice = advice;
+            guard.bound_to = Some(item_id.to_string());
+            guard.fetched_at = Some(Instant::now());
+        }
+    }
+    WorkerStep::Done
 }
 
 /// What the cache knows about the advice, as of one playback start.
@@ -215,35 +295,60 @@ pub(crate) fn retire_applied_ceiling(player: &Player) {
 }
 
 fn schedule_refresh(client: AdultHubClient, item_id: String) {
-    if REFRESH_RUNNING.swap(true, Ordering::AcqRel) {
+    let seq = REFRESH_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let start_worker = {
+        let Ok(mut guard) = cache().lock() else {
+            return;
+        };
+        register_refresh(&mut guard, seq, item_id)
+    };
+    if !start_worker {
         return;
     }
     let spawned = std::thread::Builder::new()
         .name("buffer-advice".to_string())
-        .spawn(move || {
-            let outcome = match client.get_playback_capabilities() {
-                Ok(capabilities) => Some(BufferAdvice::from_json(
-                    capabilities.adaptive_buffering.as_ref(),
-                )),
-                Err(error) => {
-                    crate::diagnostics::GLOBAL_LOG
-                        .d("Player", &format!("Buffer advice unavailable: {error}"));
-                    None
-                }
-            };
-            if let Some(outcome) = outcome {
-                if let Ok(mut guard) = cache().lock() {
-                    // A backend that declares nothing clears the cached advice, so the
-                    // next start runs on the profile instead of a remembered ceiling.
-                    guard.advice = outcome;
-                    guard.bound_to = Some(item_id);
-                    guard.fetched_at = Some(Instant::now());
-                }
-            }
-            REFRESH_RUNNING.store(false, Ordering::Release);
-        });
+        .spawn(move || run_refresh_worker(client));
     if spawned.is_err() {
-        REFRESH_RUNNING.store(false, Ordering::Release);
+        release_worker_slot();
+    }
+}
+
+/// Answers the newest request the cache holds, and keeps answering while the viewer
+/// keeps switching films, so that the last film watched is the one described.
+fn run_refresh_worker(client: AdultHubClient) {
+    loop {
+        let pending = {
+            let Ok(guard) = cache().lock() else {
+                return;
+            };
+            guard.wanted.clone()
+        };
+        let Some((seq, item_id)) = pending else {
+            return;
+        };
+        let answer = match client.get_playback_capabilities() {
+            Ok(capabilities) => AdviceAnswer::Received(BufferAdvice::from_json(
+                capabilities.adaptive_buffering.as_ref(),
+            )),
+            Err(error) => {
+                crate::diagnostics::GLOBAL_LOG
+                    .d("Player", &format!("Buffer advice unavailable: {error}"));
+                AdviceAnswer::Unreachable
+            }
+        };
+        let step = match cache().lock() {
+            Ok(mut guard) => deliver_advice(&mut guard, seq, &item_id, answer),
+            Err(_) => return,
+        };
+        if step == WorkerStep::Done {
+            return;
+        }
+    }
+}
+
+fn release_worker_slot() {
+    if let Ok(mut guard) = cache().lock() {
+        guard.worker = false;
     }
 }
 
@@ -571,5 +676,162 @@ mod tests {
             BITRATE,
         );
         assert_eq!(decision, Ceiling::Hold);
+    }
+
+    fn cache_with(
+        advice: Option<BufferAdvice>,
+        bound_to: Option<&str>,
+        applied: bool,
+    ) -> CachedAdvice {
+        CachedAdvice {
+            fetched_at: advice.as_ref().map(|_| Instant::now()),
+            bound_to: bound_to.map(str::to_string),
+            advice,
+            applied,
+            wanted: None,
+            worker: false,
+        }
+    }
+
+    #[test]
+    fn a_film_change_supersedes_the_advice_request_still_on_the_wire() {
+        let mut cache = CachedAdvice::default();
+        assert!(
+            register_refresh(&mut cache, 1, "film-a".to_string()),
+            "the first request owns the worker slot"
+        );
+        assert!(
+            !register_refresh(&mut cache, 2, "film-b".to_string()),
+            "a switch must not stack capabilities round trips"
+        );
+        assert_eq!(cache.wanted, Some((2, "film-b".to_string())));
+
+        let step = deliver_advice(
+            &mut cache,
+            1,
+            "film-a",
+            AdviceAnswer::Received(Some(pressure())),
+        );
+        assert_eq!(step, WorkerStep::Refetch, "film-a is not being watched");
+        assert!(
+            cache.advice.is_none(),
+            "an obsolete answer publishes nothing"
+        );
+        assert!(cache.bound_to.is_none());
+        assert!(cache.fetched_at.is_none());
+        assert!(cache.worker, "the slot stays claimed for film-b");
+    }
+
+    #[test]
+    fn the_worker_then_answers_for_the_film_the_viewer_reached() {
+        let mut cache = CachedAdvice::default();
+        register_refresh(&mut cache, 1, "film-a".to_string());
+        register_refresh(&mut cache, 2, "film-b".to_string());
+        deliver_advice(
+            &mut cache,
+            1,
+            "film-a",
+            AdviceAnswer::Received(Some(pressure())),
+        );
+        let step = deliver_advice(
+            &mut cache,
+            2,
+            "film-b",
+            AdviceAnswer::Received(Some(pressure())),
+        );
+        assert_eq!(step, WorkerStep::Done);
+        assert_eq!(cache.bound_to.as_deref(), Some("film-b"));
+        assert!(cache.wanted.is_none());
+        assert!(
+            !cache.worker,
+            "the slot is released under the same lock that cleared the request"
+        );
+        let advice = cache.advice.as_ref().expect("film-b has advice now");
+        let decision = ceiling_for(
+            &view(Some(advice), cache.bound_to.as_deref(), Some(FRESH), false),
+            "film-b",
+            BufferProfile::Standard,
+            BITRATE,
+        );
+        assert!(matches!(decision, Ceiling::Apply(_)));
+    }
+
+    #[test]
+    fn a_burst_of_switches_leaves_the_last_film_in_charge() {
+        let mut cache = CachedAdvice::default();
+        for (seq, film) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            let owns_slot = register_refresh(&mut cache, seq as u64, film.to_string());
+            assert_eq!(owns_slot, seq == 0, "one worker covers the whole burst");
+        }
+        for seq in 0..3 {
+            let step = deliver_advice(
+                &mut cache,
+                seq,
+                "a",
+                AdviceAnswer::Received(Some(pressure())),
+            );
+            assert_eq!(step, WorkerStep::Refetch, "answer {seq} is obsolete");
+        }
+        let step = deliver_advice(&mut cache, 3, "d", AdviceAnswer::Received(Some(pressure())));
+        assert_eq!(step, WorkerStep::Done);
+        assert_eq!(cache.bound_to.as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn an_unreachable_backend_writes_nothing_and_releases_the_worker() {
+        let mut cache = cache_with(Some(pressure()), Some("film-a"), true);
+        register_refresh(&mut cache, 5, "film-a".to_string());
+        let step = deliver_advice(&mut cache, 5, "film-a", AdviceAnswer::Unreachable);
+        assert_eq!(step, WorkerStep::Done);
+        // The failed round trip learns nothing, so it rewrites nothing: the remembered
+        // advice keeps the age it had, which is what retires it.
+        assert!(cache.advice.is_some());
+        assert_eq!(cache.bound_to.as_deref(), Some("film-a"));
+        assert!(cache.applied);
+        assert!(cache.wanted.is_none());
+        assert!(!cache.worker);
+    }
+
+    #[test]
+    fn a_backend_that_stops_declaring_advice_clears_the_remembered_ceiling() {
+        let mut cache = cache_with(Some(pressure()), Some("film-a"), true);
+        register_refresh(&mut cache, 6, "film-a".to_string());
+        let step = deliver_advice(&mut cache, 6, "film-a", AdviceAnswer::Received(None));
+        assert_eq!(step, WorkerStep::Done);
+        assert!(cache.advice.is_none());
+        let decision = ceiling_for(
+            &view(None, Some("film-a"), Some(FRESH), true),
+            "film-a",
+            BufferProfile::Standard,
+            BITRATE,
+        );
+        assert_eq!(decision, Ceiling::Restore);
+    }
+
+    #[test]
+    fn an_answer_that_nobody_waits_for_writes_nothing() {
+        // The film moved on and its own answer already published: a late retry of the
+        // request that is no longer wanted must not rebind the cache to its film.
+        let mut cache = CachedAdvice::default();
+        register_refresh(&mut cache, 7, "film-a".to_string());
+        deliver_advice(
+            &mut cache,
+            7,
+            "film-a",
+            AdviceAnswer::Received(Some(pressure())),
+        );
+        let step = deliver_advice(
+            &mut cache,
+            7,
+            "film-a",
+            AdviceAnswer::Received(Some(surplus())),
+        );
+        assert_eq!(step, WorkerStep::Done, "the worker may stop");
+        assert_eq!(cache.advice, Some(pressure()), "the stale retry lost");
+        assert_eq!(cache.bound_to.as_deref(), Some("film-a"));
+        assert!(
+            !cache.applied,
+            "nothing was installed behind the viewer's back"
+        );
     }
 }
