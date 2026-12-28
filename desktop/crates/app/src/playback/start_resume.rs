@@ -163,7 +163,7 @@ fn start(
         // What the buffer ceiling needs, decided where the descriptor is: the client,
         // the bitrate the byte budget is priced at and the film the advice belongs to.
         // Writing it into mpv waits for the load below, under the request guard.
-        let mut advice_for: Option<(adult_hub_client::AdultHubClient, Option<f64>, String)> = None;
+        let advice_for: Option<(adult_hub_client::AdultHubClient, Option<f64>, String)>;
         let resolution_result = {
             let Some(session) = session.as_ref() else {
                 let _ = slint::invoke_from_event_loop(move || {

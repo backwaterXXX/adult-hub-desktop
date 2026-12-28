@@ -43,7 +43,7 @@ static CACHE: OnceLock<Mutex<CachedAdvice>> = OnceLock::new();
 static REFRESH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn cache() -> &'static Mutex<CachedAdvice> {
-    CACHE.get_or_init(|| Mutex::new(CachedAdvice::default()));
+    CACHE.get_or_init(|| Mutex::new(CachedAdvice::default()))
 }
 
 /// What the worker does after an answer reaches the cache.
