@@ -7,11 +7,24 @@
 //! this payload: no title, no URL, no token.
 
 use super::*;
+use reqwest::header::USER_AGENT;
 use serde::Serialize;
 
 /// `metrics_version` this client can fill honestly. Bumping it needs a
 /// confirmed server contract; 0.8.6 accepts v1 field-by-field.
 pub const PLAYBACK_QUALITY_METRICS_VERSION: u32 = 1;
+
+/// Canonical application User-Agent for the quality-report request, taken from
+/// the real build version (`CARGO_PKG_VERSION`, the workspace release the app
+/// ships as). The backend's `client_version_of` reads a version only from a
+/// token in `APP_VERSION_TOKENS`, and `adulthub-desktop` is the desktop one, so
+/// this exact form is what turns the reported `reqwest/<engine>` agent - which
+/// the backend classifies as an engine, never a version - into an attributable
+/// client release. No spaces (a spaced name is not one of those tokens) and no
+/// private identifier: only the public build number.
+pub fn playback_quality_user_agent() -> String {
+    format!("AdultHub-Desktop/{}", env!("CARGO_PKG_VERSION"))
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PlaybackQualityReport {
@@ -75,9 +88,17 @@ impl PlaybackQualityReport {
 
 impl AdultHubClient {
     /// Sends one playback-quality report for a finished playback session.
+    ///
+    /// The report is the only request that carries the canonical application
+    /// User-Agent, so the connected backend can attribute the session to the
+    /// build that produced it. It goes to this client's own backend only; every
+    /// other endpoint and the media/stream clients keep the transport's own
+    /// identity, so nothing is sent to a foreign service and no traffic is added.
     pub fn post_playback_quality(&self, report: &PlaybackQualityReport) -> Result<()> {
         let url = self.build_url("/api/v1/usage/playback-quality")?;
-        let req = self.attach_auth(self.client.post(url).json(report));
+        let req = self
+            .attach_auth(self.client.post(url).json(report))
+            .header(USER_AGENT, playback_quality_user_agent());
         let res = req.send()?;
         let _: serde_json::Value = self.handle_response(res, None)?;
         Ok(())
