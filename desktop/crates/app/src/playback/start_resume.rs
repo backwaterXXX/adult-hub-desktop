@@ -6,6 +6,7 @@ use crate::session::PlaybackSessionController;
 use adult_hub_client::TvItem;
 use slint::ComponentHandle;
 
+use super::buffer_ceiling::apply_adaptive_buffer_ceiling;
 use super::descriptor::{
     resolve_adult_hub_stream_target, resolve_playback_descriptor, route_playback_headers,
 };
@@ -159,6 +160,10 @@ fn start(
         let resolver_url = ctx_clone.get_resolver_url();
 
         let mut server_progress = None;
+        // What the buffer ceiling needs, decided where the descriptor is: the client,
+        // the bitrate the byte budget is priced at and the film the advice belongs to.
+        // Writing it into mpv waits for the load below, under the request guard.
+        let advice_for: Option<(adult_hub_client::AdultHubClient, Option<f64>, String)>;
         let resolution_result = {
             let Some(session) = session.as_ref() else {
                 let _ = slint::invoke_from_event_loop(move || {
@@ -277,6 +282,13 @@ fn start(
                     return;
                 }
             };
+
+            let average_bitrate_bps = descriptor
+                .file_size_bytes
+                .zip(descriptor.duration_seconds)
+                .filter(|(_, seconds)| *seconds > 0.0)
+                .map(|(bytes, seconds)| bytes as f64 * 8.0 / seconds);
+            advice_for = Some((client.clone(), average_bitrate_bps, item.id.clone()));
 
             let quality_fallback = selected_quality != "original"
                 && descriptor.rendition_by_id(&selected_quality).is_none();
@@ -482,6 +494,13 @@ fn start(
 
                 let path = resolve_media_input(&stream_url);
                 reset_playback_speed(&ui, &player);
+                // The one start path the player screen uses is also the one that has to
+                // hand the ceiling over: an advice bound to the outgoing film is retired
+                // here, a fresh one for this film is applied, and neither is applied from
+                // a request the viewer has already left behind.
+                if let Some((client, bitrate, advice_item)) = advice_for.as_ref() {
+                    apply_adaptive_buffer_ceiling(&player, client, *bitrate, advice_item);
+                }
                 crate::log_debug(&format!(
                     "playback req={request_id}: handing file to mpv, resume_pos={start_pos_secs:.1}s"
                 ));

@@ -3,6 +3,21 @@
 use crate::session::PlaybackSessionController;
 use adult_hub_client::TvItem;
 
+/// The position to credit an item with, out of reads that may answer for another film.
+///
+/// A pending seek preview is what the viewer asked for and wins: libmpv reports
+/// `time-pos` at the target only once the demuxer has reopened there. Otherwise the
+/// player's own reading counts only while a file is loaded - during a movie switch the
+/// incoming item is already the current one while mpv still plays the outgoing film, so
+/// saving that reading as the new item's progress would store the wrong film's clock.
+pub(crate) fn creditable_position(
+    media_loaded: bool,
+    preview: Option<f64>,
+    player_position: Option<f64>,
+) -> Option<f64> {
+    preview.or_else(|| media_loaded.then_some(player_position).flatten())
+}
+
 pub fn resolve_playback_resume_ms(
     server_progress: Option<&adult_hub_client::WatchProgressDto>,
     local_store: &adult_hub_storage::LocalStore,
@@ -26,6 +41,37 @@ pub fn resolve_playback_resume_ms(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_pending_seek_target_is_credited_instead_of_the_players_clock() {
+        // The viewer jumped to 10:00; libmpv has not reopened the demuxer there yet.
+        assert_eq!(
+            creditable_position(true, Some(600.0), Some(12.0)),
+            Some(600.0)
+        );
+    }
+
+    #[test]
+    fn a_player_position_counts_only_while_a_file_is_on_screen() {
+        assert_eq!(creditable_position(true, None, Some(42.5)), Some(42.5));
+        assert_eq!(creditable_position(true, None, None), None);
+        assert_eq!(creditable_position(false, None, Some(42.5)), None);
+    }
+
+    #[test]
+    fn the_incoming_film_owes_no_position_to_the_outgoing_clock() {
+        // Mid-switch: `current_playing_item` is already the next title while mpv
+        // still reports the previous film at 1:42:00. Nothing may be saved for the
+        // incoming item from that reading.
+        assert_eq!(creditable_position(false, None, Some(6_120.0)), None);
+        // A seek target is film-agnostic on purpose - it belongs to whichever film
+        // was on screen when it was set - so the switch paths clear it themselves
+        // (`cancel_pending`) before the next item can be credited from it.
+        assert_eq!(
+            creditable_position(false, Some(6_400.0), Some(6_120.0)),
+            Some(6_400.0)
+        );
+    }
 
     #[test]
     fn test_resolve_playback_resume_remote_truth_and_fallback() {

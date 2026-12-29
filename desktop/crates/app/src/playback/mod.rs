@@ -32,6 +32,7 @@ pub(crate) use seek::{QuietOutcome, SEEK_TRAILING_QUIET_MS, SeekCoordinator};
 pub use start::{start_item_playback, start_item_playback_ctx};
 pub(crate) use start_resume::start_handoff;
 pub use start_resume::start_item_playback_with_resume_ctx;
+pub(crate) use state::creditable_position;
 pub use text::format_time;
 pub use texture::{stats_text, update_texture_size};
 pub(crate) use watch_time::{WatchInput, WatchTimeline};

@@ -219,6 +219,21 @@ pub(super) fn handle_event(
                 // seek that reopens a stream and gets a short response looks
                 // exactly like the end of the movie. Only advance when the
                 // position agrees with the duration.
+                //
+                // A film switch clears `player_media_loaded` before the incoming
+                // source resolves, and the outgoing file's EOF can still be in
+                // libmpv's queue when that happens. By then the current item is
+                // the incoming film, so this branch would credit it with the
+                // outgoing end position, mark it watched and skip past it, or
+                // retry the outgoing source behind the switch. The switch already
+                // checkpointed the outgoing item, so the read is dropped here, as
+                // `report_player_state` drops it.
+                if !ui.get_player_media_loaded() {
+                    crate::log_debug(
+                        "playback: EOF for the outgoing film during a switch, ignored",
+                    );
+                    return;
+                }
                 let observation = PlaybackObservation {
                     idle_active: false,
                     eof_reached: true,
