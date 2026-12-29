@@ -94,8 +94,8 @@ jobs:
         run: cargo install cargo-audit --locked
 
       - name: Audit dependencies
-        # Advisory on branch/PR builds; release tags fail on unaddressed advisories.
-        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        # No tolerance on any event: the tag build audits the same lock, so a green
+        # PR here only defers the failure to publish time.
         run: cargo audit --file desktop/Cargo.lock
 
   build-linux:
