@@ -198,7 +198,7 @@ fn test_pcm_audio_output() {
 #[test]
 fn a_narrowed_ceiling_survives_the_load_and_every_reload_of_the_same_stream() {
     let Ok(player) = Player::new() else {
-        eprintln!("libmpv unavailable: the load path cannot be exercised here");
+        log::warn!("libmpv unavailable: the load path cannot be exercised here");
         return;
     };
     let mut ceiling = EffectiveBuffer::from_profile(BufferProfile::Standard);
