@@ -961,7 +961,7 @@ mod playback_session_tests {
             .load_with_start(&url, &headers, None)
             .expect("mpv accepts the stream");
         assert!(
-            wait_for(&sighted, |count| count >= 1),
+            wait_for(sighted, |count| count >= 1),
             "libmpv never opened the stream at all"
         );
         let opened = sighted();
