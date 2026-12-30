@@ -5,7 +5,8 @@ use crate::context::AppContext;
 use slint::ComponentHandle;
 
 use super::descriptor::{
-    rendition_bitrate_bps, resolve_adult_hub_stream_target, route_playback_headers,
+    current_playback_session, rendition_bitrate_bps, resolve_adult_hub_stream_target,
+    stream_headers_for_opening,
 };
 use super::errors::format_safe_adult_hub_error;
 use super::text::resolve_media_input;
@@ -187,7 +188,14 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
             };
             match resolve_adult_hub_stream_target(&client, &descriptor, Some(&target_variant_id)) {
                 Ok((url, method, req_headers)) => {
-                    quality_headers = route_playback_headers(&headers, &req_headers);
+                    // A rendition switch is the same opening at a different bitrate: it
+                    // reopens the stream under the session the start named, so the windows the
+                    // viewer abandons while switching are the ones the resolver can retire.
+                    quality_headers = stream_headers_for_opening(
+                        &headers,
+                        &req_headers,
+                        current_playback_session().as_deref(),
+                    );
                     rendition_bitrate = rendition_bitrate_bps(&descriptor, &target_variant_id);
                     Ok((url, method))
                 }

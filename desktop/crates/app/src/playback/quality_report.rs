@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use crate::playback::WatchTimeline;
+use crate::playback::descriptor::current_playback_session;
 use crate::reporter::PlaybackReporter;
 
 /// Measurements of one playback session, before they become a payload.
@@ -196,6 +197,21 @@ pub(crate) fn new_quality_session_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// The `session_id` a quality report goes out under.
+///
+/// Every range of the opening that is ending was booked under the id the start put in
+/// `X-Playback-Session-Id`, and a bare UUID is legal in both shapes the backend accepts
+/// (`[A-Za-z0-9_-]{8,64}` on the stream route, `[A-Fa-f0-9-]{16,64}` here), so the report and
+/// the usage rows it explains name one session instead of two. An opening that streamed no
+/// session - a file played by hand, a stream that never got a name - generates a fresh id
+/// rather than borrowing the previous film's.
+pub(crate) fn report_session_id(stream_session: Option<&str>) -> String {
+    stream_session
+        .filter(|id| super::descriptor::session_id_is_usable(id))
+        .map(str::to_string)
+        .unwrap_or_else(new_quality_session_id)
+}
+
 /// Reports the quality of the session that is ending, at most once: the sink's
 /// guard is set when the report leaves. Returns whether a report was queued.
 ///
@@ -226,9 +242,10 @@ pub(crate) fn report_session_quality(
     if !sink.claim_report() {
         return false;
     }
-    reporter.report_playback_quality(
-        sample.into_report_with_version(&new_quality_session_id(), metrics_version),
-    );
+    reporter.report_playback_quality(sample.into_report_with_version(
+        &report_session_id(current_playback_session().as_deref()),
+        metrics_version,
+    ));
     true
 }
 
@@ -236,10 +253,30 @@ pub(crate) fn report_session_quality(
 mod tests {
     use super::*;
     use crate::playback::WatchInput;
+    use crate::playback::descriptor;
     use std::time::{Duration, Instant};
 
     fn stats() -> PlaybackStats {
         PlaybackStats::default()
+    }
+
+    /// The report and the ranges it describes have to name one session, and a name the report
+    /// body would reject must never turn a bound report into a 400.
+    #[test]
+    fn a_report_names_the_session_its_stream_opened_under() {
+        let opened = new_quality_session_id();
+        assert_eq!(report_session_id(Some(&opened)), opened);
+        let invented = report_session_id(None);
+        assert_eq!(invented.len(), 36, "a report is never left without an id");
+        assert_ne!(invented, report_session_id(None));
+        // An id the report body would reject is replaced rather than sent: a 400 loses the
+        // measurement as surely as a missing header, and the ranges stay under the old name.
+        let too_long = "z".repeat(65);
+        for rejected in ["short", "nottex-00000000000000", too_long.as_str()] {
+            let id = report_session_id(Some(rejected));
+            assert_ne!(id, rejected);
+            assert!(descriptor::session_id_is_usable(&id));
+        }
     }
 
     #[test]

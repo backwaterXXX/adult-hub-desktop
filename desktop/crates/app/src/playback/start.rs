@@ -14,7 +14,8 @@ use std::sync::Mutex;
 
 use super::buffer_ceiling::apply_adaptive_buffer_ceiling;
 use super::descriptor::{
-    resolve_adult_hub_stream_target, resolve_playback_descriptor, route_playback_headers,
+    new_playback_session, resolve_adult_hub_stream_target, resolve_playback_descriptor,
+    stream_headers_for_opening, use_playback_session,
 };
 use super::errors::{format_safe_adult_hub_error, show_error, show_playback_error};
 use super::load::reset_playback_speed;
@@ -168,7 +169,12 @@ pub fn start_item_playback_with_resume(
         }
     };
 
-    let stream_headers = route_playback_headers(headers, &required_headers);
+    // A stream the resolver handed out gets a session of its own; a file played directly was
+    // never handed out, so its opening names none and must not inherit the session of the film
+    // that played before it.
+    let stream_session = (!is_direct_media).then(new_playback_session);
+    let stream_headers =
+        stream_headers_for_opening(headers, &required_headers, stream_session.as_deref());
 
     // 3. Determine resume position
     let duration_ms = item.runtime_ticks.map(|t| (t / 10_000) as u64).unwrap_or(0);
@@ -266,6 +272,9 @@ pub fn start_item_playback_with_resume(
         );
         return;
     }
+    // Named only once mpv holds the file, so a rejected load leaves the session of the
+    // opening still on screen untouched and a quality switch reopens under the right name.
+    use_playback_session(stream_session.as_deref());
 
     if !item.is_direct_media() {
         match serde_json::to_string(&item) {

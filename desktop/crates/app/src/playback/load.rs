@@ -39,12 +39,20 @@ pub fn load_media(ui: &MainWindow, player: &Player, input: &str, headers: &[Stri
     let clean_path = adult_hub_player::sanitize_media_url(&path);
     ui.set_status(format!("Loading: {clean_path}").into());
     ui.set_status_color(slint::Color::from_rgb_u8(154, 160, 180));
-    if let Err(error) = player.load_with_start(&path, headers, None) {
-        // mpv never accepted the file: do not leave the UI claiming playback.
-        ui.set_playing(false);
-        ui.set_has_active_media(false);
-        ui.set_player_state("failed".into());
-        show_error(ui, error.to_string());
+    match player.load_with_start(&path, headers, None) {
+        Ok(()) => {
+            // A file opened by hand was not handed out by the resolver, so no range of it is
+            // booked under a session this client named: the name of the film that played
+            // before it must not follow this one into a reopen or a quality report.
+            super::descriptor::use_playback_session(None);
+        }
+        Err(error) => {
+            // mpv never accepted the file: do not leave the UI claiming playback.
+            ui.set_playing(false);
+            ui.set_has_active_media(false);
+            ui.set_player_state("failed".into());
+            show_error(ui, error.to_string());
+        }
     }
 }
 

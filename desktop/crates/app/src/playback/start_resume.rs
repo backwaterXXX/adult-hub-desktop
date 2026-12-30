@@ -8,7 +8,8 @@ use slint::ComponentHandle;
 
 use super::buffer_ceiling::apply_adaptive_buffer_ceiling;
 use super::descriptor::{
-    resolve_adult_hub_stream_target, resolve_playback_descriptor, route_playback_headers,
+    new_playback_session, resolve_adult_hub_stream_target, resolve_playback_descriptor,
+    stream_headers_for_opening, use_playback_session,
 };
 use super::errors::{
     format_safe_adult_hub_error, show_error, show_playback_error, show_session_expired_prompt,
@@ -432,7 +433,13 @@ fn start(
             }
         };
 
-        let stream_headers = route_playback_headers(&headers, &required_headers);
+        // One session per opening, named before the first range of this film is asked for and
+        // carried by every later reopen of the same file: a seek is a new connection to the
+        // stream route, and only a request that names the session it is superseding lets the
+        // resolver retire the window the viewer just left behind.
+        let stream_session = new_playback_session();
+        let stream_headers =
+            stream_headers_for_opening(&headers, &required_headers, Some(stream_session.as_str()));
 
         // Determine resume position
         let duration_ms = item.runtime_ticks.map(|t| (t / 10_000) as u64).unwrap_or(0);
@@ -544,6 +551,11 @@ fn start(
                     );
                     return;
                 }
+                // The file is mpv's now, so this opening owns the session its ranges are
+                // booked under. A request the viewer already left behind returned above
+                // without reaching this line, and a rejected load never publishes a name no
+                // range was ever opened under.
+                use_playback_session(Some(&stream_session));
                 let _ = player.set_pause(false);
                 ui.set_playing(true);
                 crate::log_debug(&format!("playback req={request_id}: mpv accepted load"));

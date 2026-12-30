@@ -82,4 +82,28 @@ mod tests {
         );
         assert!(!request.replace_bearer("before", "older"));
     }
+
+    /// A rotation moves the token and nothing else.
+    ///
+    /// `issue_load` hands these very lines to `http-header-fields` when a seek reopens the
+    /// stream, so a session line dropped here would silently unbind every range the reopened
+    /// position books - the case the desktop's session header exists to prevent.
+    #[test]
+    fn rotating_the_stream_bearer_leaves_the_playback_session_in_place() {
+        let mut request = LoadRequest {
+            headers: vec![
+                "Authorization: Bearer before".into(),
+                "X-Playback-Session-Id: 0e9d3f1a-2b4c-4d5e-8f90-112233445566".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(request.replace_bearer("before", "after"));
+        assert_eq!(
+            request.headers,
+            [
+                "Authorization: Bearer after",
+                "X-Playback-Session-Id: 0e9d3f1a-2b4c-4d5e-8f90-112233445566"
+            ]
+        );
+    }
 }
