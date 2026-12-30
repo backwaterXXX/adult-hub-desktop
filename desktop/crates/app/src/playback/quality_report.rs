@@ -271,7 +271,8 @@ mod tests {
         assert_ne!(invented, report_session_id(None));
         // An id the report body would reject is replaced rather than sent: a 400 loses the
         // measurement as surely as a missing header, and the ranges stay under the old name.
-        for rejected in ["short", "nottex-00000000000000", &"z".repeat(65)] {
+        let too_long = "z".repeat(65);
+        for rejected in ["short", "nottex-00000000000000", too_long.as_str()] {
             let id = report_session_id(Some(rejected));
             assert_ne!(id, rejected);
             assert!(descriptor::session_id_is_usable(&id));
