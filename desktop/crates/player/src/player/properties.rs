@@ -29,6 +29,10 @@ impl Player {
             .active_profile
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = profile;
+        *self
+            .installed_buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(params.clone());
         Ok(())
     }
 

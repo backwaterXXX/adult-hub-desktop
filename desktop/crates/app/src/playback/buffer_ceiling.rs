@@ -269,7 +269,8 @@ fn set_applied(applied: bool) {
 /// quality switch reloads the source at a different bitrate without going through the
 /// start path, so the old budget would cap the new stream - and a ceiling sized for a
 /// lower rendition starves a higher one. The cached advice survives: it is a set of
-/// server windows, not a byte count, and the next start re-prices it.
+/// server windows, not a byte count, and [`reprice_ceiling_for_rendition`] turns it back
+/// into a budget for the rendition that is now playing.
 pub(crate) fn retire_applied_ceiling(player: &Player) {
     let was_applied = cache().lock().is_ok_and(|guard| guard.applied);
     if !was_applied {
@@ -291,6 +292,61 @@ pub(crate) fn retire_applied_ceiling(player: &Player) {
             "Player",
             &format!("Could not drop the buffer ceiling for the new rendition: {error}"),
         ),
+    }
+}
+
+/// Re-prices the remembered advice for the rendition a quality switch just took over.
+///
+/// A switch changes the bytes per second of the material, not the film, so the advice
+/// behind the ceiling is still the server's answer while its price is not. Unlike the
+/// start path this never schedules a refresh: the switch already paid for its own round
+/// trip for the descriptor, and a second `capabilities` request per quality change is
+/// precisely the extra traffic the ceiling must not add. Without usable advice for this
+/// film the profile the caller restored is the right answer, so nothing is written.
+pub(crate) fn reprice_ceiling_for_rendition(
+    player: &Player,
+    item_id: &str,
+    bitrate_bps: Option<f64>,
+) {
+    let profile = player.buffer_profile();
+    let decision = {
+        let Ok(guard) = cache().lock() else {
+            return;
+        };
+        ceiling_for(
+            &AdviceView {
+                advice: guard.advice.as_ref(),
+                bound_to: guard.bound_to.as_deref(),
+                age: guard.fetched_at.map(|fetched| fetched.elapsed()),
+                applied: guard.applied,
+            },
+            item_id,
+            profile,
+            bitrate_bps,
+        )
+    };
+    let Ceiling::Apply(effective) = decision else {
+        return;
+    };
+    match player.set_buffer_params(profile, &effective) {
+        Ok(()) => {
+            set_applied(true);
+            crate::diagnostics::GLOBAL_LOG.i(
+                "Player",
+                &format!(
+                    "Buffer ceiling re-priced for {item_id}: max_bytes={}, wait={}s",
+                    effective.demuxer_max_bytes,
+                    effective.cache_pause_wait
+                ),
+            );
+        }
+        Err(error) => {
+            set_applied(false);
+            crate::diagnostics::GLOBAL_LOG.w(
+                "Player",
+                &format!("Could not re-price the buffer ceiling for the new rendition: {error}"),
+            );
+        }
     }
 }
 
@@ -608,6 +664,74 @@ mod tests {
         assert_eq!(effective.cache_pause_wait, "0.8");
         assert_eq!(effective.demuxer_max_bytes, "160M");
         assert_eq!(effective.demuxer_readahead_secs, "45");
+    }
+
+    #[test]
+    fn a_rendition_switch_re_prices_the_same_advice_at_the_incoming_bitrate() {
+        let advice = pressure();
+        // What the start installed for the 6 Mbps rendition the viewer is watching.
+        let start = decide(
+            Some(&advice),
+            Some("film-a"),
+            Some(FRESH),
+            false,
+            "film-a",
+            BufferProfile::Standard,
+            BITRATE,
+        );
+        let Ceiling::Apply(installed) = start else {
+            panic!("the start was expected to narrow the player, got {start:?}");
+        };
+        // Switching to a 24 Mbps rendition keeps the film, so the advice is still the
+        // server's answer - but 15 s of the new stream is 45 MB, not 11.25 MB.
+        let switch = decide(
+            Some(&advice),
+            Some("film-a"),
+            Some(FRESH),
+            false,
+            "film-a",
+            BufferProfile::Standard,
+            Some(24_000_000.0),
+        );
+        let Ceiling::Apply(effective) = switch else {
+            panic!("a switch has to re-price the advice it still holds, got {switch:?}");
+        };
+        assert_eq!(effective.demuxer_max_bytes, "45000000");
+        assert_ne!(
+            effective.demuxer_max_bytes, installed.demuxer_max_bytes,
+            "the incoming rendition was handed the previous stream's byte budget"
+        );
+        // The seconds windows belong to the profile: a switch is not a recalibration.
+        assert_eq!(effective.demuxer_readahead_secs, "45");
+        assert_eq!(effective.cache_secs, "45");
+        assert_eq!(effective.demuxer_max_back_bytes, "48M");
+    }
+
+    #[test]
+    fn a_switch_cannot_price_a_ceiling_from_advice_it_no_longer_holds() {
+        let advice = pressure();
+        let incoming = Some(24_000_000.0);
+        // Expired, bound to another film, or unpriced: the profile the switch restored
+        // is the correct answer, and no fresh `capabilities` request is owed to it.
+        for (bound_to, age, bitrate, why) in [
+            (Some("film-a"), ADVICE_TTL, incoming, "an expired advice"),
+            (Some("film-b"), FRESH, incoming, "another film's advice"),
+            (Some("film-a"), FRESH, None, "a rendition with no reported size"),
+        ] {
+            assert_eq!(
+                decide(
+                    Some(&advice),
+                    bound_to,
+                    Some(age),
+                    false,
+                    "film-a",
+                    BufferProfile::Standard,
+                    bitrate,
+                ),
+                Ceiling::Hold,
+                "{why} must not set a ceiling on the new rendition"
+            );
+        }
     }
 
     #[test]
