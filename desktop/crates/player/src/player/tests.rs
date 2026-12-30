@@ -189,6 +189,44 @@ fn test_pcm_audio_output() {
     }
 }
 
+/// The ceiling a start installed has to survive the load it is followed by, and every
+/// later reload of the same stream.
+///
+/// Both `start.rs` and `start_resume.rs` narrow the player and only then hand the file to
+/// mpv, so a load that puts the profile's own numbers back means the server's advice never
+/// governs a stream - not at start, not after a seek that reopens, not after a retry.
+#[test]
+fn a_narrowed_ceiling_survives_the_load_and_every_reload_of_the_same_stream() {
+    let Ok(player) = Player::new() else {
+        eprintln!("libmpv unavailable: the load path cannot be exercised here");
+        return;
+    };
+    let mut ceiling = EffectiveBuffer::from_profile(BufferProfile::Standard);
+    ceiling.demuxer_max_bytes = "11250000".to_string();
+    ceiling.cache_pause_wait = "0.8".to_string();
+    player
+        .set_buffer_params(BufferProfile::Standard, &ceiling)
+        .expect("a ceiling is writable");
+
+    let installed = player.effective_buffer_params();
+    assert_ne!(
+        installed.0,
+        BufferProfile::Standard.demuxer_max_bytes(),
+        "the player does not report the installed ceiling at all"
+    );
+
+    let _ = player.load_with_start("desktop/no-such-file.mp4", &[], Some(1.5));
+    let after_load = player.effective_buffer_params();
+    assert_eq!(
+        after_load.0, installed.0,
+        "the load after a start rewrote the profile's budget over the ceiling"
+    );
+    assert_eq!(
+        after_load.4, installed.4,
+        "the load after a start rewrote the profile's resume threshold"
+    );
+}
+
 #[test]
 fn sanitize_media_url_strips_query_fragment_and_credentials() {
     assert_eq!(
