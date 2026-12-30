@@ -68,6 +68,19 @@ impl EffectiveBuffer {
             cache_pause_wait: profile.cache_pause_wait().to_string(),
         }
     }
+
+    /// The values a reload of the stream that is already open has to write back.
+    ///
+    /// A reload changes neither the film nor its bitrate, so the ceiling priced for it
+    /// stays correct; only something that *does* change those - the viewer's profile
+    /// choice, advice arriving, advice being retired - replaces them. Until a client
+    /// remembers them, every `loadfile` silently returned the player to the profile's
+    /// own budget, so the advice governed no stream at all.
+    pub fn for_stream_reload(installed: Option<&Self>, profile: BufferProfile) -> Self {
+        installed
+            .cloned()
+            .unwrap_or_else(|| Self::from_profile(profile))
+    }
 }
 
 fn format_secs(value: f64) -> String {
@@ -329,6 +342,32 @@ mod tests {
                 profile.id()
             );
         }
+    }
+
+    #[test]
+    fn a_reload_keeps_the_installed_ceiling_and_a_fresh_player_keeps_the_profile() {
+        let advice = memory_pressure();
+        let installed = advice.effective(BufferProfile::Standard, Some(6_000_000.0));
+        assert_eq!(
+            EffectiveBuffer::for_stream_reload(Some(&installed), BufferProfile::Standard),
+            installed,
+            "the same stream at the same bitrate must keep the ceiling priced for it"
+        );
+        for profile in BufferProfile::ALL {
+            assert_eq!(
+                EffectiveBuffer::for_stream_reload(None, profile),
+                EffectiveBuffer::from_profile(profile),
+                "{} with nothing installed yet runs on its own numbers",
+                profile.id()
+            );
+        }
+        // Retiring advice writes the profile, so the reload that follows restores the
+        // profile too - remembering the ceiling is not a way of keeping it alive.
+        let restored = EffectiveBuffer::from_profile(BufferProfile::Standard);
+        assert_eq!(
+            EffectiveBuffer::for_stream_reload(Some(&restored), BufferProfile::Standard),
+            restored
+        );
     }
 
     #[test]

@@ -37,6 +37,9 @@ pub struct Player {
     pub(super) last_load: Mutex<Option<LoadRequest>>,
     pub(super) load_generation: AtomicU64,
     pub(super) active_profile: Mutex<BufferProfile>,
+    /// The exact buffer values last written for the current stream, so a reload of the
+    /// same material keeps them instead of falling back to the profile's own numbers.
+    pub(super) installed_buffer: Mutex<Option<EffectiveBuffer>>,
     pub(super) last_seek: Mutex<Option<Instant>>,
     pub(super) last_load_time: Mutex<Option<Instant>>,
     pub(super) stall_summary: Mutex<StallSummary>,
@@ -183,6 +186,7 @@ impl Player {
             last_load: Mutex::new(None),
             load_generation: AtomicU64::new(0),
             active_profile: Mutex::new(initial_profile),
+            installed_buffer: Mutex::new(None),
             last_seek: Mutex::new(None),
             last_load_time: Mutex::new(None),
             stall_summary: Mutex::new(StallSummary::default()),
@@ -343,7 +347,17 @@ impl Player {
             .active_profile
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = self.set_buffer_profile(active_prof);
+        // Loading is not a change of buffer policy: the start path narrows the player to
+        // the server's ceiling and only then hands the file to mpv, and a seek that
+        // reopens or a recovery retry reloads the same material at the same bitrate.
+        let reload = EffectiveBuffer::for_stream_reload(
+            self.installed_buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref(),
+            active_prof,
+        );
+        let _ = self.set_buffer_params(active_prof, &reload);
         if let Err(e) = self.set_property_string("http-header-fields", &request.headers.join(",")) {
             return Err(PlayerError::Mpv(format!(
                 "operation: set http headers, stage: mpv_set_property_string, detail: {e}"

@@ -4,7 +4,9 @@ use crate::MainWindow;
 use crate::context::AppContext;
 use slint::ComponentHandle;
 
-use super::descriptor::{resolve_adult_hub_stream_target, route_playback_headers};
+use super::descriptor::{
+    rendition_bitrate_bps, resolve_adult_hub_stream_target, route_playback_headers,
+};
 use super::errors::format_safe_adult_hub_error;
 use super::text::resolve_media_input;
 
@@ -119,6 +121,11 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
     std::thread::spawn(move || {
         let session = ctx_clone.credential_store.get().ok().flatten();
         let mut quality_headers = Vec::new();
+        // The incoming rendition's own bitrate, read off the descriptor this switch
+        // already fetched: the ceiling is a byte count, so it is priced here rather than
+        // in a second round trip. `None` when the server reported no size for it.
+        let mut rendition_bitrate: Option<f64> = None;
+        let item_id = item.id.clone();
 
         let resolution_result = {
             let Some(session) = session.as_ref() else {
@@ -181,6 +188,7 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
             match resolve_adult_hub_stream_target(&client, &descriptor, Some(&target_variant_id)) {
                 Ok((url, method, req_headers)) => {
                     quality_headers = route_playback_headers(&headers, &req_headers);
+                    rendition_bitrate = rendition_bitrate_bps(&descriptor, &target_variant_id);
                     Ok((url, method))
                 }
                 Err(e) => Err(e),
@@ -207,6 +215,18 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
                         None
                     };
 
+                    // The ceiling installed for the previous rendition is priced at its
+                    // bitrate, so it is dropped here - and re-priced for this rendition
+                    // before the file is handed to mpv, because a load keeps whatever the
+                    // player was last told. The new stream then starts under its own
+                    // ceiling, not under a stale one or under none at all.
+                    super::buffer_ceiling::retire_applied_ceiling(&player_clone);
+                    super::buffer_ceiling::reprice_ceiling_for_rendition(
+                        &player_clone,
+                        &item_id,
+                        rendition_bitrate,
+                    );
+
                     let path = resolve_media_input(&new_stream_url);
                     if let Err(e) =
                         player_clone.load_with_start(&path, &quality_headers, Some(target_pos))
@@ -214,6 +234,9 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
                         crate::diagnostics::GLOBAL_LOG
                             .e("Player", &format!("Quality load failed: {e}"));
                         // Attempt fallback to previous URL to preserve working source
+                        // The fallback plays the outgoing rendition, so the ceiling that
+                        // was just priced for the target has to go back as well.
+                        super::buffer_ceiling::retire_applied_ceiling(&player_clone);
                         let _ = player_clone.load_with_start(
                             &resolve_media_input(&previous_stream_url),
                             &quality_headers,
@@ -228,10 +251,6 @@ pub fn switch_video_quality(ui: &MainWindow, ctx: &AppContext, target_variant_id
                         ui.set_toast_visible(true);
                         return;
                     }
-
-                    // The ceiling installed for the previous rendition is priced at its
-                    // bitrate; the new source must not start under it.
-                    super::buffer_ceiling::retire_applied_ceiling(&player_clone);
 
                     let _ = player_clone.set_speed(current_speed);
                     let _ = player_clone.set_volume(current_volume);

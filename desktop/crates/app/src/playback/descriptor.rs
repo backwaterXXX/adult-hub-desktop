@@ -134,6 +134,30 @@ pub fn resolve_adult_hub_stream_target(
     ))
 }
 
+/// Average bitrate of the rendition a switch is about to play, in bits per second.
+///
+/// A buffer ceiling is a byte count, so it is only meaningful at the bitrate it was
+/// computed for; changing rendition changes the price of the same window. `original` is
+/// the descriptor's own file, every other id a listed rendition. A rendition whose size
+/// the server did not report gets no price: inventing one would install a budget
+/// measured against a stream nobody measured.
+pub(crate) fn rendition_bitrate_bps(
+    descriptor: &adult_hub_client::PlaybackDescriptorDto,
+    variant_id: &str,
+) -> Option<f64> {
+    let seconds = descriptor
+        .duration_seconds
+        .filter(|value| value.is_finite() && *value > 0.0)?;
+    let bytes = if variant_id == "original" {
+        descriptor.file_size_bytes
+    } else {
+        descriptor
+            .rendition_by_id(variant_id)
+            .and_then(|rendition| rendition.file_size_bytes)
+    }?;
+    (bytes > 0).then_some(bytes as f64 * 8.0 / seconds)
+}
+
 pub fn route_playback_headers(base_headers: &[String], required_headers: &[String]) -> Vec<String> {
     let mut stream_headers = Vec::new();
     for h in base_headers {
@@ -347,6 +371,77 @@ mod tests {
         // the Adult Hub client.
         let api_headers = route_playback_headers(&[], &auth_headers);
         assert!(api_headers.contains(&"Authorization: Bearer test_bearer_token_123".to_string()));
+    }
+
+    #[test]
+    fn a_rendition_is_priced_at_its_own_size_and_the_original_at_the_descriptors() {
+        use adult_hub_client::{PlaybackDescriptorDto, PlaybackRenditionDto, PlaybackSourceDto};
+
+        fn rendition(id: &str, size: Option<u64>) -> PlaybackRenditionDto {
+            PlaybackRenditionDto {
+                id: id.into(),
+                label: id.into(),
+                mime_type: Some("video/mp4".into()),
+                file_size_bytes: size,
+                width: Some(1280),
+                height: Some(720),
+                is_default: false,
+                stream_path: Some(format!("/api/v1/playback/stream/x?rendition={id}")),
+            }
+        }
+
+        fn descriptor(seconds: Option<f64>, original: Option<u64>) -> PlaybackDescriptorDto {
+            PlaybackDescriptorDto {
+                video_id: "telegram:-1:1:1".into(),
+                stream_path: Some("/api/v1/playback/stream/x".into()),
+                mime_type: Some("video/mp4".into()),
+                duration_seconds: seconds,
+                file_size_bytes: original,
+                width: Some(1920),
+                height: Some(1080),
+                renditions: vec![
+                    rendition("720p", Some(60_000_000)),
+                    rendition("1080p", Some(120_000_000)),
+                    rendition("sizeless", None),
+                ],
+                sources: vec![PlaybackSourceDto {
+                    id: "mirror".into(),
+                    label: "Mirror".into(),
+                    renditions: vec![rendition("mirror-480p", Some(30_000_000))],
+                }],
+            }
+        }
+
+        let playing = descriptor(Some(100.0), Some(200_000_000));
+        // 200 MB over 100 s is 16 Mbps, which is what the start path already prices at.
+        assert_eq!(
+            rendition_bitrate_bps(&playing, "original"),
+            Some(16_000_000.0)
+        );
+        // Every rendition is a smaller stream, so its ceiling has to shrink with it.
+        assert_eq!(rendition_bitrate_bps(&playing, "720p"), Some(4_800_000.0));
+        assert_eq!(rendition_bitrate_bps(&playing, "1080p"), Some(9_600_000.0));
+        // A rendition behind a source row is still the rendition that will play.
+        assert_eq!(
+            rendition_bitrate_bps(&playing, "mirror-480p"),
+            Some(2_400_000.0)
+        );
+        // Never a price invented from the original's size for a stream nobody measured.
+        assert_eq!(rendition_bitrate_bps(&playing, "sizeless"), None);
+        assert_eq!(rendition_bitrate_bps(&playing, "4k"), None);
+        // No seconds to divide a size into, or a zero-length file, is no price either.
+        assert_eq!(
+            rendition_bitrate_bps(&descriptor(None, Some(200_000_000)), "720p"),
+            None
+        );
+        assert_eq!(
+            rendition_bitrate_bps(&descriptor(Some(0.0), None), "original"),
+            None
+        );
+        assert_eq!(
+            rendition_bitrate_bps(&descriptor(Some(100.0), Some(0)), "original"),
+            None
+        );
     }
 
     #[test]
