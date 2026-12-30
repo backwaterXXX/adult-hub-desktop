@@ -171,6 +171,100 @@ pub fn route_playback_headers(base_headers: &[String], required_headers: &[Strin
     stream_headers
 }
 
+/// Header a stream request names its playback session with.
+///
+/// It is the only transport the resolver accepts for this: `playback_advice_scope.py` reads
+/// exactly this name, refuses a query parameter instead, and `telegram_stream.py` retires the
+/// window a seek leaves behind (`_cancel_superseded_session_locked`) only for a request that
+/// named the session it is superseding. Without a name every abandoned window keeps pulling
+/// blocks for a position nobody watches, and `adaptive_buffering` describes whichever key
+/// streamed last rather than the film in front of the viewer.
+pub(crate) const PLAYBACK_SESSION_HEADER: &str = "X-Playback-Session-Id";
+
+/// The session the opening mpv is holding streams under.
+///
+/// Written where a file is handed to mpv and nowhere earlier: a resolve that lost the race to
+/// a later opening would otherwise rename the session of the film on screen, and the quality
+/// switch and the report that read it back would then name a session no range of this film was
+/// ever booked under.
+static PLAYBACK_SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Whether the backend would accept this id on both of its routes.
+///
+/// The stream header takes `[A-Za-z0-9_-]{8,64}` (`playback_advice_scope.py`), the quality
+/// report body the stricter `[A-Fa-f0-9-]{16,64}` (`desktop_api.py`). One session has to be
+/// legal in both, or the usage rows booked during playback and the report that explains them
+/// name two different sessions. Anything else is dropped rather than rewritten: a header the
+/// server silently ignores is worse than an absent one, because the request then looks bound
+/// while it is not.
+pub(crate) fn session_id_is_usable(id: &str) -> bool {
+    matches!(id.len(), 16..=64) && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
+
+/// A fresh session id for one opening: random, unguessable, and never kept across a run.
+///
+/// The resolver accepts a name the client invented and issues none, so this is a bare UUID -
+/// no account, no film and nothing the viewer cares about is derivable from it, and it dies
+/// with the process.
+pub(crate) fn new_playback_session() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// The session of the opening mpv holds, if one was ever named.
+pub(crate) fn current_playback_session() -> Option<String> {
+    PLAYBACK_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Names the session the opening mpv is about to hold, clearing it for an opening that has
+/// no session to name.
+///
+/// A file played directly was not handed out by the resolver, so its ranges must not be
+/// booked under the film that played before it.
+pub(crate) fn use_playback_session(session: Option<&str>) {
+    *PLAYBACK_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = session
+        .filter(|id| session_id_is_usable(id))
+        .map(str::to_string);
+}
+
+/// Adds the session header to a list of mpv headers, once and never a rejected id.
+pub(crate) fn with_playback_session_id(
+    mut headers: Vec<String>,
+    session: Option<&str>,
+) -> Vec<String> {
+    let Some(id) = session.filter(|id| session_id_is_usable(id)) else {
+        return headers;
+    };
+    headers.retain(|line| {
+        !line
+            .split_once(':')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case(PLAYBACK_SESSION_HEADER))
+    });
+    // One header line per request and no comma inside it: mpv splits `http-header-fields` on
+    // the comma, so a second line or an embedded one would be read as another header.
+    headers.push(format!("{PLAYBACK_SESSION_HEADER}: {id}"));
+    headers
+}
+
+/// The exact header list one opening hands mpv.
+///
+/// Every start path composes its transport headers here, so the list a stream is opened with
+/// and the list a rendition switch reopens it with cannot drift apart into two shapes.
+pub(crate) fn stream_headers_for_opening(
+    base_headers: &[String],
+    required_headers: &[String],
+    session: Option<&str>,
+) -> Vec<String> {
+    with_playback_session_id(
+        route_playback_headers(base_headers, required_headers),
+        session,
+    )
+}
+
 /// A descriptor may finish resolving while the session's access token rotates.
 pub(super) fn use_current_stream_bearer(
     ctx: &crate::context::AppContext,
@@ -535,5 +629,407 @@ mod remap_integration_tests {
             Some((30_000, 120_000))
         );
         let _ = server.join();
+    }
+}
+
+/// The session a desktop opening streams under, checked against the two shapes the backend
+/// accepts and, wherever libmpv can run, against the wire itself.
+#[cfg(test)]
+mod playback_session_tests {
+    use super::*;
+    use adult_hub_client::{AdultHubClient, PlaybackDescriptorDto};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Every test here reads and writes the one process-wide slot, so they take turns.
+    static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const ID: &str = "0e9d3f1a-2b4c-4d5e-8f90-112233445566";
+    const OTHER: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn slot() -> std::sync::MutexGuard<'static, ()> {
+        SLOT.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn session_lines(lines: &[String]) -> Vec<&String> {
+        lines
+            .iter()
+            .filter(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case(PLAYBACK_SESSION_HEADER))
+            })
+            .collect()
+    }
+
+    /// The request line plus every header line of one connection.
+    fn request_lines(request: &str) -> Vec<String> {
+        request
+            .lines()
+            .take_while(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn header_value(lines: &[String], wanted: &str) -> Option<String> {
+        lines.iter().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case(wanted)
+                .then(|| value.trim().to_string())
+        })
+    }
+
+    fn read_head(stream: &mut TcpStream) -> String {
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while bytes.len() < 65536 {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    bytes.extend_from_slice(&chunk[..read]);
+                    if bytes
+                        .windows(4)
+                        .any(|window| window == b"\r\n\r\n".as_slice())
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// A synthesised WAV, so libmpv has real bytes to read and nobody's material is involved.
+    fn pcm_wav(samples: u32) -> Vec<u8> {
+        let data_len = samples * 2;
+        let mut out: Vec<u8> = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&8000u32.to_le_bytes());
+        out.extend_from_slice(&16000u32.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend((0..samples).flat_map(|sample| (sample as i16).to_le_bytes()));
+        out
+    }
+
+    fn serve(stream: &mut TcpStream, body: &[u8], request: &str) {
+        let start = request
+            .lines()
+            .skip(1)
+            .find(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case("range"))
+            })
+            .and_then(|line| line.split_once(':')?.1.trim().strip_prefix("bytes="))
+            .and_then(|spec| spec.split('-').next())
+            .and_then(|from| from.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(body.len().saturating_sub(1));
+        let reply = format!(
+            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len() - 1,
+            body.len(),
+            body.len() - start
+        );
+        let _ = stream.write_all(reply.as_bytes());
+        let _ = stream.write_all(&body[start..]);
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    }
+
+    fn wait_for(read: impl Fn() -> usize, done: impl Fn(usize) -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let value = read();
+            if done(value) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn an_opening_names_a_session_both_backend_routes_accept() {
+        let _guard = slot();
+        let session = new_playback_session();
+        assert_eq!(
+            session.len(),
+            36,
+            "a bare UUID, nothing derived from the viewer"
+        );
+        // The stream route takes `[A-Za-z0-9_-]{8,64}` (`playback_advice_scope.py`) and the
+        // report body the stricter `[A-Fa-f0-9-]{16,64}` (`desktop_api.py`); one id has to
+        // satisfy both or the ranges booked during playback and the report explaining them
+        // name two sessions.
+        assert!(session_id_is_usable(&session), "{session} is not shippable");
+        assert_ne!(
+            session,
+            new_playback_session(),
+            "two openings share nothing"
+        );
+        use_playback_session(Some(&session));
+        assert_eq!(
+            current_playback_session().as_deref(),
+            Some(session.as_str()),
+            "the slot holds the name this opening was given"
+        );
+    }
+
+    #[test]
+    fn the_headers_a_start_hands_mpv_carry_one_session_and_no_other() {
+        let _guard = slot();
+        let live = new_playback_session();
+        use_playback_session(Some(&live));
+        let headers = stream_headers_for_opening(
+            &[
+                "Authorization: Bearer stale_token".to_string(),
+                "User-Agent: AdultHub/1.0".to_string(),
+                format!("x-playback-session-id: {OTHER}"),
+            ],
+            &["Authorization: Bearer live_token".to_string()],
+            current_playback_session().as_deref(),
+        );
+        let named = session_lines(&headers);
+        assert_eq!(named.len(), 1, "one session per request, never a stack");
+        assert_eq!(named[0], &format!("{PLAYBACK_SESSION_HEADER}: {live}"));
+        assert!(headers.contains(&"Authorization: Bearer live_token".to_string()));
+        assert!(headers.contains(&"User-Agent: AdultHub/1.0".to_string()));
+        assert!(
+            !headers.iter().any(|line| line.contains("stale_token")),
+            "the outgoing token must not survive into this opening"
+        );
+        assert!(
+            !headers.iter().any(|line| line.contains(OTHER)),
+            "a name installed earlier must not be sent beside this opening's own"
+        );
+        assert!(
+            !headers.iter().any(|line| line.contains(',')),
+            "mpv splits http-header-fields on the comma"
+        );
+    }
+
+    #[test]
+    fn a_name_the_backend_would_drop_is_left_off_and_a_direct_opening_inherits_none() {
+        let _guard = slot();
+        let rejected: Vec<String> = vec![
+            String::new(),
+            "short".to_string(),
+            "z".repeat(7),                           // below both minimums
+            "z".repeat(65),                          // above both maximums
+            "not-hex-at-all-0000000000".to_string(), // stream charset, report charset no
+            format!("{ID} "),
+            format!("{ID},X-Other: 1"),
+        ];
+        for id in rejected {
+            assert!(!session_id_is_usable(&id), "{id:?} must never be sent");
+            let headers = stream_headers_for_opening(
+                &[],
+                &["Authorization: Bearer t".to_string()],
+                Some(id.as_str()),
+            );
+            assert!(
+                session_lines(&headers).is_empty(),
+                "{id:?} leaked a session header"
+            );
+        }
+        // A file played directly was not handed out by the resolver: its opening has no
+        // session, and the film that played before it must not be named in its requests.
+        use_playback_session(Some(ID));
+        assert_eq!(current_playback_session().as_deref(), Some(ID));
+        use_playback_session(None);
+        assert_eq!(current_playback_session(), None);
+        let headers = stream_headers_for_opening(
+            &[],
+            &["Authorization: Bearer t".to_string()],
+            current_playback_session().as_deref(),
+        );
+        assert!(session_lines(&headers).is_empty());
+    }
+
+    #[test]
+    fn an_opening_that_never_handed_a_file_over_leaves_the_live_session_alone() {
+        let _guard = slot();
+        let watching = new_playback_session();
+        // The viewer reached this film and mpv holds its file: the slot names this opening.
+        use_playback_session(Some(&watching));
+        // A resolve started earlier finishes now. It owns a name of its own, but publishing is
+        // the handoff's job and this request is no longer allowed to hand anything over.
+        let abandoned = new_playback_session();
+        let headers = stream_headers_for_opening(&[], &[], Some(abandoned.as_str()));
+        assert_eq!(
+            current_playback_session().as_deref(),
+            Some(watching.as_str()),
+            "a resolve that lost the race cannot rename the session on screen"
+        );
+        assert_eq!(
+            session_lines(&headers).len(),
+            1,
+            "the ranges it did open still name its own session"
+        );
+    }
+
+    #[test]
+    fn a_desktop_opening_streams_under_one_session_across_a_rotated_token() {
+        let _guard = slot();
+        let body = pcm_wav(24000);
+        let body_len = body.len();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let address = listener.local_addr().expect("the loopback address");
+        let _ = listener.set_nonblocking(true);
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        {
+            let seen = seen.clone();
+            let stopping = stopping.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !stopping.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let request = read_head(&mut stream);
+                    let is_stream = request
+                        .lines()
+                        .next()
+                        .is_some_and(|line| line.contains("/playback/stream/"));
+                    serve(&mut stream, &body, &request);
+                    if is_stream {
+                        seen.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(request_lines(&request));
+                    }
+                }
+            });
+        }
+        let sighted = || {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+        };
+
+        let session = new_playback_session();
+        use_playback_session(Some(&session));
+        let client = AdultHubClient::new(format!("http://{address}").as_str())
+            .expect("a client for the loopback server")
+            .with_token("test-token");
+        let descriptor = PlaybackDescriptorDto {
+            video_id: "telegram:wire".into(),
+            stream_path: Some("/api/v1/playback/stream/telegram%3Awire".into()),
+            mime_type: Some("audio/wav".into()),
+            duration_seconds: Some(3.0),
+            file_size_bytes: Some(body_len as u64),
+            width: None,
+            height: None,
+            renditions: Vec::new(),
+            sources: Vec::new(),
+        };
+        let (url, _method, required_headers) =
+            resolve_adult_hub_stream_target(&client, &descriptor, None)
+                .expect("the descriptor resolves to a same-origin stream");
+        let stream_prefix = format!("http://{address}/api/v1/playback/stream/");
+        assert!(url.starts_with(stream_prefix.as_str()));
+        let headers = stream_headers_for_opening(
+            &["Authorization: Bearer stale_token".to_string()],
+            &required_headers,
+            current_playback_session().as_deref(),
+        );
+        assert_eq!(session_lines(&headers).len(), 1);
+
+        let Ok(player) = adult_hub_player::Player::new() else {
+            log::warn!("libmpv is unavailable here: only the header list was checked");
+            stopping.store(true, Ordering::Relaxed);
+            return;
+        };
+        player
+            .load_with_start(&url, &headers, None)
+            .expect("mpv accepts the stream");
+        assert!(
+            wait_for(|| sighted(), |count| count >= 1),
+            "libmpv never opened the stream at all"
+        );
+        let opened = sighted();
+
+        // A seek has to reopen the stream once its token expired: the window the outgoing
+        // position leaves behind is only retireable while the incoming request names the same
+        // session, so a rotation moves the token and leaves the name exactly where it was.
+        player.rotate_stream_bearer("test-token", "rotated-token", |target| {
+            target == url.as_str()
+        });
+        player
+            .seek_absolute(0.4)
+            .expect("the seek after a rotation reopened the stream");
+        assert!(
+            wait_for(|| sighted(), |count| count >= opened + 1),
+            "the seek after a rotation never reached the server"
+        );
+
+        let sightings = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        stopping.store(true, Ordering::Relaxed);
+        assert!(
+            sightings.len() >= 2,
+            "an opening and its reopen are two connections, saw {}",
+            sightings.len()
+        );
+        let mut rotated = false;
+        for lines in &sightings {
+            let target = lines
+                .first()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or_default();
+            assert!(
+                target.starts_with("/api/v1/playback/stream/"),
+                "mpv asked for {target}"
+            );
+            assert!(
+                !target.contains(session.as_str()) && !target.contains("token"),
+                "the session and the token ride in headers, never in the address: {target}"
+            );
+            let named = session_lines(lines);
+            assert_eq!(
+                named.len(),
+                1,
+                "one session header per connection, got {lines:?}"
+            );
+            assert_eq!(
+                named[0],
+                &format!("{PLAYBACK_SESSION_HEADER}: {session}"),
+                "every range this stream opened names the session of its opening"
+            );
+            let auth = header_value(lines, "authorization").unwrap_or_default();
+            assert!(
+                !auth.contains("stale_token"),
+                "a superseded token leaked: {auth}"
+            );
+            rotated |= auth.contains("rotated-token");
+        }
+        assert!(
+            rotated,
+            "the reopen after a rotation did not carry the new token to the server"
+        );
+        assert_eq!(
+            current_playback_session().as_deref(),
+            Some(session.as_str()),
+            "a seek inside one opening stays inside one session"
+        );
     }
 }
