@@ -335,8 +335,7 @@ pub(crate) fn reprice_ceiling_for_rendition(
                 "Player",
                 &format!(
                     "Buffer ceiling re-priced for {item_id}: max_bytes={}, wait={}s",
-                    effective.demuxer_max_bytes,
-                    effective.cache_pause_wait
+                    effective.demuxer_max_bytes, effective.cache_pause_wait
                 ),
             );
         }
@@ -716,7 +715,12 @@ mod tests {
         for (bound_to, age, bitrate, why) in [
             (Some("film-a"), ADVICE_TTL, incoming, "an expired advice"),
             (Some("film-b"), FRESH, incoming, "another film's advice"),
-            (Some("film-a"), FRESH, None, "a rendition with no reported size"),
+            (
+                Some("film-a"),
+                FRESH,
+                None,
+                "a rendition with no reported size",
+            ),
         ] {
             assert_eq!(
                 decide(

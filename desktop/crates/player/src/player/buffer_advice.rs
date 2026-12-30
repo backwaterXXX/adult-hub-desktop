@@ -77,7 +77,9 @@ impl EffectiveBuffer {
     /// remembers them, every `loadfile` silently returned the player to the profile's
     /// own budget, so the advice governed no stream at all.
     pub fn for_stream_reload(installed: Option<&Self>, profile: BufferProfile) -> Self {
-        installed.cloned().unwrap_or_else(|| Self::from_profile(profile))
+        installed
+            .cloned()
+            .unwrap_or_else(|| Self::from_profile(profile))
     }
 }
 

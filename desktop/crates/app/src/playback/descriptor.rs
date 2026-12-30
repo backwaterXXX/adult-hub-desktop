@@ -414,19 +414,34 @@ mod tests {
 
         let playing = descriptor(Some(100.0), Some(200_000_000));
         // 200 MB over 100 s is 16 Mbps, which is what the start path already prices at.
-        assert_eq!(rendition_bitrate_bps(&playing, "original"), Some(16_000_000.0));
+        assert_eq!(
+            rendition_bitrate_bps(&playing, "original"),
+            Some(16_000_000.0)
+        );
         // Every rendition is a smaller stream, so its ceiling has to shrink with it.
         assert_eq!(rendition_bitrate_bps(&playing, "720p"), Some(4_800_000.0));
         assert_eq!(rendition_bitrate_bps(&playing, "1080p"), Some(9_600_000.0));
         // A rendition behind a source row is still the rendition that will play.
-        assert_eq!(rendition_bitrate_bps(&playing, "mirror-480p"), Some(2_400_000.0));
+        assert_eq!(
+            rendition_bitrate_bps(&playing, "mirror-480p"),
+            Some(2_400_000.0)
+        );
         // Never a price invented from the original's size for a stream nobody measured.
         assert_eq!(rendition_bitrate_bps(&playing, "sizeless"), None);
         assert_eq!(rendition_bitrate_bps(&playing, "4k"), None);
         // No seconds to divide a size into, or a zero-length file, is no price either.
-        assert_eq!(rendition_bitrate_bps(&descriptor(None, Some(200_000_000)), "720p"), None);
-        assert_eq!(rendition_bitrate_bps(&descriptor(Some(0.0), None), "original"), None);
-        assert_eq!(rendition_bitrate_bps(&descriptor(Some(100.0), Some(0)), "original"), None);
+        assert_eq!(
+            rendition_bitrate_bps(&descriptor(None, Some(200_000_000)), "720p"),
+            None
+        );
+        assert_eq!(
+            rendition_bitrate_bps(&descriptor(Some(0.0), None), "original"),
+            None
+        );
+        assert_eq!(
+            rendition_bitrate_bps(&descriptor(Some(100.0), Some(0)), "original"),
+            None
+        );
     }
 
     #[test]
