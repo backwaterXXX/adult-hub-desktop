@@ -1104,3 +1104,301 @@ fn the_random_tab_keeps_its_shuffle_sequence_in_the_page_state() {
     assert!(page.random_seed.is_none());
     assert_eq!(page.next_start, 0);
 }
+
+/// Seconds -> `runtime_ticks`, the unit the client carries a duration in.
+fn runtime_seconds(seconds: i64) -> Option<i64> {
+    Some(seconds * 10_000_000)
+}
+
+/// A history row with a runtime given in seconds.
+fn runtime_item(id: &str, title: &str, seconds: i64) -> TvItem {
+    TvItem {
+        runtime_ticks: runtime_seconds(seconds),
+        ..catalog_item(id, title)
+    }
+}
+
+#[test]
+fn watch_history_title_sort_follows_the_requested_direction() {
+    use super::fetch::sort_watch_history;
+
+    // Regression: the list was sorted A-Z and then reversed whenever ascending
+    // was *not* selected, so the two chips were swapped.
+    let rows = || {
+        vec![
+            runtime_item("3", "Cherry", 60),
+            runtime_item("1", "apple", 60),
+            runtime_item("2", "Banana", 60),
+        ]
+    };
+
+    let mut ascending = rows();
+    sort_watch_history(&mut ascending, 1, false);
+    assert_eq!(catalog_ids(&ascending), vec!["1", "2", "3"]);
+
+    let mut descending = rows();
+    sort_watch_history(&mut descending, 1, true);
+    assert_eq!(catalog_ids(&descending), vec!["3", "2", "1"]);
+}
+
+#[test]
+fn watch_history_duration_sort_keeps_unknown_runtimes_last() {
+    use super::fetch::sort_watch_history;
+
+    // `unwrap_or(0)` made a row with no reported runtime the shortest film in
+    // the list; the endpoint puts unknown durations last in both directions.
+    let rows = || {
+        vec![
+            catalog_item("x", "no duration on record"),
+            runtime_item("b", "twenty minutes", 20 * 60),
+            runtime_item("a", "five minutes", 5 * 60),
+            catalog_item("y", "also unknown"),
+        ]
+    };
+
+    let mut ascending = rows();
+    sort_watch_history(&mut ascending, 2, false);
+    assert_eq!(catalog_ids(&ascending), vec!["a", "b", "x", "y"]);
+
+    let mut descending = rows();
+    sort_watch_history(&mut descending, 2, true);
+    assert_eq!(catalog_ids(&descending), vec!["b", "a", "x", "y"]);
+}
+
+#[test]
+fn watch_history_ties_never_depend_on_the_order_rows_arrived_in() {
+    use super::fetch::sort_watch_history;
+
+    // Equal titles and equal runtimes used to flip with the reverse step, so the
+    // same row could land on two different pages. The id breaks every tie the
+    // way the endpoint does, independent of direction.
+    let rows = || {
+        vec![
+            runtime_item("z-9", "Same", 10 * 60),
+            runtime_item("z-1", "same", 10 * 60),
+            runtime_item("z-5", "SAME", 10 * 60),
+        ]
+    };
+
+    for descending in [false, true] {
+        let mut by_title = rows();
+        by_title.reverse();
+        sort_watch_history(&mut by_title, 1, descending);
+        assert_eq!(catalog_ids(&by_title), vec!["z-1", "z-5", "z-9"]);
+
+        let mut by_duration = rows();
+        by_duration.rotate_right(1);
+        sort_watch_history(&mut by_duration, 2, descending);
+        assert_eq!(catalog_ids(&by_duration), vec!["z-1", "z-5", "z-9"]);
+    }
+}
+
+#[test]
+fn watch_history_last_watched_keeps_the_server_order() {
+    use super::fetch::sort_watch_history;
+
+    // A catalog row carries no watch timestamp, so ordering this list here could
+    // only guess; the direction is asked of the server instead.
+    let rows = || {
+        vec![
+            runtime_item("newest", "Watched last", 60),
+            runtime_item("middle", "Watched before", 60),
+            runtime_item("oldest", "Watched first", 60),
+        ]
+    };
+
+    for descending in [true, false] {
+        let mut ordered = rows();
+        sort_watch_history(&mut ordered, 0, descending);
+        assert_eq!(catalog_ids(&ordered), vec!["newest", "middle", "oldest"]);
+    }
+}
+
+#[test]
+fn offline_watch_history_answers_both_directions() {
+    use super::fetch::order_local_watch_history;
+
+    // The local table hands out rows newest first. An ascending list has to be
+    // that order reversed, which the old code never did for this chip.
+    let stored = || {
+        vec![
+            runtime_item("newest", "C", 60),
+            runtime_item("middle", "B", 60),
+            runtime_item("oldest", "A", 60),
+        ]
+    };
+    assert_eq!(
+        catalog_ids(&order_local_watch_history(stored(), 0, true)),
+        vec!["newest", "middle", "oldest"]
+    );
+    assert_eq!(
+        catalog_ids(&order_local_watch_history(stored(), 0, false)),
+        vec!["oldest", "middle", "newest"]
+    );
+    // A picked key wins over the stored order in both directions.
+    assert_eq!(
+        catalog_ids(&order_local_watch_history(stored(), 1, false)),
+        vec!["oldest", "middle", "newest"]
+    );
+    assert_eq!(
+        catalog_ids(&order_local_watch_history(stored(), 1, true)),
+        vec!["newest", "middle", "oldest"]
+    );
+}
+
+#[test]
+fn watch_history_paging_walks_every_page_without_repeating_a_row() {
+    use super::fetch::page_watch_history;
+
+    // The list used to be cut at 100 rows, so anything older was unreachable.
+    // Walk the whole history page by page the way the tab does.
+    let history = (0..230u32)
+        .map(|index| {
+            runtime_item(
+                &format!("id-{index:03}"),
+                &format!("title-{index:03}"),
+                i64::from(index) * 60,
+            )
+        })
+        .collect::<Vec<_>>();
+    let expected = history
+        .iter()
+        .map(|item| item.id.clone())
+        .collect::<Vec<_>>();
+
+    let mut start = 0usize;
+    let mut seen: Vec<String> = Vec::new();
+    let mut pages = 0usize;
+    let mut previous_start = usize::MAX;
+    loop {
+        assert!(start != previous_start, "the history cursor must advance");
+        previous_start = start;
+        let page = page_watch_history(history.clone(), start);
+        assert_eq!(page.total_count, 230);
+        assert_eq!(page.items.len(), CATALOG_PAGE_SIZE.min(230 - start));
+        seen.extend(page.items.iter().map(|item| item.id.clone()));
+        pages += 1;
+        assert!(pages <= 10, "paging must terminate");
+        if !page.has_more {
+            break;
+        }
+        assert!(page.next_start > start);
+        start = page.next_start;
+    }
+
+    assert_eq!(pages, 5, "230 rows are five pages of 50");
+    assert_eq!(seen, expected, "no row repeated, no row dropped");
+}
+
+#[test]
+fn watch_history_reaches_the_rows_beyond_the_old_hundred_row_cap() {
+    use super::fetch::page_watch_history;
+
+    let history = (0..140u32)
+        .map(|index| runtime_item(&format!("id-{index:03}"), "title", 60))
+        .collect::<Vec<_>>();
+    let tail = page_watch_history(history, 100);
+    assert_eq!(tail.items.len(), 40);
+    assert_eq!(tail.items[0].id, "id-100");
+    assert_eq!(tail.next_start, 140);
+    assert!(!tail.has_more);
+}
+
+#[test]
+fn history_gather_walk_only_moves_forward_and_stays_bounded() {
+    use super::fetch::{HISTORY_GATHER_MAX_ROWS, plan_history_gather};
+
+    // A page that says more rows exist continues at the first unseen row.
+    assert_eq!(plan_history_gather(200, true), Some(200));
+    // The last page ends the walk, so a short history costs one request.
+    assert_eq!(plan_history_gather(200, false), None);
+    assert_eq!(plan_history_gather(19, false), None);
+    // The bound stops a huge history from becoming an unbounded walk.
+    assert_eq!(plan_history_gather(HISTORY_GATHER_MAX_ROWS, true), None);
+
+    let mut offsets = Vec::new();
+    let mut collected = 0usize;
+    while let Some(offset) = plan_history_gather(collected, true) {
+        offsets.push(offset);
+        collected = (collected + 200).min(HISTORY_GATHER_MAX_ROWS);
+    }
+    assert_eq!(offsets.first(), Some(&0));
+    assert!(offsets.windows(2).all(|pair| pair[1] > pair[0]));
+    assert_eq!(offsets.len(), HISTORY_GATHER_MAX_ROWS / 200);
+}
+
+#[test]
+fn only_title_and_duration_history_sorts_gather_the_whole_list() {
+    use super::fetch::history_is_locally_sorted;
+
+    // "Last watched" is a server order, so it pages without a history walk.
+    assert!(!history_is_locally_sorted(0));
+    assert!(history_is_locally_sorted(1));
+    assert!(history_is_locally_sorted(2));
+    // A stale persisted chip falls back to the server order.
+    assert!(!history_is_locally_sorted(3));
+}
+
+#[test]
+fn duration_bucket_edges_are_closed_and_never_overlap() {
+    use super::filters::{
+        LONG_MIN_SECONDS, MEDIUM_MAX_SECONDS, MEDIUM_MIN_SECONDS, SHORT_MAX_SECONDS,
+    };
+
+    // The endpoint compares durations with closed bounds (`min_duration >= x`,
+    // `max_duration <= y`), so the chips have to hand the boundary second over
+    // rather than leave a gap or claim it twice.
+    assert_eq!(SHORT_MAX_SECONDS + 1, MEDIUM_MIN_SECONDS);
+    assert_eq!(MEDIUM_MAX_SECONDS + 1, LONG_MIN_SECONDS);
+
+    // 15 minutes +/- 1s and 60 minutes +/- 1s, each in exactly one bucket.
+    for (seconds, expected) in [
+        (SHORT_MAX_SECONDS - 1, 1),
+        (SHORT_MAX_SECONDS, 1),
+        (MEDIUM_MIN_SECONDS, 2),
+        (MEDIUM_MIN_SECONDS + 1, 2),
+        (MEDIUM_MAX_SECONDS - 1, 2),
+        (MEDIUM_MAX_SECONDS, 2),
+        (LONG_MIN_SECONDS, 3),
+        (LONG_MIN_SECONDS + 1, 3),
+    ] {
+        let buckets = (1..=3u8)
+            .filter(|bucket| duration_bucket_accepts(*bucket, runtime_seconds(seconds)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            buckets,
+            vec![expected],
+            "{seconds}s must land in bucket {expected} only"
+        );
+    }
+}
+
+#[test]
+fn duration_bucket_no_longer_leaks_sub_minute_runtimes_into_every_chip() {
+    // A 45-second clip rounded down to "0 minutes", which the rule read as "no
+    // duration on record", so it stayed visible under Short, Medium and Long.
+    assert_eq!(
+        (1..=3u8)
+            .filter(|bucket| duration_bucket_accepts(*bucket, runtime_seconds(45)))
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert!(!duration_bucket_accepts(2, runtime_seconds(59)));
+    assert!(!duration_bucket_accepts(3, runtime_seconds(1)));
+}
+
+#[test]
+fn duration_bucket_keeps_missing_durations_visible_and_stale_chips_harmless() {
+    // Deliberate divergence from the endpoint, kept: it drops a NULL duration,
+    // which would empty a grid the user filtered by length.
+    for bucket in 1..=3u8 {
+        assert!(duration_bucket_accepts(bucket, None));
+        assert!(
+            duration_bucket_accepts(bucket, Some(0)),
+            "a zero-length runtime is a missing duration, not a short clip"
+        );
+        assert!(duration_bucket_accepts(bucket, Some(-60_000_000)));
+    }
+    assert!(duration_bucket_accepts(9, runtime_seconds(30)));
+    assert!(duration_bucket_accepts(0, runtime_seconds(30)));
+}

@@ -155,6 +155,99 @@ pub(super) fn build_videos_query<'a>(
     }
 }
 
+/// Rows asked for per request while gathering watch history. The catalog
+/// endpoint clamps `limit` to 200, so a larger page would come back smaller and
+/// the walk would mistake that for the last row.
+pub(super) const HISTORY_FETCH_LIMIT: u64 = 200;
+
+/// Most rows a locally ordered history list gathers. Ordering watched rows by
+/// title or runtime has no server counterpart, so every row has to be seen
+/// before the list can be cut; this is where a very long history stops costing
+/// more requests. Rows are gathered in the requested order, so the tail the
+/// bound drops is the least relevant part of the history.
+pub(super) const HISTORY_GATHER_MAX_ROWS: usize = 2_000;
+
+/// Next offset of the history gather walk, or `None` once it is complete. Pure
+/// so the paging arithmetic (forward only, bounded, stops on the last page) is
+/// testable without a server.
+pub(super) fn plan_history_gather(collected: usize, has_more: bool) -> Option<u64> {
+    (has_more && collected < HISTORY_GATHER_MAX_ROWS).then_some(collected as u64)
+}
+
+/// Whether a history list has to be ordered here rather than by the server.
+///
+/// The videos endpoint takes one sort key, so `last_watched` cannot also be
+/// ordered by title or runtime.
+pub(super) fn history_is_locally_sorted(sort: u8) -> bool {
+    matches!(sort, 1 | 2)
+}
+
+/// Order a watch-history list by the chip the user picked.
+///
+/// Reversing an ascending list instead of choosing the direction would flip the
+/// ties as well, so every rule is spelled out here: the direction applies to
+/// the picked key, a row that cannot answer it is kept last in both directions
+/// (the endpoint orders `duration` with `NULLS LAST`, it does not treat an
+/// unknown runtime as zero) and every tie falls back to the row id ascending,
+/// which makes the same rows page identically on every request.
+pub(super) fn sort_watch_history(items: &mut [TvItem], sort: u8, descending: bool) {
+    let by_key = |order: std::cmp::Ordering| {
+        if descending { order.reverse() } else { order }
+    };
+    match sort {
+        1 => items.sort_by(|a, b| {
+            by_key(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        }),
+        2 => items.sort_by(|a, b| match (a.runtime_ticks, b.runtime_ticks) {
+            (None, None) => a.id.cmp(&b.id),
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(left), Some(right)) => by_key(left.cmp(&right)).then_with(|| a.id.cmp(&b.id)),
+        }),
+        // "Last watched" keeps the server order: the timestamp itself is not
+        // part of a catalog row, so re-ordering it here could only guess.
+        _ => {}
+    }
+}
+
+/// Order the rows of the local watch-history table for the offline list.
+///
+/// Storage keeps them newest first and a stored row carries no runtime the
+/// client could re-key on, so an ascending "last watched" is that order
+/// reversed; the title and duration chips are ordered by [`sort_watch_history`]
+/// instead, which reads the direction itself.
+pub(super) fn order_local_watch_history(
+    mut rows: Vec<TvItem>,
+    sort: u8,
+    descending: bool,
+) -> Vec<TvItem> {
+    if sort == 0 && !descending {
+        rows.reverse();
+    }
+    sort_watch_history(&mut rows, sort, descending);
+    rows
+}
+
+/// Cut one page out of a fully ordered, already filtered history list.
+pub(super) fn page_watch_history(rows: Vec<TvItem>, start_index: usize) -> CatalogPage {
+    let total_count = rows.len();
+    let items = rows
+        .into_iter()
+        .skip(start_index)
+        .take(CATALOG_PAGE_SIZE)
+        .collect::<Vec<_>>();
+    let next_start = start_index + items.len();
+    CatalogPage {
+        items,
+        next_start,
+        total_count,
+        has_more: next_start < total_count,
+        supplemental_total: 0,
+        random_seed: None,
+    }
+}
+
 fn get_adult_hub_catalog_page(
     session: &Session,
     local_store: &LocalStore,
@@ -171,49 +264,98 @@ fn get_adult_hub_catalog_page(
 
     if category == "Watch History" {
         let query = query.trim().to_lowercase();
-        let history = client.get_catalog_videos(&CatalogVideosQuery {
-            limit: Some(100),
-            sort: Some("last_watched"),
-            ..Default::default()
-        });
-        let history = match history {
-            Ok(page) => page.items.into_iter().map(TvItem::from).collect(),
-            Err(_) => local_store
-                .get_watch_history(100)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|json| serde_json::from_str::<TvItem>(&json).ok())
-                .collect::<Vec<_>>(),
+        let gather = history_is_locally_sorted(filters.sort);
+        let limit = if gather {
+            HISTORY_FETCH_LIMIT
+        } else {
+            CATALOG_PAGE_SIZE as u64
         };
-        let mut history = history
-            .into_iter()
-            .filter(|item| item_matches_query(item, &query) && filters.accepts(item))
-            .collect::<Vec<_>>();
-        if filters.sort == 1 {
-            history.sort_by_key(|a| a.title.to_lowercase());
-        } else if filters.sort == 2 {
-            history.sort_by_key(|item| item.runtime_ticks.unwrap_or(0));
-        }
-        if !filters.descending && filters.sort != 0 {
-            history.reverse();
-        }
-        let total_count = history.len();
-        let mut items = history
-            .into_iter()
-            .skip(start_index)
-            .take(CATALOG_PAGE_SIZE)
-            .collect::<Vec<_>>();
-        let next_start = start_index + items.len();
-        hydrate_missing_titles(&client, &mut items, 20);
-        items.retain(|item| !has_unresolved_raw_title(item));
-        return Ok(CatalogPage {
-            items,
-            next_start,
-            total_count,
-            has_more: next_start < total_count,
-            supplemental_total: 0,
-            random_seed: None,
-        });
+        let history_request = |offset: u64| CatalogVideosQuery {
+            offset: Some(offset),
+            limit: Some(limit),
+            sort: Some("last_watched"),
+            // The server pins `last_watched` to newest first unless it is told
+            // otherwise, which made an ascending history render identical to a
+            // descending one.
+            direction: Some(if filters.descending { "desc" } else { "asc" }),
+            ..Default::default()
+        };
+        // A gathered list starts at the first watched row; a server-ordered one
+        // starts at the row the visible list stopped at.
+        let first_offset = if gather { 0 } else { start_index as u64 };
+        let mut page = match client.get_catalog_videos(&history_request(first_offset)) {
+            Ok(first) if gather => {
+                let mut rows = first
+                    .items
+                    .into_iter()
+                    .map(TvItem::from)
+                    .collect::<Vec<_>>();
+                let mut has_more = first.has_more;
+                while let Some(offset) = plan_history_gather(rows.len(), has_more) {
+                    match client.get_catalog_videos(&history_request(offset)) {
+                        Ok(more) => {
+                            let added = more.items.len();
+                            has_more = more.has_more;
+                            rows.extend(more.items.into_iter().map(TvItem::from));
+                            // A page that answers no row would restart the walk
+                            // at the same offset; stopping keeps the list short
+                            // instead of looping over it forever.
+                            if added == 0 {
+                                break;
+                            }
+                        }
+                        // A failed range keeps what was gathered so far rather
+                        // than emptying the tab.
+                        Err(_) => break,
+                    }
+                }
+                let mut history = rows
+                    .into_iter()
+                    .filter(|item| item_matches_query(item, &query) && filters.accepts(item))
+                    .collect::<Vec<_>>();
+                sort_watch_history(&mut history, filters.sort, filters.descending);
+                page_watch_history(history, start_index)
+            }
+            // "Last watched" is already the order the user asked for, so the
+            // window can come straight from the server: no history walk and no
+            // cap on how far back the list goes.
+            Ok(first) => {
+                let server_rows = first.items.len();
+                let items = first
+                    .items
+                    .into_iter()
+                    .map(TvItem::from)
+                    .filter(|item| item_matches_query(item, &query) && filters.accepts(item))
+                    .collect::<Vec<_>>();
+                CatalogPage {
+                    items,
+                    next_start: start_index + server_rows,
+                    total_count: first.total_count as usize,
+                    has_more: first.has_more && server_rows > 0,
+                    supplemental_total: 0,
+                    random_seed: None,
+                }
+            }
+            Err(_) => {
+                // Offline, or a server without `last_watched`. The local table
+                // keeps the newest 100 rows per account by design, so this asks
+                // for everything it holds rather than a page of it.
+                let rows = local_store
+                    .get_watch_history(HISTORY_GATHER_MAX_ROWS)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|json| serde_json::from_str::<TvItem>(&json).ok())
+                    .collect::<Vec<_>>();
+                let history = order_local_watch_history(rows, filters.sort, filters.descending)
+                    .into_iter()
+                    .filter(|item| item_matches_query(item, &query) && filters.accepts(item))
+                    .collect::<Vec<_>>();
+                page_watch_history(history, start_index)
+            }
+        };
+        hydrate_missing_titles(&client, &mut page.items, 20);
+        page.items.retain(|item| !has_unresolved_raw_title(item));
+        return Ok(page);
     }
 
     if category == "Categories" {
