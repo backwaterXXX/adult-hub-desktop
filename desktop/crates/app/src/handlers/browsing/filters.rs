@@ -293,6 +293,15 @@ impl CatalogFilters {
     }
 }
 
+/// Catalog duration bucket edges in seconds. The endpoint compares durations
+/// with closed bounds (`min_duration` is `>=`, `max_duration` is `<=`), so the
+/// buckets are stated the same way: Short ends one second before 15:00, Medium
+/// covers 15:00 through 60:00 and Long starts at 60:01.
+pub(crate) const SHORT_MAX_SECONDS: i64 = 15 * 60 - 1;
+pub(crate) const MEDIUM_MIN_SECONDS: i64 = 15 * 60;
+pub(crate) const MEDIUM_MAX_SECONDS: i64 = 60 * 60;
+pub(crate) const LONG_MIN_SECONDS: i64 = 60 * 60 + 1;
+
 /// The duration bucket rule shared by the catalog chips and the channel
 /// filter (one implementation, so both surfaces agree).
 ///
@@ -301,21 +310,26 @@ impl CatalogFilters {
 /// from every bucket, emptying the grid instead of filtering it. Otherwise
 /// 1 = under 15 minutes, 2 = 15-60 minutes, 3 = over 60 minutes; any other
 /// value (a stale persisted filter) also keeps the row.
+///
+/// The comparison is in seconds rather than whole minutes because truncating
+/// first moved 60:01 into the middle bucket and, worse, put every clip shorter
+/// than a minute in all three buckets at once: a rounded-down `0` was read as
+/// "no duration on record".
 pub(crate) fn duration_bucket_accepts(bucket: u8, runtime_ticks: Option<i64>) -> bool {
     if bucket == 0 {
         return true;
     }
-    let Some(minutes) = runtime_ticks.map(|ticks| ticks / 10_000_000 / 60) else {
+    let Some(seconds) = runtime_ticks.map(|ticks| ticks / 10_000_000) else {
         return true;
     };
-    if minutes <= 0 {
+    if seconds <= 0 {
         // A zero-length runtime is a missing duration, not a short clip.
         return true;
     }
     match bucket {
-        1 => (1..=14).contains(&minutes),
-        2 => (15..=60).contains(&minutes),
-        3 => minutes > 60,
+        1 => seconds <= SHORT_MAX_SECONDS,
+        2 => (MEDIUM_MIN_SECONDS..=MEDIUM_MAX_SECONDS).contains(&seconds),
+        3 => seconds >= LONG_MIN_SECONDS,
         _ => true,
     }
 }
