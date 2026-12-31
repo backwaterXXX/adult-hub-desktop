@@ -156,9 +156,9 @@ pub(super) fn build_videos_query<'a>(
 }
 
 /// Rows asked for per request while gathering watch history. The catalog
-/// endpoint clamps `limit` to 200, so a larger page would come back smaller and
-/// the walk would mistake that for the last row.
-pub(super) const HISTORY_FETCH_LIMIT: u64 = 200;
+/// videos endpoint validates `limit` as `1..=100` and rejects larger pages
+/// with HTTP 422, so history paging walks forward in chunks of at most 100.
+pub(super) const HISTORY_FETCH_LIMIT: u64 = 100;
 
 /// Most rows a locally ordered history list gathers. Ordering watched rows by
 /// title or runtime has no server counterpart, so every row has to be seen
@@ -172,6 +172,32 @@ pub(super) const HISTORY_GATHER_MAX_ROWS: usize = 2_000;
 /// testable without a server.
 pub(super) fn plan_history_gather(collected: usize, has_more: bool) -> Option<u64> {
     (has_more && collected < HISTORY_GATHER_MAX_ROWS).then_some(collected as u64)
+}
+
+/// One catalog videos request for the Watch History tab.
+///
+/// Kept pure so unit tests verify the request shape (`limit <= 100`,
+/// `sort = last_watched`, explicit `direction`) without a server.
+pub(super) fn build_history_query(
+    offset: u64,
+    gather: bool,
+    descending: bool,
+) -> adult_hub_client::CatalogVideosQuery<'static> {
+    let limit = if gather {
+        HISTORY_FETCH_LIMIT
+    } else {
+        CATALOG_PAGE_SIZE as u64
+    };
+    adult_hub_client::CatalogVideosQuery {
+        offset: Some(offset),
+        limit: Some(limit),
+        sort: Some("last_watched"),
+        // The server pins `last_watched` to newest first unless it is told
+        // otherwise, which made an ascending history render identical to a
+        // descending one.
+        direction: Some(if descending { "desc" } else { "asc" }),
+        ..Default::default()
+    }
 }
 
 /// Whether a history list has to be ordered here rather than by the server.
@@ -265,21 +291,7 @@ fn get_adult_hub_catalog_page(
     if category == "Watch History" {
         let query = query.trim().to_lowercase();
         let gather = history_is_locally_sorted(filters.sort);
-        let limit = if gather {
-            HISTORY_FETCH_LIMIT
-        } else {
-            CATALOG_PAGE_SIZE as u64
-        };
-        let history_request = |offset: u64| CatalogVideosQuery {
-            offset: Some(offset),
-            limit: Some(limit),
-            sort: Some("last_watched"),
-            // The server pins `last_watched` to newest first unless it is told
-            // otherwise, which made an ascending history render identical to a
-            // descending one.
-            direction: Some(if filters.descending { "desc" } else { "asc" }),
-            ..Default::default()
-        };
+        let history_request = |offset| build_history_query(offset, gather, filters.descending);
         // A gathered list starts at the first watched row; a server-ordered one
         // starts at the row the visible list stopped at.
         let first_offset = if gather { 0 } else { start_index as u64 };

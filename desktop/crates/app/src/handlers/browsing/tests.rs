@@ -1305,26 +1305,86 @@ fn watch_history_reaches_the_rows_beyond_the_old_hundred_row_cap() {
 }
 
 #[test]
+fn history_query_respects_server_limit_and_direction() {
+    use super::fetch::{HISTORY_FETCH_LIMIT, build_history_query};
+
+    let gathered_desc = build_history_query(0, true, true);
+    assert_eq!(gathered_desc.offset, Some(0));
+    assert_eq!(gathered_desc.limit, Some(HISTORY_FETCH_LIMIT));
+    assert_eq!(gathered_desc.limit, Some(100));
+    assert_eq!(gathered_desc.sort, Some("last_watched"));
+    assert_eq!(gathered_desc.direction, Some("desc"));
+
+    let gathered_asc = build_history_query(100, true, false);
+    assert_eq!(gathered_asc.offset, Some(100));
+    assert_eq!(gathered_asc.limit, Some(100));
+    assert_eq!(gathered_asc.sort, Some("last_watched"));
+    assert_eq!(gathered_asc.direction, Some("asc"));
+
+    let paged_desc = build_history_query(50, false, true);
+    assert_eq!(paged_desc.offset, Some(50));
+    assert_eq!(paged_desc.limit, Some(CATALOG_PAGE_SIZE as u64));
+    assert!(
+        paged_desc
+            .limit
+            .is_some_and(|limit| (1..=100).contains(&limit))
+    );
+    assert_eq!(paged_desc.sort, Some("last_watched"));
+    assert_eq!(paged_desc.direction, Some("desc"));
+}
+
+#[test]
 fn history_gather_walk_only_moves_forward_and_stays_bounded() {
-    use super::fetch::{HISTORY_GATHER_MAX_ROWS, plan_history_gather};
+    use super::fetch::{
+        HISTORY_FETCH_LIMIT, HISTORY_GATHER_MAX_ROWS, build_history_query, plan_history_gather,
+    };
+
+    let query = build_history_query(0, true, true);
+    let page_limit = query.limit.expect("gather query must send a limit") as usize;
+    assert_eq!(page_limit, HISTORY_FETCH_LIMIT as usize);
+    assert!(
+        (1..=100).contains(&page_limit),
+        "history fetch limit must stay within the catalog API's 1..=100 contract"
+    );
 
     // A page that says more rows exist continues at the first unseen row.
-    assert_eq!(plan_history_gather(200, true), Some(200));
+    assert_eq!(
+        plan_history_gather(page_limit, true),
+        Some(page_limit as u64)
+    );
+    // A partial page with more rows still advances by the rows actually received.
+    assert_eq!(plan_history_gather(37, true), Some(37));
     // The last page ends the walk, so a short history costs one request.
-    assert_eq!(plan_history_gather(200, false), None);
+    assert_eq!(plan_history_gather(page_limit, false), None);
     assert_eq!(plan_history_gather(19, false), None);
-    // The bound stops a huge history from becoming an unbounded walk.
+    // The walk still reaches the row right before the original 2,000-row ceiling
+    // and stops once that ceiling is reached.
+    assert_eq!(
+        plan_history_gather(HISTORY_GATHER_MAX_ROWS - 1, true),
+        Some((HISTORY_GATHER_MAX_ROWS - 1) as u64)
+    );
     assert_eq!(plan_history_gather(HISTORY_GATHER_MAX_ROWS, true), None);
 
     let mut offsets = Vec::new();
     let mut collected = 0usize;
     while let Some(offset) = plan_history_gather(collected, true) {
+        let query = build_history_query(offset, true, true);
+        let step = query.limit.expect("gather query must send a limit") as usize;
+        assert!((1..=100).contains(&step));
         offsets.push(offset);
-        collected = (collected + 200).min(HISTORY_GATHER_MAX_ROWS);
+        collected = (collected + step).min(HISTORY_GATHER_MAX_ROWS);
     }
     assert_eq!(offsets.first(), Some(&0));
-    assert!(offsets.windows(2).all(|pair| pair[1] > pair[0]));
-    assert_eq!(offsets.len(), HISTORY_GATHER_MAX_ROWS / 200);
+    let last_offset = (HISTORY_GATHER_MAX_ROWS - page_limit) as u64;
+    assert_eq!(offsets.last(), Some(&last_offset));
+    assert!(
+        offsets
+            .windows(2)
+            .all(|pair| pair[1] == pair[0] + page_limit as u64)
+    );
+    assert_eq!(offsets.len(), HISTORY_GATHER_MAX_ROWS / page_limit);
+    assert_eq!(collected, 2_000);
+    assert_eq!(offsets.len(), 20);
 }
 
 #[test]
@@ -1401,4 +1461,612 @@ fn duration_bucket_keeps_missing_durations_visible_and_stale_chips_harmless() {
     }
     assert!(duration_bucket_accepts(9, runtime_seconds(30)));
     assert!(duration_bucket_accepts(0, runtime_seconds(30)));
+}
+
+mod watch_history_contract_regression {
+    use super::super::CATALOG_PAGE_SIZE;
+    use super::super::fetch::get_catalog_page_with_empty_page_fetch;
+    use super::super::filters::CatalogFilters;
+    use super::catalog_item;
+    use adult_hub_storage::{LocalStore, Session};
+    use std::collections::HashSet;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+
+    const HARD_API_LIMIT: u64 = 100;
+
+    #[derive(Clone)]
+    struct MockVideoRecord {
+        id: String,
+        title: String,
+        duration_seconds: u64,
+        last_watched_rank: usize,
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedCatalogRequest {
+        offset: Option<u64>,
+        limit: Option<u64>,
+        sort: Option<String>,
+        direction: Option<String>,
+        status: u16,
+    }
+
+    struct ParsedCatalogQuery {
+        path: String,
+        offset: Option<u64>,
+        limit: Option<u64>,
+        sort: Option<String>,
+        direction: Option<String>,
+    }
+
+    struct MockCatalogServer {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        requests: Arc<Mutex<Vec<RecordedCatalogRequest>>>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl MockCatalogServer {
+        fn start(records: Vec<MockVideoRecord>, expected_token: &str) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock catalog server");
+            let addr = listener.local_addr().expect("mock catalog server addr");
+            let stop = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+
+            let stop_worker = Arc::clone(&stop);
+            let requests_worker = Arc::clone(&requests);
+            let token = expected_token.to_string();
+
+            let handle = std::thread::spawn(move || {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_worker.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Some(raw_head) = read_http_request_head(&mut stream) else {
+                        continue;
+                    };
+                    let (status, body) =
+                        handle_catalog_request(&raw_head, &records, &token, &requests_worker);
+                    write_json_response(&mut stream, status, &body);
+                }
+            });
+
+            Self {
+                addr,
+                stop,
+                requests,
+                handle: Some(handle),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn take_requests(&self) -> Vec<RecordedCatalogRequest> {
+            std::mem::take(&mut *self.requests.lock().unwrap())
+        }
+    }
+
+    impl Drop for MockCatalogServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.len() >= 64 * 1024 {
+                        break;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        if raw.is_empty() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    fn status_reason(status: u16) -> &'static str {
+        match status {
+            200 => "200 OK",
+            400 => "400 Bad Request",
+            401 => "401 Unauthorized",
+            404 => "404 Not Found",
+            422 => "422 Unprocessable Entity",
+            _ => "500 Internal Server Error",
+        }
+    }
+
+    fn write_json_response(stream: &mut TcpStream, status: u16, body: &str) {
+        let header = format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            status_reason(status),
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn has_bearer_token(raw_head: &str, expected_token: &str) -> bool {
+        let expected = format!("Bearer {expected_token}");
+        raw_head.lines().skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case("authorization") && value.trim() == expected
+            })
+        })
+    }
+
+    fn parse_catalog_query(target: &str) -> Option<ParsedCatalogQuery> {
+        let parsed = url::Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
+        let path = parsed.path().to_string();
+        let mut offset = None;
+        let mut limit = None;
+        let mut sort = None;
+        let mut direction = None;
+        for (key, value) in parsed.query_pairs() {
+            match &*key {
+                "offset" => offset = value.parse::<u64>().ok(),
+                "limit" => limit = Some(value.parse::<u64>().unwrap_or(0)),
+                "sort" => sort = Some(value.into_owned()),
+                "direction" => direction = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+        Some(ParsedCatalogQuery {
+            path,
+            offset,
+            limit,
+            sort,
+            direction,
+        })
+    }
+
+    fn handle_catalog_request(
+        raw_head: &str,
+        records: &[MockVideoRecord],
+        expected_token: &str,
+        requests: &Mutex<Vec<RecordedCatalogRequest>>,
+    ) -> (u16, String) {
+        let request_line = raw_head.lines().next().unwrap_or("");
+        let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+        let Some(query) = parse_catalog_query(target) else {
+            return (400, r#"{"detail":"Bad request"}"#.to_string());
+        };
+        if query.path != "/api/v1/catalog/videos" {
+            return (404, r#"{"detail":"Not found"}"#.to_string());
+        }
+        if !has_bearer_token(raw_head, expected_token) {
+            return (401, r#"{"detail":"Unauthorized"}"#.to_string());
+        }
+
+        let effective_offset = query.offset.unwrap_or(0);
+        let effective_limit = query.limit.unwrap_or(50);
+
+        if effective_limit == 0 || effective_limit > HARD_API_LIMIT {
+            requests.lock().unwrap().push(RecordedCatalogRequest {
+                offset: query.offset,
+                limit: query.limit,
+                sort: query.sort,
+                direction: query.direction,
+                status: 422,
+            });
+            let detail = serde_json::json!({
+                "detail": [{
+                    "type": "less_than_equal",
+                    "loc": ["query", "limit"],
+                    "msg": "Input should be less than or equal to 100",
+                    "input": effective_limit,
+                }]
+            });
+            return (422, detail.to_string());
+        }
+
+        let descending = !matches!(query.direction.as_deref(), Some("asc"));
+        let mut ordered = records.to_vec();
+        if query.sort.as_deref() == Some("last_watched") {
+            ordered.sort_by(|a, b| {
+                let cmp = a.last_watched_rank.cmp(&b.last_watched_rank);
+                let dir_cmp = if descending { cmp.reverse() } else { cmp };
+                dir_cmp.then_with(|| a.id.cmp(&b.id))
+            });
+        } else {
+            ordered.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+
+        let total = ordered.len();
+        let start = usize::try_from(effective_offset)
+            .unwrap_or(total)
+            .min(total);
+        let limit_usize = usize::try_from(effective_limit).unwrap_or(usize::MAX);
+        let end = start.saturating_add(limit_usize).min(total);
+        let page_slice = &ordered[start..end];
+
+        let items_json = page_slice
+            .iter()
+            .map(|record| {
+                serde_json::json!({
+                    "id": record.id.clone(),
+                    "title": record.title.clone(),
+                    "duration_seconds": record.duration_seconds,
+                    "user_state": {
+                        "is_played": true,
+                        "last_watched_at": format!(
+                            "2026-12-31T00:{:02}:{:02}Z",
+                            record.last_watched_rank / 60,
+                            record.last_watched_rank % 60
+                        ),
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let body = serde_json::json!({
+            "items": items_json,
+            "total_count": total,
+            "offset": effective_offset,
+            "limit": effective_limit,
+            "has_more": end < total,
+        })
+        .to_string();
+
+        requests.lock().unwrap().push(RecordedCatalogRequest {
+            offset: query.offset,
+            limit: query.limit,
+            sort: query.sort,
+            direction: query.direction,
+            status: 200,
+        });
+
+        (200, body)
+    }
+
+    fn build_watch_history_dataset(count: usize) -> Vec<MockVideoRecord> {
+        (0..count)
+            .map(|index| {
+                let perm = (index * 73 + 19) % count;
+                let title = if index == 1 {
+                    "Shared Title".to_string()
+                } else if index + 1 == count {
+                    "shared title".to_string()
+                } else if index % 2 == 0 {
+                    format!("title-{perm:03}-{index:03}")
+                } else {
+                    format!("Title-{perm:03}-{index:03}")
+                };
+                let duration_seconds = if index == 0 || index + 1 == count {
+                    0
+                } else if index == 2 || index + 2 == count {
+                    600
+                } else {
+                    ((perm + 1) * 17) as u64
+                };
+                MockVideoRecord {
+                    id: format!("vid-{index:03}"),
+                    title,
+                    duration_seconds,
+                    last_watched_rank: index,
+                }
+            })
+            .collect()
+    }
+
+    fn expected_ids_by_title(records: &[MockVideoRecord], descending: bool) -> Vec<String> {
+        let mut sorted = records.to_vec();
+        sorted.sort_by(|a, b| {
+            let cmp = a.title.to_lowercase().cmp(&b.title.to_lowercase());
+            let ordered = if descending { cmp.reverse() } else { cmp };
+            ordered.then_with(|| a.id.cmp(&b.id))
+        });
+        sorted.into_iter().map(|r| r.id).collect()
+    }
+
+    fn expected_ids_by_duration(records: &[MockVideoRecord], descending: bool) -> Vec<String> {
+        let mut sorted = records.to_vec();
+        sorted.sort_by(|a, b| {
+            match (
+                (a.duration_seconds > 0).then_some(a.duration_seconds),
+                (b.duration_seconds > 0).then_some(b.duration_seconds),
+            ) {
+                (None, None) => a.id.cmp(&b.id),
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(left), Some(right)) => {
+                    let cmp = left.cmp(&right);
+                    let ordered = if descending { cmp.reverse() } else { cmp };
+                    ordered.then_with(|| a.id.cmp(&b.id))
+                }
+            }
+        });
+        sorted.into_iter().map(|r| r.id).collect()
+    }
+
+    fn expected_ids_by_last_watched(records: &[MockVideoRecord], descending: bool) -> Vec<String> {
+        let mut sorted = records.to_vec();
+        sorted.sort_by(|a, b| {
+            let cmp = a.last_watched_rank.cmp(&b.last_watched_rank);
+            let ordered = if descending { cmp.reverse() } else { cmp };
+            ordered.then_with(|| a.id.cmp(&b.id))
+        });
+        sorted.into_iter().map(|r| r.id).collect()
+    }
+
+    fn make_test_session(server_url: &str, token: &str) -> Session {
+        Session {
+            server_url: server_url.to_string(),
+            user_id: "user-1".to_string(),
+            username: "tester".to_string(),
+            access_token: token.to_string(),
+            server_name: "mock-hub".to_string(),
+            refresh_token: None,
+        }
+    }
+
+    fn assert_requests_respected_contract(
+        requests: &[RecordedCatalogRequest],
+        expected_direction: &str,
+    ) {
+        assert!(!requests.is_empty(), "expected at least one API request");
+        for req in requests {
+            assert_eq!(
+                req.status, 200,
+                "backend rejected catalog request {req:?} (hard API limit is {HARD_API_LIMIT})"
+            );
+            assert!(
+                req.limit.is_some_and(|l| (1..=HARD_API_LIMIT).contains(&l)),
+                "request limit {:?} violates hard API bound 1..={HARD_API_LIMIT}",
+                req.limit
+            );
+            assert_eq!(req.sort.as_deref(), Some("last_watched"));
+            assert_eq!(req.direction.as_deref(), Some(expected_direction));
+        }
+    }
+
+    fn collect_and_verify_watch_history_pages(
+        server: &MockCatalogServer,
+        session: &Session,
+        local_store: &LocalStore,
+        sort: u8,
+        descending: bool,
+        expected_ids: &[String],
+    ) {
+        let expected_total = expected_ids.len();
+        let expected_direction = if descending { "desc" } else { "asc" };
+        let filters = CatalogFilters {
+            sort,
+            descending,
+            ..Default::default()
+        };
+
+        let mut start = 0usize;
+        let mut pages = 0usize;
+        let mut collected_ids = Vec::with_capacity(expected_total);
+        let mut seen_ids = HashSet::with_capacity(expected_total);
+        let never_stale = || false;
+
+        loop {
+            let page = get_catalog_page_with_empty_page_fetch(
+                session,
+                local_store,
+                "Watch History",
+                "",
+                start,
+                filters.clone(),
+                false,
+                None,
+                &never_stale,
+            )
+            .expect("watch history page fetch");
+
+            let requests = server.take_requests();
+            assert_requests_respected_contract(&requests, expected_direction);
+            if matches!(sort, 1 | 2) {
+                let offsets: Vec<u64> = requests.iter().filter_map(|req| req.offset).collect();
+                assert_eq!(offsets.first().copied(), Some(0));
+                assert!(
+                    offsets.windows(2).all(|pair| pair[1] > pair[0]),
+                    "gather offsets must strictly increase: {offsets:?}"
+                );
+            }
+
+            let expected_len = CATALOG_PAGE_SIZE.min(expected_total.saturating_sub(start));
+            assert_eq!(
+                page.total_count, expected_total,
+                "total_count mismatch at start={start}"
+            );
+            assert_eq!(
+                page.items.len(),
+                expected_len,
+                "page item count mismatch at start={start}"
+            );
+            assert_eq!(
+                page.next_start,
+                start + expected_len,
+                "next_start mismatch at start={start}"
+            );
+            assert_eq!(
+                page.has_more,
+                page.next_start < expected_total,
+                "has_more mismatch at start={start}"
+            );
+
+            for item in page.items {
+                assert!(
+                    seen_ids.insert(item.id.clone()),
+                    "duplicate watch history item '{}' at page start={start}",
+                    item.id
+                );
+                collected_ids.push(item.id);
+            }
+
+            pages += 1;
+            assert!(
+                pages <= expected_total.div_ceil(CATALOG_PAGE_SIZE) + 1,
+                "pagination did not terminate"
+            );
+
+            if !page.has_more {
+                let expected_last_len = match expected_total % CATALOG_PAGE_SIZE {
+                    0 if expected_total > 0 => CATALOG_PAGE_SIZE,
+                    rem => rem,
+                };
+                assert_eq!(expected_len, expected_last_len);
+                assert_eq!(start + expected_len, expected_total);
+                break;
+            }
+            start = page.next_start;
+        }
+
+        assert_eq!(pages, expected_total.div_ceil(CATALOG_PAGE_SIZE));
+        assert_eq!(collected_ids.len(), expected_total);
+        assert_eq!(collected_ids.as_slice(), expected_ids);
+    }
+
+    #[test]
+    fn watch_history_title_sort_asc_and_desc_cover_101_entries_and_last_page_without_duplicates() {
+        let records = build_watch_history_dataset(101);
+        let server = MockCatalogServer::start(records.clone(), "tok-history");
+        let session = make_test_session(&server.url(), "tok-history");
+        let local_store = LocalStore::open_in_memory().expect("in-memory store");
+
+        for descending in [false, true] {
+            let expected = expected_ids_by_title(&records, descending);
+            collect_and_verify_watch_history_pages(
+                &server,
+                &session,
+                &local_store,
+                1,
+                descending,
+                &expected,
+            );
+        }
+    }
+
+    #[test]
+    fn watch_history_duration_sort_asc_and_desc_cover_101_entries_and_last_page_without_duplicates()
+    {
+        let records = build_watch_history_dataset(101);
+        let server = MockCatalogServer::start(records.clone(), "tok-history");
+        let session = make_test_session(&server.url(), "tok-history");
+        let local_store = LocalStore::open_in_memory().expect("in-memory store");
+
+        for descending in [false, true] {
+            let expected = expected_ids_by_duration(&records, descending);
+            collect_and_verify_watch_history_pages(
+                &server,
+                &session,
+                &local_store,
+                2,
+                descending,
+                &expected,
+            );
+        }
+    }
+
+    #[test]
+    fn watch_history_title_sort_asc_and_desc_cover_201_entries_and_last_page_without_duplicates() {
+        let records = build_watch_history_dataset(201);
+        let server = MockCatalogServer::start(records.clone(), "tok-history");
+        let session = make_test_session(&server.url(), "tok-history");
+        let local_store = LocalStore::open_in_memory().expect("in-memory store");
+
+        for descending in [false, true] {
+            let expected = expected_ids_by_title(&records, descending);
+            collect_and_verify_watch_history_pages(
+                &server,
+                &session,
+                &local_store,
+                1,
+                descending,
+                &expected,
+            );
+        }
+    }
+
+    #[test]
+    fn watch_history_duration_sort_asc_and_desc_cover_201_entries_and_last_page_without_duplicates()
+    {
+        let records = build_watch_history_dataset(201);
+        let server = MockCatalogServer::start(records.clone(), "tok-history");
+        let session = make_test_session(&server.url(), "tok-history");
+        let local_store = LocalStore::open_in_memory().expect("in-memory store");
+
+        for descending in [false, true] {
+            let expected = expected_ids_by_duration(&records, descending);
+            collect_and_verify_watch_history_pages(
+                &server,
+                &session,
+                &local_store,
+                2,
+                descending,
+                &expected,
+            );
+        }
+    }
+
+    #[test]
+    fn watch_history_title_and_duration_do_not_fall_back_to_stale_local_rows_on_100_limit_api() {
+        let records = build_watch_history_dataset(101);
+        let server = MockCatalogServer::start(records.clone(), "tok-history");
+        let session = make_test_session(&server.url(), "tok-history");
+        let local_store = LocalStore::open_in_memory().expect("in-memory store");
+
+        for stale_id in ["stale-local-1", "stale-local-2"] {
+            let stale = catalog_item(stale_id, &format!("Stale {stale_id}"));
+            local_store
+                .record_watch_history(&stale.id, &serde_json::to_string(&stale).unwrap())
+                .expect("seed stale local history");
+        }
+
+        let expected = expected_ids_by_title(&records, false);
+        collect_and_verify_watch_history_pages(
+            &server,
+            &session,
+            &local_store,
+            1,
+            false,
+            &expected,
+        );
+    }
+
+    #[test]
+    fn watch_history_last_watched_paging_reaches_last_page_of_101_entries_in_both_directions() {
+        let records = build_watch_history_dataset(101);
+        let server = MockCatalogServer::start(records.clone(), "tok-history");
+        let session = make_test_session(&server.url(), "tok-history");
+        let local_store = LocalStore::open_in_memory().expect("in-memory store");
+
+        for descending in [true, false] {
+            let expected = expected_ids_by_last_watched(&records, descending);
+            collect_and_verify_watch_history_pages(
+                &server,
+                &session,
+                &local_store,
+                0,
+                descending,
+                &expected,
+            );
+        }
+    }
 }
