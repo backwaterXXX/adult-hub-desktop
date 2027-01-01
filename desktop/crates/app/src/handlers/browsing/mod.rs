@@ -550,6 +550,16 @@ fn install_catalog_filter_picker_handlers(
     }
 }
 
+/// Whether a "Surprise me" pick may start.
+///
+/// The button is disabled while a pick runs, but a click that was already on
+/// its way is still delivered. A second draw would read the same generation as
+/// the first one and would replace the first pick with another one, so the
+/// running pick is the only one that may live.
+pub(crate) fn surprise_me_allowed(loading: bool) -> bool {
+    !loading
+}
+
 /// Draws a random title from the active catalog.
 fn install_surprise_me_handler(ui: &MainWindow, ctx: &AppContext, state: &BrowsingHandlerState) {
     let credential_store = ctx.credential_store.clone();
@@ -567,6 +577,9 @@ fn install_surprise_me_handler(ui: &MainWindow, ctx: &AppContext, state: &Browsi
         let catalog_filters = catalog_filters.clone();
         ui.on_surprise_me(move || {
             let Some(ui) = weak.upgrade() else { return };
+            if !surprise_me_allowed(ui.get_catalog_surprise_loading()) {
+                return;
+            }
             let category = ui.get_active_category().to_string();
             if category != "Latest" && category != "Favorites" {
                 return;

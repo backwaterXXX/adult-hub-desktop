@@ -1274,9 +1274,29 @@ mod tests {
     fn the_random_picks_draw_asks_for_more_than_the_shelf_shows() {
         // The memory of the ids the last refresh showed only works when the
         // cards that were shown are among the candidates: a draw of exactly the
-        // shelf size could never skip a card it had shown before.
-        assert!(HOME_RANDOM_DRAW > HOME_RANDOM_PICKS);
-        assert_eq!(HOME_RANDOM_DRAW, HOME_RANDOM_PICKS + HOME_RANDOM_MEMORY);
+        // shelf size could never skip a card it had shown before. The draw
+        // brings the shelf size plus the memory, so even a full memory leaves
+        // enough fresh candidates to fill the shelf.
+        let previous = (0..HOME_RANDOM_MEMORY)
+            .map(|index| format!("old-{index}"))
+            .collect::<Vec<_>>();
+        let mut drawn = (0..HOME_RANDOM_DRAW)
+            .map(|index| item(&format!("card-{index}")))
+            .collect::<Vec<_>>();
+        for (index, id) in previous.iter().enumerate() {
+            drawn[index] = item(id);
+        }
+
+        let cards = home_random_picks(drawn, &previous);
+
+        assert_eq!(cards.len(), HOME_RANDOM_PICKS);
+        assert!(
+            cards
+                .iter()
+                .all(|card| !previous.iter().any(|id| id == &card.id)),
+            "the shelf repeated a card it had shown: {:?}",
+            cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -2411,3 +2411,12 @@ fn a_search_is_stale_for_a_newer_query_and_for_a_tab_the_user_left() {
         newer_request
     ));
 }
+
+#[test]
+fn a_pick_that_is_already_running_blocks_a_second_one() {
+    // The button is disabled while a pick runs, but a click that was already on
+    // its way is still delivered. A second draw would read the same generation
+    // as the first one and would replace the first pick with another one.
+    assert!(!surprise_me_allowed(true));
+    assert!(surprise_me_allowed(false));
+}
