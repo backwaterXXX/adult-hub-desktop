@@ -498,6 +498,7 @@ pub struct CatalogFilterSet {
     excluded_tags: Vec<String>,
     excluded_tags_lower: Vec<String>,
     hidden_channels: Vec<String>,
+    unstarted_only: bool,
 }
 
 impl CatalogFilterSet {
@@ -511,12 +512,82 @@ impl CatalogFilterSet {
             excluded_tags,
             excluded_tags_lower,
             hidden_channels: local_store.get_hidden_channels().unwrap_or_default(),
+            unstarted_only: false,
+        }
+    }
+
+    /// The same snapshot, additionally rejecting titles that were started but not
+    /// finished. That is the meaning of Home's Random Picks chip, and no catalog
+    /// parameter expresses it, so a draw that has to fill a row of cards needs the
+    /// rule per row rather than after the fact.
+    pub fn with_unstarted_only(mut self, unstarted_only: bool) -> Self {
+        self.unstarted_only = unstarted_only;
+        self
+    }
+
+    /// A snapshot with only excluded tags, for callers that cannot reach a store.
+    #[cfg(test)]
+    pub(crate) fn with_excluded_tags(excluded_tags: &[&str]) -> Self {
+        Self {
+            excluded_tags: excluded_tags.iter().map(|tag| (*tag).to_string()).collect(),
+            excluded_tags_lower: excluded_tags.iter().map(|tag| tag.to_lowercase()).collect(),
+            hidden_channels: Vec::new(),
+            unstarted_only: false,
         }
     }
 
     /// True when no filtering is configured, so every item passes.
     pub fn is_noop(&self) -> bool {
-        self.excluded_tags.is_empty() && self.hidden_channels.is_empty()
+        self.excluded_tags.is_empty() && self.hidden_channels.is_empty() && !self.unstarted_only
+    }
+
+    /// Whether one item survives the snapshot. A draw that refills itself slice
+    /// by slice needs the predicate per row; `filter_catalog_items_with` applies
+    /// exactly this test to a whole list, so the two can never disagree.
+    pub fn accepts(&self, item: &TvItem) -> bool {
+        if self.is_noop() {
+            return true;
+        }
+        let title_lower = item.title.to_lowercase();
+        let matches_excluded_tag = self
+            .excluded_tags
+            .iter()
+            .zip(self.excluded_tags_lower.iter())
+            .any(|(excluded, excluded_lower)| {
+                item.genres
+                    .iter()
+                    .chain(item.tags.iter())
+                    .any(|value| value.eq_ignore_ascii_case(excluded))
+                    || title_lower.contains(excluded_lower.as_str())
+                    || item
+                        .people
+                        .iter()
+                        .any(|person| person.name.eq_ignore_ascii_case(excluded))
+            });
+        if matches_excluded_tag {
+            return false;
+        }
+        // "Not started yet" is a property of the row itself, not of the channel
+        // it came from: a title without a provider id is checked by it too.
+        // Otherwise a film that was started but not finished would slip through
+        // the rule that is meant to keep it out of the shelf.
+        if self.unstarted_only && (item.is_played || item.playback_position_ticks != 0) {
+            return false;
+        }
+        let Some(prov_id) = &item.provider_video_id else {
+            return true;
+        };
+        let Some(channel) = prov_id.split(':').next() else {
+            return true;
+        };
+        if self
+            .hidden_channels
+            .iter()
+            .any(|hidden| hidden.eq_ignore_ascii_case(channel))
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -526,42 +597,7 @@ pub fn filter_catalog_items_with(set: &CatalogFilterSet, items: Vec<TvItem>) -> 
     if set.is_noop() {
         return items;
     }
-    items
-        .into_iter()
-        .filter(|item| {
-            let title_lower = item.title.to_lowercase();
-            let matches_excluded_tag = set
-                .excluded_tags
-                .iter()
-                .zip(set.excluded_tags_lower.iter())
-                .any(|(excluded, excluded_lower)| {
-                    item.genres
-                        .iter()
-                        .chain(item.tags.iter())
-                        .any(|value| value.eq_ignore_ascii_case(excluded))
-                        || title_lower.contains(excluded_lower.as_str())
-                        || item
-                            .people
-                            .iter()
-                            .any(|person| person.name.eq_ignore_ascii_case(excluded))
-                });
-            if matches_excluded_tag {
-                return false;
-            }
-            if let Some(prov_id) = &item.provider_video_id {
-                if let Some(ch) = prov_id.split(':').next() {
-                    if set
-                        .hidden_channels
-                        .iter()
-                        .any(|h| h.eq_ignore_ascii_case(ch))
-                    {
-                        return false;
-                    }
-                }
-            }
-            true
-        })
-        .collect()
+    items.into_iter().filter(|item| set.accepts(item)).collect()
 }
 
 pub fn filter_catalog_items(items: Vec<TvItem>, local_store: &LocalStore) -> Vec<TvItem> {
@@ -622,6 +658,60 @@ pub fn aggregate_studio_items(items: Vec<TvItem>) -> Vec<TvItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unstarted_rule_holds_for_rows_without_a_provider_id() {
+        // A title from the ordinary catalog carries no provider id, so the
+        // channel check has nothing to say about it. The "not started yet" rule
+        // is about the row itself and has to be applied all the same: a film
+        // that was started and not finished must not reach a shelf that asks
+        // for unstarted titles.
+        let unstarted = CatalogFilterSet::from_store(&LocalStore::open_in_memory().expect("store"))
+            .with_unstarted_only(true);
+        let mut item = TvItem {
+            id: "row-1".into(),
+            title: "A film".into(),
+            ..Default::default()
+        };
+        assert!(item.provider_video_id.is_none(), "the row has no channel");
+
+        assert!(
+            unstarted.accepts(&item),
+            "a film nobody started belongs in the shelf"
+        );
+
+        item.playback_position_ticks = 12_345;
+        assert!(
+            !unstarted.accepts(&item),
+            "a film that was started belongs nowhere in the shelf"
+        );
+
+        item.playback_position_ticks = 0;
+        item.is_played = true;
+        assert!(
+            !unstarted.accepts(&item),
+            "a finished film belongs nowhere in the shelf"
+        );
+    }
+
+    #[test]
+    fn the_unstarted_rule_still_reaches_a_row_with_a_channel() {
+        let set = CatalogFilterSet::from_store(&LocalStore::open_in_memory().expect("store"))
+            .with_unstarted_only(true);
+        let mut item = TvItem {
+            id: "row-2".into(),
+            title: "A film".into(),
+            provider_video_id: Some("telegram:12345".into()),
+            ..Default::default()
+        };
+        assert!(set.accepts(&item), "an unstarted film is kept");
+
+        item.playback_position_ticks = 1;
+        assert!(
+            !set.accepts(&item),
+            "a film that was started belongs nowhere in the shelf"
+        );
+    }
 
     #[test]
     fn test_aggregate_studio_items() {

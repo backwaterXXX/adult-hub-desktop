@@ -477,7 +477,17 @@ fn get_adult_hub_catalog_page(
     }
 
     if category == "Random" {
-        return random_catalog_page(&client, &filters, start_index, random_seed, stale);
+        // The snapshot the grid filters with, handed to the walk so a slice whose
+        // rows are all excluded refills instead of arriving as a short page.
+        let excluded = CatalogFilterSet::from_store(local_store);
+        return random_catalog_page(
+            &client,
+            &filters,
+            Some(&excluded),
+            start_index,
+            random_seed,
+            stale,
+        );
     }
 
     let sort_str = match filters.sort {
@@ -937,7 +947,7 @@ pub(super) fn get_search_movies_page_at(
     };
     let direction = if filters.descending { "desc" } else { "asc" };
     let response = client
-        .get_videos(&CatalogVideosQuery {
+        .get_videos(&adult_hub_client::CatalogVideosQuery {
             offset: Some(start_index as u64),
             limit: Some(CATALOG_PAGE_SIZE as u64),
             sort: Some(sort),
