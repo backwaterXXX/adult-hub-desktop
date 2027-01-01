@@ -159,10 +159,10 @@ impl RouteProbe {
             },
             0,
         );
-        match UdpSocket::bind(unspecified)
-            .and_then(|socket| socket.connect(addr))
-            .and_then(|socket| socket.local_addr())
-        {
+        let route = UdpSocket::bind(unspecified)
+            .and_then(|socket| socket.connect(addr).map(|()| socket))
+            .and_then(|socket| socket.local_addr());
+        match route {
             Ok(local) => ProbeOutcome::Online {
                 via: local.ip().to_string(),
             },
