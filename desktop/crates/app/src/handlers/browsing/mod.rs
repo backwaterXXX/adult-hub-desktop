@@ -68,11 +68,15 @@ use items::{
     reported_catalog_total, resume_item_id,
 };
 #[cfg(test)]
+use navigation::take_browse_refresh_skip;
+#[cfg(test)]
+use search::search_is_stale;
+#[cfg(test)]
 use search_context::{
     is_current_response, resolved_search_context, search_context, search_result_counts,
 };
 #[cfg(test)]
-use view_cache::{catalog_view_key, clear_saved_view_queries};
+use view_cache::{catalog_view_key, clear_saved_view_queries, evict_category_views};
 
 // Re-exported for `tests`, which reach these through `use super::*`.
 #[cfg(test)]

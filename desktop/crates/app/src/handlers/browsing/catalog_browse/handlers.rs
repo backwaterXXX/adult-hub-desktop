@@ -7,7 +7,8 @@ use super::super::search_context::{
 };
 use super::super::state::{BrowsingHandlerState, CatalogPageState, CatalogSearchState};
 use super::super::view_cache::{
-    catalog_view_key, clear_saved_view_queries, restore_catalog_view, save_catalog_view,
+    catalog_view_key, clear_saved_view_queries, evict_category_views, restore_catalog_view,
+    save_catalog_view,
 };
 use super::super::*;
 use super::CatalogBrowseDeps;
@@ -96,9 +97,7 @@ pub(super) fn make_category_filter_handler(
             restoring_random,
         );
         if is_reclick_refresh {
-            catalog_views
-                .borrow_mut()
-                .retain(|k, _| !k.starts_with(cat.as_str()));
+            evict_category_views(&catalog_views, &cat);
         } else if save_current_view && !restoring_random {
             save_catalog_view(&ui, &catalog_paging, &cached_catalog, &catalog_views);
         }
@@ -184,6 +183,9 @@ pub(super) fn make_category_filter_handler(
         ui.set_is_catalog_search_results(false);
         ui.set_search_error_message("".into());
         ui.set_search_results_filter("all".into());
+        // A category listing has no pending channel section: leaving a search
+        // that was abandoned before its stage B must not strand the spinner.
+        ui.set_search_channels_loading(false);
         ui.set_is_loading_catalog(true);
         ui.set_is_loading_more(false);
         ui.set_catalog_has_more(false);
@@ -286,6 +288,7 @@ pub(super) fn install_discovery_section_handler(
     let weak = ui.as_weak();
     let catalog_filters = deps.catalog_filters.clone();
     let local_store = deps.local_store.clone();
+    let nav = deps.ctx.nav.clone();
     let filter_category = filter_category.clone();
 
     ui.on_open_discovery_section(move |_section_id, action_spec| {
@@ -308,6 +311,10 @@ pub(super) fn install_discovery_section_handler(
         ui.set_search_query("".into());
         ui.set_search_applied_query("".into());
         ui.set_active_category(category.as_str().into());
+        // Switching to the screen would refresh the tab already on it, and the
+        // call below asks for this category with these filters: one page, not
+        // two identical catalog requests.
+        nav.skip_next_browse_refresh.store(true, Ordering::SeqCst);
         ui.invoke_switch_screen("browse".into());
         filter_category(ui, category.as_str().into(), true);
     });
