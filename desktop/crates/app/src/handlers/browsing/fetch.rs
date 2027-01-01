@@ -947,7 +947,7 @@ pub(super) fn get_search_movies_page_at(
     };
     let direction = if filters.descending { "desc" } else { "asc" };
     let response = client
-        .get_videos(&CatalogVideosQuery {
+        .get_videos(&adult_hub_client::CatalogVideosQuery {
             offset: Some(start_index as u64),
             limit: Some(CATALOG_PAGE_SIZE as u64),
             sort: Some(sort),

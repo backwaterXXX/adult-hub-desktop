@@ -1108,7 +1108,7 @@ mod tests {
             let ranges = window_ranges(TOTAL, CATALOG_PAGE_SIZE as u64, random_window_start(TOTAL));
             let rows = ranges
                 .iter()
-                .flat_map(|(offset, limit)| offset..offset + limit)
+                .flat_map(|&(offset, limit)| offset..offset + limit)
                 .collect::<Vec<_>>();
             let picked = rows[fastrand::usize(0..rows.len())];
             deciles[(picked / (TOTAL / 10)) as usize] += 1;
