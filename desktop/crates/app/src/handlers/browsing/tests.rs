@@ -145,9 +145,12 @@ fn test_search_result_counts() {
 
 #[test]
 fn random_pages_cover_the_catalog_in_bounded_steps() {
-    // A catalog that fits in one page always samples offset 0.
-    assert_eq!(random_page_offset(10, 50), 0);
-    assert_eq!(random_page_offset(0, 50), 0);
+    // A fallback window may start anywhere in the catalog, and the pager stops on
+    // the last page it can no longer fill.
+    for _ in 0..100 {
+        assert!(random_window_start(10) < 10);
+    }
+    assert_eq!(random_window_start(0), 0);
     assert!(!random_page_has_more(1, 10, 50));
 
     // Three pages allow exactly three load-more steps.
@@ -155,11 +158,9 @@ fn random_pages_cover_the_catalog_in_bounded_steps() {
     assert!(random_page_has_more(2, 120, 50));
     assert!(!random_page_has_more(3, 120, 50));
 
-    // Offsets never point past the last full page.
-    for _ in 0..100 {
-        let offset = random_page_offset(120, 50);
-        assert!(offset <= 70);
-    }
+    // Wrapping means an offset can sit in the last partial page, so the server is
+    // never asked for a window longer than the catalog.
+    assert_eq!(window_ranges(120, 50, 119), vec![(119, 1), (0, 49)]);
 }
 
 #[test]
@@ -2409,4 +2410,13 @@ fn a_search_is_stale_for_a_newer_query_and_for_a_tab_the_user_left() {
         &catalog,
         newer_request
     ));
+}
+
+#[test]
+fn a_pick_that_is_already_running_blocks_a_second_one() {
+    // The button is disabled while a pick runs, but a click that was already on
+    // its way is still delivered. A second draw would read the same generation
+    // as the first one and would replace the first pick with another one.
+    assert!(!surprise_me_allowed(true));
+    assert!(surprise_me_allowed(false));
 }

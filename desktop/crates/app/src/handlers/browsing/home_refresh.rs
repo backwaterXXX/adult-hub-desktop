@@ -15,6 +15,33 @@ const HOME_DISCOVERY_LIMIT: u8 = 16;
 /// not hand back the same four cards while the pool allows otherwise.
 const HOME_RANDOM_MEMORY: usize = 12;
 
+/// Cards in the Random Picks shelf. The row is drawn from the whole library, so
+/// this is a display count and no longer a sampling limit.
+const HOME_RANDOM_PICKS: usize = 4;
+
+/// How many titles the Random Picks draw asks for.
+///
+/// The shelf shows four cards, but the draw has to bring more than that: the
+/// memory of the ids the last refresh showed only works when the cards that
+/// were shown are among the candidates, because those are the ones the shelf
+/// has to push to the back. A draw of exactly four candidates could never skip
+/// a card it had shown before.
+const HOME_RANDOM_DRAW: usize = HOME_RANDOM_PICKS + HOME_RANDOM_MEMORY;
+
+/// The cards the Random Picks shelf shows.
+///
+/// The draw is already uniform, so the memory of the ids the last refresh
+/// showed only decides which end of the draw the shelf cuts: the cards that
+/// were shown come last, and the shelf takes the ones that come first. The
+/// draw has to bring more candidates than the shelf shows, or there is
+/// nothing to push to the back.
+fn home_random_picks(drawn: Vec<TvItem>, previous: &[String]) -> Vec<TvItem> {
+    let mut cards = drawn;
+    cards.sort_by_key(|item| previous.iter().any(|id| id == &item.id));
+    cards.truncate(HOME_RANDOM_PICKS);
+    cards
+}
+
 /// The session, and the refresh inside it, that a result belongs to.
 ///
 /// Both halves matter and they answer different questions. `epoch` rejects work
@@ -261,13 +288,20 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         // content.
         let discovery_task =
             scope.spawn(|| client.get_catalog_discover(HOME_DISCOVERY_LIMIT, None, true));
+        // Four cards, drawn by the server's shuffle out of everything the local
+        // exclusions leave in the library. Asking for the newest 50 and picking
+        // from them — what this did — left every older title with a chance of
+        // zero, which is what made the row look frozen.
         let random_task = scope.spawn(|| {
-            client.get_catalog_videos(&adult_hub_client::CatalogVideosQuery {
-                offset: Some(0),
-                limit: Some(50),
-                sort: Some("latest"),
+            let excluded = CatalogFilterSet::from_store(&local_store)
+                .with_unstarted_only(random_unwatched_only);
+            let filters = CatalogFilters {
+                unwatched: random_unwatched_only,
                 ..Default::default()
-            })
+            };
+            let session_state = ctx_home.session.clone();
+            let stale = || !guard.still_current(&session_state);
+            draw_random_titles(&client, &filters, Some(&excluded), HOME_RANDOM_DRAW, &stale)
         });
         let performer_task = scope.spawn(|| {
             client.get_performers(&adult_hub_client::CatalogPerformersQuery {
@@ -325,7 +359,9 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         (
             discovery_task.join().unwrap_or_else(|_| Err(task_error())),
             version_task.join().unwrap_or(None),
-            random_task.join().unwrap_or_else(|_| Err(task_error())),
+            random_task
+                .join()
+                .unwrap_or_else(|_| Err(CatalogError::Api("home shelf worker panicked".into()))),
             performer_task.join().unwrap_or_else(|_| Err(task_error())),
             categories_task
                 .join()
@@ -462,27 +498,34 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         }
     }
 
-    let (mut random_items, random_error) = match random_res {
-        Ok(resp) => (
-            resp.items.into_iter().map(TvItem::from).collect::<Vec<_>>(),
-            String::new(),
+    let (mut random_items, random_error, seedless) = match random_res {
+        Ok(drawn) => (drawn.items, String::new(), !drawn.shuffled),
+        Err(err) => (
+            Vec::new(),
+            format!("Couldn't load Random Picks: {err}"),
+            false,
         ),
-        Err(err) => (Vec::new(), format!("Couldn't load Random Picks: {err}")),
     };
-    if random_unwatched_only {
-        random_items.retain(|item| !item.is_played && item.playback_position_ticks == 0);
-    }
-    // Draw from the whole pool, but prefer titles the previous refresh did not
-    // show. Re-shuffling the same newest-50 window every time is what made the
-    // row repeat itself; unseen ids are used first and the memory is capped.
+    // Of the four cards, the ones the previous refresh showed come last: the draw
+    // is already uniform, and this only decides which end of it the row cuts.
+    // `unwatched` is a server parameter and the local snapshot went in as facets,
+    // so nothing is filtered a second time here.
     let previous_random_ids = ctx_home
         .home_random_recent
         .lock()
         .map(|ids| ids.clone())
         .unwrap_or_default();
-    fastrand::shuffle(&mut random_items);
-    random_items.sort_by_key(|item| previous_random_ids.iter().any(|id| id == &item.id));
-    random_items.truncate(4);
+    random_items = home_random_picks(random_items, &previous_random_ids);
+    // What the answer proved replaces what the version string implied. A server
+    // that ignored the seeding parameters, or rejected the sort value, has no
+    // sequence to walk; one that echoed a seed has one whatever it announced.
+    if random_error.is_empty() {
+        let base = capabilities_update.unwrap_or(base_caps);
+        capabilities_update = Some(capabilities::CatalogCapabilities {
+            seeded_random: !seedless,
+            ..base
+        });
+    }
     // The next draw's memory is computed here but published only by the commit:
     // a refresh that lost its session must not poison the next account's draw.
     let mut random_recent_update: Option<Vec<String>> = None;
@@ -1225,5 +1268,66 @@ mod tests {
         ));
         assert!(capabilities::cached_capabilities(&ctx.catalog_capabilities).is_none());
         assert!(cached_cache(&ctx).is_none());
+    }
+
+    #[test]
+    fn the_random_picks_draw_asks_for_more_than_the_shelf_shows() {
+        // The memory of the ids the last refresh showed only works when the
+        // cards that were shown are among the candidates: a draw of exactly the
+        // shelf size could never skip a card it had shown before. The draw
+        // brings the shelf size plus the memory, so even a full memory leaves
+        // enough fresh candidates to fill the shelf.
+        let previous = (0..HOME_RANDOM_MEMORY)
+            .map(|index| format!("old-{index}"))
+            .collect::<Vec<_>>();
+        let mut drawn = (0..HOME_RANDOM_DRAW)
+            .map(|index| item(&format!("card-{index}")))
+            .collect::<Vec<_>>();
+        for (index, id) in previous.iter().enumerate() {
+            drawn[index] = item(id);
+        }
+
+        let cards = home_random_picks(drawn, &previous);
+
+        assert_eq!(cards.len(), HOME_RANDOM_PICKS);
+        assert!(
+            cards
+                .iter()
+                .all(|card| !previous.iter().any(|id| id == &card.id)),
+            "the shelf repeated a card it had shown: {:?}",
+            cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_random_picks_shelf_skips_the_cards_it_showed_last() {
+        let previous = vec!["old-1".to_string(), "old-2".to_string()];
+        // The two cards of the last refresh are among the candidates.
+        let mut drawn = (0..HOME_RANDOM_DRAW)
+            .map(|index| item(&format!("card-{index}")))
+            .collect::<Vec<_>>();
+        drawn[0] = item("old-1");
+        drawn[1] = item("old-2");
+
+        let cards = home_random_picks(drawn, &previous);
+
+        assert_eq!(cards.len(), HOME_RANDOM_PICKS);
+        assert!(
+            cards
+                .iter()
+                .all(|card| card.id != "old-1" && card.id != "old-2"),
+            "the shelf repeated a card it had shown: {:?}",
+            cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_random_picks_shelf_keeps_what_the_draw_brought() {
+        // A library smaller than the shelf has nothing to choose from: what the
+        // draw brought is what the shelf shows.
+        let drawn = vec![item("only-1"), item("only-2")];
+        let cards = home_random_picks(drawn, &[]);
+
+        assert_eq!(cards.len(), 2);
     }
 }
