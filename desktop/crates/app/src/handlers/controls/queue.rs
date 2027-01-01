@@ -1,42 +1,33 @@
 //! Autoplay: picking the next item and switching to it.
 
 use crate::MainWindow;
-use crate::catalog::filter_catalog_items;
+use crate::catalog::{CatalogFilterSet, filter_catalog_items};
 use crate::context::AppContext;
+use crate::handlers::browsing::draw_shuffle_pool;
 use adult_hub_client::TvItem;
 use slint::ComponentHandle;
 
-pub fn select_random_candidate(ctx: &AppContext, current_id: Option<&str>) -> Option<TvItem> {
+/// The next title for autoplay, drawn from the whole library.
+///
+/// `stale` reports that a newer movie switch has taken over, so an abandoned
+/// pick stops paying for follow-up slices. Before the server owned the shuffle
+/// this asked for the first page of the default order and only *sometimes*
+/// jumped elsewhere, so half the picks came from the newest titles.
+pub fn select_random_candidate(
+    ctx: &AppContext,
+    current_id: Option<&str>,
+    stale: &dyn Fn() -> bool,
+) -> Option<TvItem> {
     let session = ctx.credential_store.get().ok().flatten();
     let chosen_item: Option<TvItem> = if let Some(session) = &session {
         match adult_hub_client::AdultHubClient::new(&session.server_url) {
             Ok(client) => {
                 let client = client.with_token(&session.access_token);
-                let page_res = client.get_videos(&adult_hub_client::CatalogVideosQuery {
-                    offset: Some(0),
-                    limit: Some(50),
-                    ..Default::default()
-                });
-                match page_res {
-                    Ok(page) => {
-                        let total = page.total_count;
-                        let items = if total > 50 && fastrand::bool() {
-                            let random_offset = fastrand::u64(0..total.saturating_sub(49));
-                            client
-                                .get_videos(&adult_hub_client::CatalogVideosQuery {
-                                    offset: Some(random_offset),
-                                    limit: Some(50),
-                                    ..Default::default()
-                                })
-                                .map(|p| p.items)
-                                .unwrap_or(page.items)
-                        } else {
-                            page.items
-                        };
-                        let items = items.into_iter().map(TvItem::from).collect::<Vec<_>>();
-                        let filtered = filter_catalog_items(items, &ctx.local_store);
-                        ctx.shuffle_engine.select_candidate(&filtered, current_id)
-                    }
+                let excluded = CatalogFilterSet::from_store(&ctx.local_store);
+                match draw_shuffle_pool(&client, &excluded, stale) {
+                    // The pool is already uniform and already exclusion-filtered;
+                    // the engine's history decides which of it comes next.
+                    Ok(pool) => ctx.shuffle_engine.select_candidate(&pool.items, current_id),
                     Err(err) => {
                         crate::diagnostics::GLOBAL_LOG
                             .w("Shuffle", &format!("Adult Hub random query failed: {err}"));
@@ -178,14 +169,20 @@ pub fn trigger_movie_switch(ui: &MainWindow, ctx: &AppContext, is_random: bool) 
     let current_id = outgoing.as_ref().map(|item| item.id.clone());
 
     std::thread::spawn(move || {
+        // One switch request supersedes the last, and the draw can be abandoned
+        // while it is still filling its pool.
+        let stale = {
+            let switch_ctrl = ctx_worker.session_ctrl.clone();
+            move || !switch_ctrl.is_request_current(request_id)
+        };
         let final_item = if is_random {
-            select_random_candidate(&ctx_worker, current_id.as_deref())
+            select_random_candidate(&ctx_worker, current_id.as_deref(), &stale)
         } else {
             let next_opt = ctx_worker.get_next_contextual_item(current_id.as_deref());
             if next_opt.is_some() {
                 next_opt
             } else {
-                select_random_candidate(&ctx_worker, current_id.as_deref())
+                select_random_candidate(&ctx_worker, current_id.as_deref(), &stale)
             }
         };
 

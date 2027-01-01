@@ -15,6 +15,10 @@ const HOME_DISCOVERY_LIMIT: u8 = 16;
 /// not hand back the same four cards while the pool allows otherwise.
 const HOME_RANDOM_MEMORY: usize = 12;
 
+/// Cards in the Random Picks shelf. The row is drawn from the whole library, so
+/// this is a display count and no longer a sampling limit.
+const HOME_RANDOM_PICKS: usize = 4;
+
 /// The session, and the refresh inside it, that a result belongs to.
 ///
 /// Both halves matter and they answer different questions. `epoch` rejects work
@@ -261,13 +265,26 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         // content.
         let discovery_task =
             scope.spawn(|| client.get_catalog_discover(HOME_DISCOVERY_LIMIT, None, true));
+        // Four cards, drawn by the server's shuffle out of everything the local
+        // exclusions leave in the library. Asking for the newest 50 and picking
+        // from them — what this did — left every older title with a chance of
+        // zero, which is what made the row look frozen.
         let random_task = scope.spawn(|| {
-            client.get_catalog_videos(&adult_hub_client::CatalogVideosQuery {
-                offset: Some(0),
-                limit: Some(50),
-                sort: Some("latest"),
+            let excluded = CatalogFilterSet::from_store(&local_store)
+                .with_unstarted_only(random_unwatched_only);
+            let filters = CatalogFilters {
+                unwatched: random_unwatched_only,
                 ..Default::default()
-            })
+            };
+            let session_state = ctx_home.session.clone();
+            let stale = || !guard.still_current(&session_state);
+            draw_random_titles(
+                &client,
+                &filters,
+                Some(&excluded),
+                HOME_RANDOM_PICKS,
+                &stale,
+            )
         });
         let performer_task = scope.spawn(|| {
             client.get_performers(&adult_hub_client::CatalogPerformersQuery {
@@ -325,7 +342,9 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         (
             discovery_task.join().unwrap_or_else(|_| Err(task_error())),
             version_task.join().unwrap_or(None),
-            random_task.join().unwrap_or_else(|_| Err(task_error())),
+            random_task
+                .join()
+                .unwrap_or_else(|_| Err(CatalogError::Api("home shelf worker panicked".into()))),
             performer_task.join().unwrap_or_else(|_| Err(task_error())),
             categories_task
                 .join()
@@ -462,27 +481,35 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         }
     }
 
-    let (mut random_items, random_error) = match random_res {
-        Ok(resp) => (
-            resp.items.into_iter().map(TvItem::from).collect::<Vec<_>>(),
-            String::new(),
+    let (mut random_items, random_error, seedless) = match random_res {
+        Ok(drawn) => (drawn.items, String::new(), !drawn.shuffled),
+        Err(err) => (
+            Vec::new(),
+            format!("Couldn't load Random Picks: {err}"),
+            false,
         ),
-        Err(err) => (Vec::new(), format!("Couldn't load Random Picks: {err}")),
     };
-    if random_unwatched_only {
-        random_items.retain(|item| !item.is_played && item.playback_position_ticks == 0);
-    }
-    // Draw from the whole pool, but prefer titles the previous refresh did not
-    // show. Re-shuffling the same newest-50 window every time is what made the
-    // row repeat itself; unseen ids are used first and the memory is capped.
+    // Of the four cards, the ones the previous refresh showed come last: the draw
+    // is already uniform, and this only decides which end of it the row cuts.
+    // `unwatched` is a server parameter and the local snapshot went in as facets,
+    // so nothing is filtered a second time here.
     let previous_random_ids = ctx_home
         .home_random_recent
         .lock()
         .map(|ids| ids.clone())
         .unwrap_or_default();
-    fastrand::shuffle(&mut random_items);
     random_items.sort_by_key(|item| previous_random_ids.iter().any(|id| id == &item.id));
-    random_items.truncate(4);
+    random_items.truncate(HOME_RANDOM_PICKS);
+    // What the answer proved replaces what the version string implied. A server
+    // that ignored the seeding parameters, or rejected the sort value, has no
+    // sequence to walk; one that echoed a seed has one whatever it announced.
+    if random_error.is_empty() {
+        let base = capabilities_update.unwrap_or(base_caps);
+        capabilities_update = Some(capabilities::CatalogCapabilities {
+            seeded_random: !seedless,
+            ..base
+        });
+    }
     // The next draw's memory is computed here but published only by the commit:
     // a refresh that lost its session must not poison the next account's draw.
     let mut random_recent_update: Option<Vec<String>> = None;

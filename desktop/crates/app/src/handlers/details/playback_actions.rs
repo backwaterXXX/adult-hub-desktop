@@ -163,11 +163,10 @@ pub(super) fn install_detail_playback_handlers(ui: &MainWindow, ctx: &AppContext
                 show_error(&ui, "No other catalog videos are available for shuffle.");
                 return;
             }
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default();
-            let index = (nonce % candidates.len() as u128) as usize;
+            // Every title in the queue the detail screen is standing in has the
+            // same chance. A wall-clock nanosecond is not uniform modulo a list
+            // length, and two presses in the same tick used to repeat.
+            let index = fastrand::usize(0..candidates.len());
             let target = candidates.swap_remove(index);
             ui.set_detail_visible(false);
             ctx_random.set_playback_context(catalog.clone());

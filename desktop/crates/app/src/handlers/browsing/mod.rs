@@ -3,7 +3,7 @@ use super::home_categories::{
     has_unresolved_raw_title, resume_title_needs_hydration,
 };
 use crate::catalog::{
-    append_catalog_page, filter_catalog_items, refresh_catalog_thumbnails_async,
+    CatalogFilterSet, append_catalog_page, filter_catalog_items, refresh_catalog_thumbnails_async,
     sample_catalog_tv_items, set_catalog, tv_item_to_card, tv_item_to_card_for_server,
 };
 use crate::context::AppContext;
@@ -11,8 +11,8 @@ use crate::{
     HomeCategoryOption, HomeCategoryShelfData, HomeDiscoveryShelfData, MainWindow, VideoCardData,
 };
 use adult_hub_client::{
-    AdultHubClient, CatalogTaxonomyQuery, CatalogVideosQuery, ServiceUrlPolicy,
-    ServiceUrlValidation, TvItem, TvItemsPage,
+    AdultHubClient, CatalogTaxonomyQuery, ServiceUrlPolicy, ServiceUrlValidation, TvItem,
+    TvItemsPage,
 };
 use adult_hub_storage::{LocalStore, Session};
 use slint::{ComponentHandle, Model};
@@ -51,7 +51,8 @@ use home_refresh::install_home_refresh_handler;
 pub(crate) use items::synthesize_item_from_id;
 pub use navigation::current_nav_destination;
 use navigation::install_screen_navigation_handlers;
-use random::random_catalog_page;
+pub(crate) use random::draw_shuffle_pool;
+use random::{draw_random_titles, random_catalog_page};
 use search::{install_search_handlers, install_search_result_filter_handler};
 use search_context::catalog_generation_is_current;
 pub(crate) use search_context::{
@@ -84,7 +85,7 @@ pub(crate) use catalog_browse::{
     category_loading_message, category_query, is_category_reclick_refresh,
 };
 
-pub(super) const CATALOG_PAGE_SIZE: usize = 50;
+pub(crate) const CATALOG_PAGE_SIZE: usize = 50;
 const CHANNEL_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 const CATALOG_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 const SEARCH_DEBOUNCE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
@@ -587,51 +588,32 @@ fn install_surprise_me_handler(ui: &MainWindow, ctx: &AppContext, state: &Browsi
             let category = category.clone();
             let requested_category = category.clone();
             std::thread::spawn(move || {
-                let result = AdultHubClient::new(&session.server_url)
+                // The tab's own facets, with the favorites tab forced on: the
+                // server-side filter list has no idea which tab is open.
+                let draw_filters = CatalogFilters {
+                    favorites_only: category == "Favorites" || filters.favorites_only,
+                    ..filters.clone()
+                };
+                // A newer browse request supersedes this pick: the draw stops
+                // paying for follow-up slices instead of finishing for nothing.
+                let stale = {
+                    let generation = catalog_generation.clone();
+                    move || !catalog_generation_is_current(&generation, request_id)
+                };
+                let draw = AdultHubClient::new(&session.server_url)
                     .map(|client| client.with_token(&session.access_token))
+                    .map_err(|err| err.to_string())
                     .and_then(|client| {
-                        client.get_videos(&CatalogVideosQuery {
-                            offset: Some(0),
-                            limit: Some(50),
-                            sort: Some("latest"),
-                            is_favorite: (category == "Favorites" || filters.favorites_only)
-                                .then_some(true),
-                            category: (!filters.genre.is_empty()).then_some(filters.genre.as_str()),
-                            studio: (!filters.studio.is_empty()).then_some(filters.studio.as_str()),
-                            performer: (!filters.performer.is_empty())
-                                .then_some(filters.performer.as_str()),
-                            quality: filters.quality.query(),
-                            ..Default::default()
-                        })
+                        let excluded = CatalogFilterSet::from_store(&local_store);
+                        // One title, from the server's whole filtered library. The
+                        // newest-50 list this used to sample from left every older
+                        // title with a chance of zero.
+                        draw_random_titles(&client, &draw_filters, Some(&excluded), 1, &stale)
+                            .map(|drawn| drawn.items)
+                            .map_err(|err| err.to_string())
                     });
-                let network_error = result.as_ref().err().map(ToString::to_string);
-                let mut candidates = result
-                    .ok()
-                    .map(|response| {
-                        response
-                            .items
-                            .into_iter()
-                            .map(TvItem::from)
-                            .collect::<Vec<_>>()
-                    })
-                    .map(|items| filter_catalog_items(items, &local_store))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|item| {
-                        (category != "Favorites" || item.is_favorite) && filters.accepts(item)
-                    })
-                    .collect::<Vec<_>>();
-                let target = if candidates.is_empty() {
-                    None
-                } else {
-                    let index = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos() as usize
-                        % candidates.len();
-                    Some(candidates.swap_remove(index))
-                }
-                .or_else(|| {
+                let network_error = draw.as_ref().err().cloned();
+                let target = draw.unwrap_or_default().into_iter().next().or_else(|| {
                     let mut fallback = filter_catalog_items(
                         cached_catalog
                             .lock()
@@ -650,11 +632,9 @@ fn install_surprise_me_handler(ui: &MainWindow, ctx: &AppContext, state: &Browsi
                     if fallback.is_empty() {
                         None
                     } else {
-                        let index = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos() as usize
-                            % fallback.len();
+                        // Uniform inside the local queue: that list is the range
+                        // this fallback is allowed to sample.
+                        let index = fastrand::usize(0..fallback.len());
                         Some(fallback.swap_remove(index))
                     }
                 });
