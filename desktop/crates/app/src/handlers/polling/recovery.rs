@@ -59,6 +59,13 @@ pub(super) struct PlaybackObservation {
 /// streak needs a stable load generation before it counts.
 pub(super) fn classify_playback_observation(obs: PlaybackObservation) -> PlaybackVerdict {
     if obs.eof_reached {
+        if obs.position.is_none() && obs.seek_in_flight {
+            // Neither mpv nor the mirrored UI clock has a position while the stream
+            // is still reopening after a seek. `eof_ends_the_movie` has nothing to
+            // compare such a reading against and would end the movie at half
+            // length, so wait for the settle window to close.
+            return PlaybackVerdict::Undecided;
+        }
         if eof_ends_the_movie(obs.position, obs.duration) {
             return PlaybackVerdict::Ended;
         }
@@ -278,5 +285,111 @@ mod tests {
             now
         ));
         assert!(!seek_is_in_flight(None, now));
+    }
+
+    #[test]
+    fn stale_eof_after_seek_settle_window_drops_instead_of_ending_mid_movie() {
+        // Seek to the middle of a 20-minute film: while the settle window is
+        // open EOF stays Undecided; once the window closes a stale EOF far from
+        // the end must trigger recovery (Dropped), never Ended.
+        let during_seek = PlaybackObservation {
+            eof_reached: true,
+            position: Some(600.0),
+            duration: Some(1200.0),
+            seek_in_flight: true,
+            ..playing_movie()
+        };
+        assert_eq!(
+            classify_playback_observation(during_seek),
+            PlaybackVerdict::Undecided
+        );
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                seek_in_flight: false,
+                ..during_seek
+            }),
+            PlaybackVerdict::Dropped
+        );
+    }
+
+    #[test]
+    fn eof_at_position_zero_for_long_film_is_dropped_but_none_ends() {
+        // Documents why losing the tracked position to `None` is dangerous:
+        // `Some(0.0)` correctly yields Dropped, while `None` yields Ended once no
+        // seek is settling (see `eof_without_a_position_while_a_seek_settles...`).
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                eof_reached: true,
+                position: Some(0.0),
+                duration: Some(1200.0),
+                ..playing_movie()
+            }),
+            PlaybackVerdict::Dropped
+        );
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                eof_reached: true,
+                position: None,
+                duration: Some(1200.0),
+                ..playing_movie()
+            }),
+            PlaybackVerdict::Ended
+        );
+    }
+
+    #[test]
+    fn short_film_mid_movie_eof_hits_min_mismatch_floor() {
+        // Current contract: `END_OF_FILE_MIN_MISMATCH` is 60 s, so for a 120 s
+        // film an EOF at exactly 60 s is classified as Ended.
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                eof_reached: true,
+                position: Some(60.0),
+                duration: Some(120.0),
+                ..playing_movie()
+            }),
+            PlaybackVerdict::Ended
+        );
+    }
+
+    #[test]
+    fn eof_without_a_position_while_a_seek_settles_waits_instead_of_ending() {
+        // A reopen releases `time-pos`; with no mirrored position to fall back on,
+        // the classifier has to wait for the settle window instead of ending a
+        // 20-minute film at the offset mpv happened to tear the demuxer down at.
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                eof_reached: true,
+                position: None,
+                duration: Some(1200.0),
+                seek_in_flight: true,
+                ..playing_movie()
+            }),
+            PlaybackVerdict::Undecided
+        );
+        // The same reading once the window has closed still ends the movie, so a
+        // source that really is over keeps advancing.
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                eof_reached: true,
+                position: None,
+                duration: Some(1200.0),
+                seek_in_flight: false,
+                ..playing_movie()
+            }),
+            PlaybackVerdict::Ended
+        );
+        // An indeterminate length has no end to compare against either, so it too
+        // waits while a seek settles and advances afterwards.
+        assert_eq!(
+            classify_playback_observation(PlaybackObservation {
+                eof_reached: true,
+                position: None,
+                duration: None,
+                seek_in_flight: true,
+                ..playing_movie()
+            }),
+            PlaybackVerdict::Undecided
+        );
     }
 }

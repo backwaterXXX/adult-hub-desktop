@@ -273,12 +273,18 @@ impl Player {
 
     fn reopen_at(&self, source: &mut LoadRequest, position: f64) -> Result<()> {
         let mut request = source.clone();
-        let limit = self
-            .duration()
-            .filter(|duration| *duration > 0.0)
-            .unwrap_or(f64::MAX);
-        request.start_position = Some(position.clamp(0.0, limit));
+        request.start_position = Some(clamp_reopen_position(position, self.duration()));
+        // A reopen tears the demuxer down and refetches the stream at an offset, so
+        // mpv reports `idle-active`, `eof-reached` and `time-pos = 0` for a moment
+        // exactly like a seek does. `issue_load` clears `last_seek` because a fresh
+        // load is not one, so the stamp has to happen after it; without it the
+        // `SEEK_SETTLE_WINDOW` guards in the polling handlers are dead code for
+        // every retry and every token-rotated seek.
         self.issue_load(&request)?;
+        *self
+            .last_seek
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
         source.credentials_changed = false;
         Ok(())
     }
@@ -589,6 +595,16 @@ impl Drop for Player {
         }
         unsafe { (self.api.mpv_terminate_destroy)(self.handle) };
     }
+}
+
+pub(super) fn clamp_reopen_position(position: f64, duration: Option<f64>) -> f64 {
+    if !position.is_finite() {
+        return 0.0;
+    }
+    let limit = duration
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+        .unwrap_or(f64::MAX);
+    position.clamp(0.0, limit)
 }
 
 unsafe fn set_option_raw(

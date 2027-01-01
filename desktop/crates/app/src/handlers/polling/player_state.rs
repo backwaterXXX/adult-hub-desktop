@@ -13,17 +13,56 @@ use slint::ComponentHandle;
 use slint::winit_030::WinitWindowAccessor;
 use std::time::{Duration, Instant};
 
-/// The position to judge an EOF by: mpv releases `time-pos` as soon as the file
-/// unloads, so fall back to the value the UI mirrored on the last tick.
-pub(super) fn observed_position(player: &Player, ui: &MainWindow) -> Option<f64> {
-    if let Some(position) = player
-        .position()
-        .filter(|value| value.is_finite() && *value > 0.0)
-    {
+const STABLE_PLAYBACK_RESET_WINDOW: Duration = Duration::from_secs(15);
+
+/// Picks the position to judge an EOF or schedule a retry by.
+///
+/// mpv releases `time-pos` while unloading and can briefly report `0.0` while
+/// reopening at a resume offset, so fall back to the mirrored UI reading and,
+/// while recovery for the same source still has an unlanded target, to
+/// `recovery_position`.
+pub(super) fn effective_observed_position(
+    player_position: Option<f64>,
+    ui_position: f64,
+    recovery_position: f64,
+    preserve_recovery_position: bool,
+) -> Option<f64> {
+    if let Some(position) = player_position.filter(|value| value.is_finite() && *value > 0.0) {
         return Some(position);
     }
-    let mirrored = ui.get_position() as f64;
-    (mirrored.is_finite() && mirrored > 0.0).then_some(mirrored)
+    if ui_position.is_finite() && ui_position > 0.0 {
+        return Some(ui_position);
+    }
+    if preserve_recovery_position && recovery_position.is_finite() && recovery_position > 0.0 {
+        return Some(recovery_position);
+    }
+    None
+}
+
+/// Prevents a transient `0.0` reading from overwriting the UI clock while a
+/// retry reopen is still seeking back to `recovery_position`.
+pub(super) fn should_suppress_position_reset(
+    position: f64,
+    recovery_position: f64,
+    preserve_recovery_position: bool,
+) -> bool {
+    preserve_recovery_position && position <= 0.5 && recovery_position > 1.5
+}
+
+/// The position to judge an EOF by: mpv releases `time-pos` as soon as the file
+/// unloads, so fall back to the value the UI mirrored on the last tick or to
+/// the pending recovery position.
+pub(super) fn observed_position(
+    player: &Player,
+    ui: &MainWindow,
+    recovery: &PlaybackRecovery,
+) -> Option<f64> {
+    effective_observed_position(
+        player.position(),
+        ui.get_position() as f64,
+        recovery.position_seconds,
+        recovery.has_pending_position(player.load_generation()),
+    )
 }
 
 /// The duration to judge an EOF by, with the same fallback as the position.
@@ -48,6 +87,10 @@ pub(super) fn schedule_automatic_retry(
     reason: &str,
     position_seconds: f64,
 ) -> bool {
+    let current_generation = player.load_generation();
+    if recovery.source_generation != current_generation {
+        recovery.reset_for_new_source(current_generation);
+    }
     if recovery.retries >= MAX_AUTOMATIC_RETRIES {
         return false;
     }
@@ -60,8 +103,9 @@ pub(super) fn schedule_automatic_retry(
         recovery.retries, MAX_AUTOMATIC_RETRIES, delay_seconds
     ));
     recovery.retry_at = Some(Instant::now() + Duration::from_secs(delay_seconds));
-    recovery.source_generation = player.load_generation();
-    recovery.loaded_at = None;
+    recovery.source_generation = current_generation;
+    recovery.healthy_playback = Duration::ZERO;
+    recovery.healthy_last_tick = None;
     ui.set_player_state("loading".into());
     ui.set_player_loading_message(
         format!("Connection interrupted · retrying in {delay_seconds}s…").into(),
@@ -153,9 +197,98 @@ pub(super) struct PlaybackRecovery {
     pub(super) retry_at: Option<Instant>,
     pub(super) position_seconds: f64,
     pub(super) retry_in_flight: bool,
-    pub(super) loaded_at: Option<Instant>,
     pub(super) source_generation: u64,
     pub(super) load_requested_at: Option<Instant>,
+    healthy_playback: Duration,
+    healthy_last_tick: Option<Instant>,
+}
+
+impl PlaybackRecovery {
+    pub(super) fn reset_for_new_source(&mut self, generation: u64) {
+        *self = Self {
+            source_generation: generation,
+            ..Self::default()
+        };
+    }
+
+    /// Keeps the retry budget across reloads of the same source until playback
+    /// actually runs continuously without buffering.
+    pub(super) fn on_file_loaded(&mut self, generation: u64) {
+        if self.source_generation != generation {
+            self.reset_for_new_source(generation);
+            return;
+        }
+        if self.retry_in_flight || self.retry_at.is_some() || self.retries > 0 {
+            self.retry_in_flight = false;
+            self.retry_at = None;
+            self.healthy_playback = Duration::ZERO;
+            self.healthy_last_tick = None;
+        } else {
+            self.retries = 0;
+            self.retry_at = None;
+        }
+    }
+
+    /// A duplicate EOF emitted while a retry for this source is already queued
+    /// must not consume another retry attempt or cancel `retry_in_flight`.
+    pub(super) fn should_ignore_duplicate_eof(&self, current_generation: u64) -> bool {
+        self.retry_at.is_some() && self.source_generation == current_generation
+    }
+
+    /// True while a retry of the current source still needs to protect its
+    /// target position from transient `0.0` / `None` readings during reopen.
+    pub(super) fn has_pending_position(&self, current_generation: u64) -> bool {
+        self.source_generation == current_generation
+            && self.position_seconds.is_finite()
+            && self.position_seconds > 0.0
+            && (self.retry_in_flight
+                || self.retry_at.is_some()
+                || (self.retries > 0 && self.healthy_playback < Duration::from_secs(2)))
+    }
+
+    /// Advances the stable-playback clock that earns a retry-budget reset.
+    ///
+    /// Buffering, idle periods, seeks, reloads and pending retries clear the
+    /// accumulated streak so a repeating 1s-play / buffering loop cannot reset
+    /// `retries` back to zero and loop forever. A user pause only pauses the
+    /// clock instead of counting pause time as healthy playback.
+    pub(super) fn note_playback_health(
+        &mut self,
+        now: Instant,
+        media_loaded: bool,
+        paused: bool,
+        buffering: bool,
+        idle: bool,
+        seek_in_flight: bool,
+    ) {
+        if !media_loaded
+            || buffering
+            || idle
+            || seek_in_flight
+            || self.retry_in_flight
+            || self.retry_at.is_some()
+        {
+            self.healthy_playback = Duration::ZERO;
+            self.healthy_last_tick = None;
+            return;
+        }
+        if paused {
+            self.healthy_last_tick = None;
+            return;
+        }
+        if let Some(last) = self.healthy_last_tick {
+            self.healthy_playback = self
+                .healthy_playback
+                .saturating_add(now.saturating_duration_since(last));
+        }
+        self.healthy_last_tick = Some(now);
+        if self.healthy_playback >= STABLE_PLAYBACK_RESET_WINDOW {
+            self.retries = 0;
+            self.position_seconds = 0.0;
+            self.healthy_playback = Duration::ZERO;
+            self.healthy_last_tick = None;
+        }
+    }
 }
 
 /// A window the user is not looking at: hidden, minimised, or behind another
@@ -356,7 +489,8 @@ pub(super) fn report_player_state(
             recovery.retry_in_flight = true;
             if let Err(error) = player.retry_current_at(recovery.position_seconds) {
                 recovery.retry_in_flight = false;
-                recovery.loaded_at = None;
+                recovery.healthy_playback = Duration::ZERO;
+                recovery.healthy_last_tick = None;
                 show_error(ui, format!("Automatic playback retry failed: {error}"));
             } else {
                 ui.set_status(
@@ -377,7 +511,7 @@ pub(super) fn report_player_state(
     let observation = PlaybackObservation {
         idle_active: idle,
         eof_reached: player.get_string("eof-reached").as_deref() == Some("yes"),
-        position: observed_position(player, ui),
+        position: observed_position(player, ui, recovery),
         duration: observed_duration(player, ui),
         seek_in_flight,
         idle_ticks,
@@ -439,17 +573,24 @@ pub(super) fn report_player_state(
         }
     }
 
-    if !paused
-        && recovery
-            .loaded_at
-            .is_some_and(|loaded_at| loaded_at.elapsed() >= Duration::from_secs(15))
-    {
-        recovery.retries = 0;
-        recovery.loaded_at = None;
-    }
+    recovery.note_playback_health(
+        Instant::now(),
+        ui.get_player_media_loaded(),
+        paused,
+        buffering,
+        idle,
+        seek_in_flight,
+    );
 
+    let preserve_recovery_pos =
+        recovery.has_pending_position(player.load_generation()) && !seek_in_flight;
     if !position_preview_active
         && let Some(position) = player.position()
+        && !should_suppress_position_reset(
+            position,
+            recovery.position_seconds,
+            preserve_recovery_pos,
+        )
         && (position - ui.get_position() as f64).abs() > 0.05
     {
         ui.set_position(position as f32);
@@ -474,4 +615,233 @@ pub(super) fn report_player_state(
         ui.set_hud_text(stats_text(&player.stats()).into());
     }
     idle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffering_after_one_second_never_resets_retry_budget() {
+        let t0 = Instant::now();
+        let mut recovery = PlaybackRecovery {
+            retries: 1,
+            position_seconds: 600.0,
+            source_generation: 3,
+            retry_in_flight: true,
+            ..Default::default()
+        };
+
+        recovery.on_file_loaded(3);
+        assert!(!recovery.retry_in_flight);
+        assert_eq!(recovery.retries, 1);
+
+        // Repeat "play for 1 second, then buffer for 14 seconds" 20 times:
+        // wall-clock elapsed time far exceeds 15 s, yet playback was never
+        // healthy for 15 continuous seconds, so `retries` must stay armed.
+        let mut now = t0;
+        for _ in 0..20 {
+            for _ in 0..11 {
+                recovery.note_playback_health(now, true, false, false, false, false);
+                now += Duration::from_millis(100);
+            }
+            for _ in 0..140 {
+                recovery.note_playback_health(now, true, false, true, false, false);
+                now += Duration::from_millis(100);
+            }
+            assert_eq!(recovery.retries, 1);
+            assert_eq!(recovery.position_seconds, 600.0);
+        }
+
+        // Only 15 s of continuous healthy playback resets the retry budget.
+        let mut stable = t0 + Duration::from_secs(400);
+        recovery.note_playback_health(stable, true, false, false, false, false);
+        stable += STABLE_PLAYBACK_RESET_WINDOW - Duration::from_millis(100);
+        recovery.note_playback_health(stable, true, false, false, false, false);
+        assert_eq!(recovery.retries, 1);
+        stable += Duration::from_millis(100);
+        recovery.note_playback_health(stable, true, false, false, false, false);
+        assert_eq!(recovery.retries, 0);
+        assert_eq!(recovery.position_seconds, 0.0);
+    }
+
+    #[test]
+    fn duplicate_eof_and_racing_file_loaded_preserve_retry_budget() {
+        let now = Instant::now();
+        let mut recovery = PlaybackRecovery {
+            retries: 1,
+            retry_at: Some(now + Duration::from_secs(1)),
+            position_seconds: 600.0,
+            source_generation: 5,
+            ..Default::default()
+        };
+
+        assert!(recovery.should_ignore_duplicate_eof(5));
+        assert!(!recovery.should_ignore_duplicate_eof(6));
+
+        // A FileLoaded racing past a queued retry for the same source clears
+        // the pending timer but keeps `retries` until playback is stable.
+        recovery.on_file_loaded(5);
+        assert_eq!(recovery.retries, 1);
+        assert!(recovery.retry_at.is_none());
+        assert!(!recovery.retry_in_flight);
+
+        // A fresh load with a newer generation resets the budget completely.
+        recovery.on_file_loaded(6);
+        assert_eq!(recovery.retries, 0);
+        assert_eq!(recovery.source_generation, 6);
+        assert_eq!(recovery.position_seconds, 0.0);
+    }
+
+    #[test]
+    fn pause_pauses_health_clock_without_counting_pause_time() {
+        let t0 = Instant::now();
+        let mut recovery = PlaybackRecovery {
+            retries: 2,
+            position_seconds: 420.0,
+            source_generation: 1,
+            ..Default::default()
+        };
+
+        recovery.note_playback_health(t0, true, false, false, false, false);
+        recovery.note_playback_health(
+            t0 + Duration::from_secs(10),
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        // Paused for 30 s: resuming must not immediately reset `retries`.
+        recovery.note_playback_health(
+            t0 + Duration::from_secs(40),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        recovery.note_playback_health(
+            t0 + Duration::from_secs(41),
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(recovery.retries, 2);
+        // Five more seconds of actual playback reach the 15 s total.
+        recovery.note_playback_health(
+            t0 + Duration::from_secs(46),
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(recovery.retries, 0);
+    }
+
+    #[test]
+    fn transient_zero_position_during_retry_does_not_reset_or_fake_eof() {
+        assert_eq!(
+            effective_observed_position(Some(0.0), 0.0, 600.0, true),
+            Some(600.0)
+        );
+        assert_eq!(
+            effective_observed_position(None, 0.0, 600.0, true),
+            Some(600.0)
+        );
+        assert_eq!(
+            effective_observed_position(Some(601.2), 600.0, 600.0, true),
+            Some(601.2)
+        );
+        assert_eq!(
+            effective_observed_position(Some(0.0), 0.0, 600.0, false),
+            None
+        );
+
+        assert!(should_suppress_position_reset(0.0, 600.0, true));
+        assert!(should_suppress_position_reset(0.4, 600.0, true));
+        assert!(!should_suppress_position_reset(600.0, 600.0, true));
+        assert!(!should_suppress_position_reset(0.0, 600.0, false));
+        assert!(!should_suppress_position_reset(0.0, 1.0, true));
+
+        let recovery = PlaybackRecovery {
+            retries: 1,
+            retry_in_flight: true,
+            position_seconds: 600.0,
+            source_generation: 2,
+            ..Default::default()
+        };
+        assert!(recovery.has_pending_position(2));
+        assert!(!recovery.has_pending_position(3));
+    }
+
+    #[test]
+    fn retry_position_stays_protected_briefly_after_file_loaded() {
+        let t0 = Instant::now();
+        let mut recovery = PlaybackRecovery {
+            retries: 1,
+            retry_in_flight: true,
+            position_seconds: 600.0,
+            source_generation: 4,
+            ..Default::default()
+        };
+        recovery.on_file_loaded(4);
+        assert!(recovery.has_pending_position(4));
+
+        recovery.note_playback_health(t0, true, false, false, false, false);
+        recovery.note_playback_health(
+            t0 + Duration::from_millis(500),
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(recovery.has_pending_position(4));
+
+        recovery.note_playback_health(
+            t0 + Duration::from_secs(2),
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!recovery.has_pending_position(4));
+    }
+
+    #[test]
+    fn only_a_queued_retry_suppresses_an_eof_and_a_seek_never_earns_a_reset() {
+        let mut recovery = PlaybackRecovery {
+            retries: 1,
+            retry_in_flight: true,
+            position_seconds: 300.0,
+            source_generation: 7,
+            ..Default::default()
+        };
+        // The retry is being issued rather than waiting: an EOF now is new
+        // information and has to reach the classifier instead of being swallowed.
+        assert!(!recovery.should_ignore_duplicate_eof(7));
+        recovery.retry_at = Some(Instant::now() + Duration::from_secs(2));
+        assert!(recovery.should_ignore_duplicate_eof(7));
+
+        // Seeking is not healthy playback: a player that only ever seeks may never
+        // accumulate the stable window, so it cannot hand the retry budget back.
+        let t0 = Instant::now();
+        for step in 0..40_u64 {
+            recovery.note_playback_health(
+                t0 + Duration::from_secs(step),
+                true,
+                false,
+                false,
+                true,
+                true,
+            );
+        }
+        assert_eq!(recovery.retries, 1);
+        assert_eq!(recovery.position_seconds, 300.0);
+    }
 }

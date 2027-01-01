@@ -11,6 +11,19 @@ pub(super) fn catalog_view_key(page: &CatalogPageState) -> String {
     )
 }
 
+/// Drops the remembered views of one tab when an explicit re-click means
+/// "show it again from the server". Keys start with the library id, never with
+/// the category, so the stored category is the only field that can find a tab's
+/// own views. A search snapshot belongs to the search screen and stays.
+pub(super) fn evict_category_views(
+    views: &Rc<RefCell<std::collections::HashMap<String, CatalogViewSnapshot>>>,
+    category: &str,
+) {
+    views
+        .borrow_mut()
+        .retain(|_, snapshot| snapshot.is_search || snapshot.page.category != category);
+}
+
 /// Drop the remembered field text from every stored view of `category` after
 /// an explicit "Clear search" so the old query does not reappear on restore.
 pub(super) fn clear_saved_view_queries(
@@ -90,7 +103,16 @@ pub(super) fn save_catalog_view(
         search_all_has_more: ui.get_search_all_has_more(),
         search_all_total_count: ui.get_search_all_total_count(),
     };
-    views.borrow_mut().insert(catalog_view_key(&page), snapshot);
+    let mut views = views.borrow_mut();
+    // A snapshot the TTL has already passed can never be restored —
+    // `restore_catalog_view` discards it — so saving a view drops those rows
+    // instead of carrying them for the rest of the session.
+    views.retain(|_, snapshot| {
+        snapshot.is_search
+            || snapshot.page.category == "Random"
+            || snapshot.cached_at.elapsed() <= CATALOG_CACHE_TTL
+    });
+    views.insert(catalog_view_key(&page), snapshot);
 }
 
 pub(super) fn restore_catalog_view(

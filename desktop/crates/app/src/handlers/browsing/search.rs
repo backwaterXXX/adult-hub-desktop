@@ -15,6 +15,21 @@ use super::search_context::{
 use super::state::{BrowsingHandlerState, CatalogPageState, CatalogViewSnapshot, SearchTypeTotals};
 use super::view_cache::{catalog_view_key, restore_catalog_view, save_catalog_view};
 
+/// Whether a search still has an audience. Both halves matter: the debounce
+/// counter moves when a newer query replaces this one, and the catalog counter
+/// moves when the user leaves the screen or picks another tab — which is the
+/// case a plain debounce check cannot see, because those actions do not touch
+/// the search field.
+pub(super) fn search_is_stale(
+    search_debounce_generation: &AtomicU64,
+    debounce_id: u64,
+    catalog_generation: &AtomicU64,
+    request_id: u64,
+) -> bool {
+    search_debounce_generation.load(Ordering::SeqCst) != debounce_id
+        || !catalog_generation_is_current(catalog_generation, request_id)
+}
+
 pub(super) fn install_search_handlers(
     ui: &MainWindow,
     ctx: &AppContext,
@@ -196,9 +211,17 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
         request_id,
         debounce_id,
     } = job;
+    let is_stale = || {
+        search_is_stale(
+            &search_debounce_generation,
+            debounce_id,
+            &catalog_generation,
+            request_id,
+        )
+    };
 
     std::thread::sleep(SEARCH_DEBOUNCE_DELAY);
-    if search_debounce_generation.load(Ordering::SeqCst) != debounce_id {
+    if is_stale() {
         return;
     }
     if !query.is_empty() {
@@ -287,6 +310,9 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
         .as_ref()
         .err()
         .is_some_and(CatalogError::is_unauthorized)
+        // A superseded search must not spend a shared session refresh on results
+        // nobody will read.
+        && !is_stale()
     {
         match crate::download::refresh_adult_hub_session_if_current(&ctx, &session) {
             Ok(updated) => {
@@ -305,12 +331,12 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
             }
         }
     }
-    let supplements = fetch_search_supplements(&client, &query_str);
+    let supplements = fetch_search_supplements(&client, &query_str, &is_stale);
     let people_opt = supplements.people;
     let studio_opt = supplements.studios;
     let tag_opt = supplements.tags;
 
-    if search_debounce_generation.load(Ordering::SeqCst) != debounce_id {
+    if is_stale() {
         return;
     }
 
@@ -384,7 +410,7 @@ fn run_catalog_search_worker(job: CatalogSearchJob) {
         .unwrap_or(Err(adult_hub_client::ResolverError::Api(
             "Thread panicked".into(),
         )));
-    if search_debounce_generation.load(Ordering::SeqCst) != debounce_id {
+    if is_stale() {
         return;
     }
 

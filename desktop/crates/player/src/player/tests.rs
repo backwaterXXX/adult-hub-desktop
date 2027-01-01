@@ -284,3 +284,24 @@ fn buffer_profile_ids_are_unique_and_round_trip() {
         assert!(BufferProfile::from_id(id.to_uppercase().as_str()).is_some());
     }
 }
+
+#[test]
+fn clamp_reopen_position_handles_middle_bounds_and_non_finite_values() {
+    use super::handle::clamp_reopen_position;
+
+    assert_eq!(clamp_reopen_position(600.0, Some(1200.0)), 600.0);
+    assert_eq!(clamp_reopen_position(-10.0, Some(1200.0)), 0.0);
+    assert_eq!(clamp_reopen_position(1500.0, Some(1200.0)), 1200.0);
+    assert_eq!(clamp_reopen_position(600.0, None), 600.0);
+    assert_eq!(clamp_reopen_position(600.0, Some(0.0)), 600.0);
+    assert_eq!(clamp_reopen_position(600.0, Some(f64::NAN)), 600.0);
+    assert_eq!(clamp_reopen_position(f64::NAN, Some(1200.0)), 0.0);
+    assert_eq!(clamp_reopen_position(f64::INFINITY, Some(1200.0)), 0.0);
+    assert_eq!(clamp_reopen_position(f64::NEG_INFINITY, Some(1200.0)), 0.0);
+    // A duration mpv has not settled on yet (unknown, zero, negative or not a
+    // number) must not swallow the requested offset.
+    assert_eq!(clamp_reopen_position(600.0, Some(-5.0)), 600.0);
+    assert_eq!(clamp_reopen_position(600.0, Some(f64::INFINITY)), 600.0);
+    // Restarting from the very beginning is a legitimate reopen target.
+    assert_eq!(clamp_reopen_position(0.0, Some(1200.0)), 0.0);
+}

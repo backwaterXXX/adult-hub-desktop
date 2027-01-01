@@ -546,7 +546,8 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
     // visible resume cards directly by canonical id instead of
     // showing a raw Telegram reference. Keep the lookup bounded
     // and parallel so a slow link cannot stall Home.
-    hydrate_missing_titles(&client, &mut resume, 12);
+    let hydration_stale = || !guard.still_current(&ctx_home.session);
+    hydrate_missing_titles(&client, &mut resume, 12, &hydration_stale);
     resume.retain(|item| !has_unresolved_raw_title(item));
 
     let mut history = match history_result {
@@ -558,7 +559,7 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             .filter_map(|json| serde_json::from_str::<TvItem>(&json).ok())
             .collect::<Vec<_>>(),
     };
-    hydrate_missing_titles(&client, &mut history, 12);
+    hydrate_missing_titles(&client, &mut history, 12, &hydration_stale);
     history.retain(|item| !has_unresolved_raw_title(item));
 
     // Try to map legacy hash ids to canonical catalog items. If a

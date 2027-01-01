@@ -74,35 +74,7 @@ fn clear_catalog_search_blanks_the_restored_field_text() {
             category: category.into(),
             ..Default::default()
         };
-        CatalogViewSnapshot {
-            cards: Vec::new(),
-            items: Vec::new(),
-            page,
-            cached_at: std::time::Instant::now(),
-            total_count: 0,
-            has_more: false,
-            scroll_y: 0.0,
-            anchor_index: 0,
-            anchor_screen_y: 0.0,
-            more_error: String::new(),
-            is_search: false,
-            search_query: query.into(),
-            search_applied_query: String::new(),
-            search_error: String::new(),
-            search_results_filter: "all".into(),
-            search_movie_count: 0,
-            search_performer_count: 0,
-            search_studio_count: 0,
-            search_tag_count: 0,
-            search_channel_count: 0,
-            search_movie_total: 0,
-            search_performer_total: 0,
-            search_studio_total: 0,
-            search_tag_total: 0,
-            search_channel_total: 0,
-            search_all_has_more: false,
-            search_all_total_count: 0,
-        }
+        view_snapshot(page, query)
     };
     let views = Rc::new(RefCell::new(std::collections::HashMap::new()));
     views.borrow_mut().insert(
@@ -839,21 +811,27 @@ fn catalog_page_fill_requests_follow_up_ranges_only_forward() {
 
     // A full page needs no follow-up request.
     assert_eq!(
-        plan_page_fill(CATALOG_PAGE_SIZE, CATALOG_PAGE_SIZE, true, 50, 0),
+        plan_page_fill(CATALOG_PAGE_SIZE, CATALOG_PAGE_SIZE, true, 50, 0, false),
         PageFillStep::Done
     );
     // A short page with rows left on the server asks for the first unread row.
     assert_eq!(
-        plan_page_fill(3, CATALOG_PAGE_SIZE, true, 50, 0),
+        plan_page_fill(3, CATALOG_PAGE_SIZE, true, 50, 0, false),
         PageFillStep::Fetch { offset: 50 }
     );
     // Exhausted server, or the request budget spent.
     assert_eq!(
-        plan_page_fill(3, CATALOG_PAGE_SIZE, false, 50, 0),
+        plan_page_fill(3, CATALOG_PAGE_SIZE, false, 50, 0, false),
         PageFillStep::Done
     );
     assert_eq!(
-        plan_page_fill(3, CATALOG_PAGE_SIZE, true, 50, CATALOG_FILL_ATTEMPTS),
+        plan_page_fill(3, CATALOG_PAGE_SIZE, true, 50, CATALOG_FILL_ATTEMPTS, false),
+        PageFillStep::Done
+    );
+    // The follow-up ranges only replace rows the local filters dropped, so a page
+    // the UI has already moved away from needs none of them.
+    assert_eq!(
+        plan_page_fill(3, CATALOG_PAGE_SIZE, true, 50, 0, true),
         PageFillStep::Done
     );
 
@@ -863,7 +841,7 @@ fn catalog_page_fill_requests_follow_up_ranges_only_forward() {
     let mut attempts = 0;
     let mut next_start = 50;
     while let PageFillStep::Fetch { offset } =
-        plan_page_fill(0, CATALOG_PAGE_SIZE, true, next_start, attempts)
+        plan_page_fill(0, CATALOG_PAGE_SIZE, true, next_start, attempts, false)
     {
         offsets.push(offset);
         attempts += 1;
@@ -871,6 +849,26 @@ fn catalog_page_fill_requests_follow_up_ranges_only_forward() {
     }
     assert_eq!(offsets, vec![50, 100, 150]);
     assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+
+    // The same walk, superseded after its first follow-up range: the ranges that
+    // nobody waits for are never requested.
+    let mut abandoned = Vec::new();
+    let mut attempts = 0;
+    let mut next_start = 50;
+    let mut superseded = false;
+    while let PageFillStep::Fetch { offset } =
+        plan_page_fill(0, CATALOG_PAGE_SIZE, true, next_start, attempts, superseded)
+    {
+        abandoned.push(offset);
+        attempts += 1;
+        next_start = offset + 50;
+        superseded = true;
+    }
+    assert_eq!(
+        abandoned,
+        vec![50],
+        "a page superseded mid-fill must stop requesting ranges"
+    );
 }
 
 pub(super) fn catalog_ids(items: &[TvItem]) -> Vec<&str> {
@@ -1349,25 +1347,32 @@ fn history_gather_walk_only_moves_forward_and_stays_bounded() {
 
     // A page that says more rows exist continues at the first unseen row.
     assert_eq!(
-        plan_history_gather(page_limit, true),
+        plan_history_gather(page_limit, true, false),
         Some(page_limit as u64)
     );
     // A partial page with more rows still advances by the rows actually received.
-    assert_eq!(plan_history_gather(37, true), Some(37));
+    assert_eq!(plan_history_gather(37, true, false), Some(37));
     // The last page ends the walk, so a short history costs one request.
-    assert_eq!(plan_history_gather(page_limit, false), None);
-    assert_eq!(plan_history_gather(19, false), None);
+    assert_eq!(plan_history_gather(page_limit, false, false), None);
+    assert_eq!(plan_history_gather(19, false, false), None);
+    // A list the user already left is finished as far as requests go: its rows
+    // are dropped by the publish guards, so the next range would buy nothing.
+    assert_eq!(plan_history_gather(37, true, true), None);
+    assert_eq!(plan_history_gather(37, false, true), None);
     // The walk still reaches the row right before the original 2,000-row ceiling
     // and stops once that ceiling is reached.
     assert_eq!(
-        plan_history_gather(HISTORY_GATHER_MAX_ROWS - 1, true),
+        plan_history_gather(HISTORY_GATHER_MAX_ROWS - 1, true, false),
         Some((HISTORY_GATHER_MAX_ROWS - 1) as u64)
     );
-    assert_eq!(plan_history_gather(HISTORY_GATHER_MAX_ROWS, true), None);
+    assert_eq!(
+        plan_history_gather(HISTORY_GATHER_MAX_ROWS, true, false),
+        None
+    );
 
     let mut offsets = Vec::new();
     let mut collected = 0usize;
-    while let Some(offset) = plan_history_gather(collected, true) {
+    while let Some(offset) = plan_history_gather(collected, true, false) {
         let query = build_history_query(offset, true, true);
         let step = query.limit.expect("gather query must send a limit") as usize;
         assert!((1..=100).contains(&step));
@@ -1385,6 +1390,23 @@ fn history_gather_walk_only_moves_forward_and_stays_bounded() {
     assert_eq!(offsets.len(), HISTORY_GATHER_MAX_ROWS / page_limit);
     assert_eq!(collected, 2_000);
     assert_eq!(offsets.len(), 20);
+
+    // The same walk over a 201-row history, abandoned once its first range has
+    // come back: it stops there instead of paying for the three ranges that a
+    // locally ordered list needs.
+    let mut abandoned = Vec::new();
+    let mut collected = 0usize;
+    let mut superseded = false;
+    while let Some(offset) = plan_history_gather(collected, collected < 201, superseded) {
+        abandoned.push(offset);
+        collected += page_limit;
+        superseded = true;
+    }
+    assert_eq!(
+        abandoned,
+        vec![0],
+        "a superseded gather must not start a second range"
+    );
 }
 
 #[test]
@@ -1465,14 +1487,16 @@ fn duration_bucket_keeps_missing_durations_visible_and_stale_chips_harmless() {
 
 mod watch_history_contract_regression {
     use super::super::CATALOG_PAGE_SIZE;
-    use super::super::fetch::get_catalog_page_with_empty_page_fetch;
+    use super::super::fetch::{
+        fetch_search_supplements, get_catalog_page_with_empty_page_fetch, hydrate_missing_titles,
+    };
     use super::super::filters::CatalogFilters;
     use super::catalog_item;
     use adult_hub_storage::{LocalStore, Session};
     use std::collections::HashSet;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
 
@@ -1655,6 +1679,17 @@ mod watch_history_contract_regression {
             return (400, r#"{"detail":"Bad request"}"#.to_string());
         };
         if query.path != "/api/v1/catalog/videos" {
+            // Any other endpoint is out of scope here and answers 404, but the
+            // request itself still happened: a per-row detail lookup or a
+            // taxonomy list is exactly what a cancelled fetch must avoid, so it
+            // has to show up in the count.
+            requests.lock().unwrap().push(RecordedCatalogRequest {
+                offset: None,
+                limit: None,
+                sort: None,
+                direction: None,
+                status: 404,
+            });
             return (404, r#"{"detail":"Not found"}"#.to_string());
         }
         if !has_bearer_token(raw_head, expected_token) {
@@ -2069,4 +2104,309 @@ mod watch_history_contract_regression {
             );
         }
     }
+
+    #[test]
+    fn a_superseded_watch_history_fetch_stops_instead_of_walking_the_whole_list() {
+        let records = build_watch_history_dataset(201);
+        let server = MockCatalogServer::start(records.clone(), "tok-history");
+        let session = make_test_session(&server.url(), "tok-history");
+        let local_store = LocalStore::open_in_memory().expect("in-memory store");
+        let filters = CatalogFilters {
+            sort: 1,
+            // The chip default is descending; "asc" is pinned so the direction the
+            // gather sends and the title order compared below are the same choice.
+            descending: false,
+            ..Default::default()
+        };
+        let request_offsets = |server: &MockCatalogServer| -> Vec<u64> {
+            server
+                .take_requests()
+                .iter()
+                .filter_map(|req| req.offset)
+                .collect()
+        };
+
+        // Title order has no server counterpart, so a history tab that is read has
+        // to see every row: 201 entries cost three ranges here.
+        let never_stale = || false;
+        let ordered = get_catalog_page_with_empty_page_fetch(
+            &session,
+            &local_store,
+            "Watch History",
+            "",
+            0,
+            filters.clone(),
+            false,
+            None,
+            &never_stale,
+        )
+        .expect("ordered watch history page");
+        let walked = server.take_requests();
+        assert_requests_respected_contract(&walked, "asc");
+        assert_eq!(
+            walked
+                .iter()
+                .filter_map(|req| req.offset)
+                .collect::<Vec<_>>(),
+            vec![0, 100, 200],
+            "a locally ordered history reads the whole list"
+        );
+        assert_eq!(ordered.items.len(), CATALOG_PAGE_SIZE);
+
+        // A tab the user left before the worker started is answered without a
+        // single request: the publish guards would drop the rows anyway.
+        let superseded = || true;
+        let skipped = get_catalog_page_with_empty_page_fetch(
+            &session,
+            &local_store,
+            "Watch History",
+            "",
+            0,
+            filters.clone(),
+            false,
+            None,
+            &superseded,
+        )
+        .expect("superseded watch history page");
+        assert!(
+            request_offsets(&server).is_empty(),
+            "a superseded fetch must not request a single range"
+        );
+        assert!(skipped.items.is_empty());
+        // Nothing about the page invites a retry loop either.
+        assert!(!skipped.has_more);
+
+        // A tab the user leaves while a range is in flight: that answer still
+        // arrives and stays usable, and the walk does not continue.
+        let checks = AtomicU64::new(0);
+        let superseded_mid_walk = || checks.fetch_add(1, Ordering::SeqCst) > 0;
+        let abandoned = get_catalog_page_with_empty_page_fetch(
+            &session,
+            &local_store,
+            "Watch History",
+            "",
+            0,
+            filters,
+            false,
+            None,
+            &superseded_mid_walk,
+        )
+        .expect("abandoned watch history page");
+        assert_eq!(
+            request_offsets(&server),
+            vec![0],
+            "the gather must stop after the range already in flight"
+        );
+        // Stopping early is not an error path: the rows that did arrive are still
+        // ordered and windowed, so a restored view keeps showing a real list.
+        let mut expected = expected_ids_by_title(&records[..100], false);
+        expected.truncate(CATALOG_PAGE_SIZE);
+        assert_eq!(
+            abandoned
+                .items
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>(),
+            expected,
+            "the abandoned gather must still order the rows it read"
+        );
+        assert_eq!(abandoned.next_start, CATALOG_PAGE_SIZE);
+    }
+
+    #[test]
+    fn a_superseded_page_skips_the_per_row_detail_lookups_of_rows_nobody_sees() {
+        let server = MockCatalogServer::start(Vec::new(), "tok-hydrate");
+        let client = adult_hub_client::AdultHubClient::new(&server.url())
+            .expect("client for the mock server")
+            .with_token("tok-hydrate");
+        // Rows whose title is still a raw provider reference. Each one is worth a
+        // detail request of its own, which is why a page nobody waits for must not
+        // pay for any of them.
+        let raw_rows = || {
+            [
+                "telegram:hub:11:21",
+                "telegram:hub:12:22",
+                "telegram:hub:13:23",
+            ]
+            .into_iter()
+            .map(|id| catalog_item(id, ""))
+            .collect::<Vec<_>>()
+        };
+
+        let never_stale = || false;
+        let mut rows = raw_rows();
+        hydrate_missing_titles(&client, &mut rows, 20, &never_stale);
+        assert_eq!(
+            server.take_requests().len(),
+            3,
+            "a page that is waited for looks up its raw rows"
+        );
+
+        let superseded = || true;
+        let mut abandoned = raw_rows();
+        hydrate_missing_titles(&client, &mut abandoned, 20, &superseded);
+        assert!(
+            server.take_requests().is_empty(),
+            "a superseded page must not send a single detail lookup"
+        );
+        assert_eq!(abandoned.len(), 3, "the rows themselves stay untouched");
+    }
+
+    #[test]
+    fn a_superseded_search_leaves_its_taxonomy_sections_unasked() {
+        let server = MockCatalogServer::start(Vec::new(), "tok-search");
+        let client = adult_hub_client::AdultHubClient::new(&server.url())
+            .expect("client for the mock server")
+            .with_token("tok-search");
+
+        let never_stale = || false;
+        fetch_search_supplements(&client, "dragon", &never_stale);
+        let taxonomy_calls = server.take_requests().len();
+        // Performers, studios and tags: the replaced query has no audience for any
+        // of the three sections.
+        assert!(
+            taxonomy_calls >= 3,
+            "a search that is read must fetch its taxonomy sections, saw {taxonomy_calls}"
+        );
+
+        let superseded = || true;
+        let abandoned = fetch_search_supplements(&client, "dragon", &superseded);
+        assert!(
+            server.take_requests().is_empty(),
+            "a superseded search must send no taxonomy request at all"
+        );
+        assert!(
+            abandoned.people.is_none()
+                && abandoned.studios.is_none()
+                && abandoned.tags.is_none()
+                && abandoned.channels.is_none(),
+            "an abandoned search reports no sections rather than empty ones"
+        );
+    }
+}
+
+/// A stored catalog view, built the way `save_catalog_view` builds one: the
+/// snapshot's own search flag mirrors the page it came from, so a tab listing and
+/// a search result page stay recognisable apart inside one map.
+fn view_snapshot(page: CatalogPageState, query: &str) -> CatalogViewSnapshot {
+    CatalogViewSnapshot {
+        cards: Vec::new(),
+        items: Vec::new(),
+        is_search: page.is_search,
+        search_query: query.into(),
+        page,
+        cached_at: std::time::Instant::now(),
+        total_count: 0,
+        has_more: false,
+        scroll_y: 0.0,
+        anchor_index: 0,
+        anchor_screen_y: 0.0,
+        more_error: String::new(),
+        search_applied_query: String::new(),
+        search_error: String::new(),
+        search_results_filter: "all".into(),
+        search_movie_count: 0,
+        search_performer_count: 0,
+        search_studio_count: 0,
+        search_tag_count: 0,
+        search_channel_count: 0,
+        search_movie_total: 0,
+        search_performer_total: 0,
+        search_studio_total: 0,
+        search_tag_total: 0,
+        search_channel_total: 0,
+        search_all_has_more: false,
+        search_all_total_count: 0,
+    }
+}
+
+#[test]
+fn an_explicit_reclick_drops_its_own_tab_and_keeps_every_other_view() {
+    // Regression: the re-click refresh looked for a tab's snapshots by testing the
+    // cache key for a category prefix. Keys start with the library id, so nothing
+    // ever matched and a re-click kept serving the page it was meant to re-fetch.
+    let page = |library: &str, category: &str, is_search: bool| CatalogPageState {
+        library_id: library.into(),
+        category: category.into(),
+        is_search,
+        ..Default::default()
+    };
+    let latest = page("library-a", "Latest", false);
+    assert!(
+        !catalog_view_key(&latest).starts_with("Latest"),
+        "a key is scoped by library first, so a category prefix cannot find it"
+    );
+
+    let views = Rc::new(RefCell::new(std::collections::HashMap::new()));
+    for (key, state) in [
+        ("a-latest", page("library-a", "Latest", false)),
+        ("b-latest", page("library-b", "Latest", false)),
+        ("a-latest-search", page("library-a", "Latest", true)),
+        ("a-favorites", page("library-a", "Favorites", false)),
+    ] {
+        views
+            .borrow_mut()
+            .insert(key.into(), view_snapshot(state, ""));
+    }
+
+    evict_category_views(&views, "Latest");
+
+    let mut kept = views.borrow().keys().cloned().collect::<Vec<_>>();
+    kept.sort();
+    // Both libraries lose their "Latest" listing, because a re-click means "from
+    // the server". The search snapshot belongs to another screen and Favorites was
+    // not re-clicked, so both keep their remembered scroll position.
+    assert_eq!(kept, vec!["a-favorites", "a-latest-search"]);
+}
+
+#[test]
+fn the_browse_refresh_latch_fires_once_and_other_screens_clear_it() {
+    let nav = crate::context::NavigationState::default();
+    assert!(!take_browse_refresh_skip(&nav, "browse"));
+
+    nav.skip_next_browse_refresh.store(true, Ordering::SeqCst);
+    assert!(
+        take_browse_refresh_skip(&nav, "browse"),
+        "the caller that asks for one exact category owns this visit"
+    );
+    assert!(
+        !take_browse_refresh_skip(&nav, "browse"),
+        "an ordinary visit to browse must refresh again"
+    );
+
+    // A latch must not wait for browse: switching elsewhere clears it instead of
+    // silently blanking a later, unrelated visit to the tab.
+    nav.skip_next_browse_refresh.store(true, Ordering::SeqCst);
+    assert!(!take_browse_refresh_skip(&nav, "home"));
+    assert!(!nav.skip_next_browse_refresh.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_search_is_stale_for_a_newer_query_and_for_a_tab_the_user_left() {
+    let debounce = AtomicU64::new(0);
+    let catalog = AtomicU64::new(0);
+    // Both ids are captured the way the handlers capture them, as the value after
+    // the bump, so the first pair really is the current one.
+    let query = debounce.fetch_add(1, Ordering::SeqCst) + 1;
+    let request = catalog.fetch_add(1, Ordering::SeqCst) + 1;
+    assert!(!search_is_stale(&debounce, query, &catalog, request));
+
+    // A newer keystroke replaces this query.
+    let newer_query = debounce.fetch_add(1, Ordering::SeqCst) + 1;
+    assert!(search_is_stale(&debounce, query, &catalog, request));
+    assert!(!search_is_stale(&debounce, newer_query, &catalog, request));
+
+    // Leaving the screen or picking another tab moves the catalog counter only:
+    // the search field never changed, so a debounce check alone stays green.
+    let newer_request = catalog.fetch_add(1, Ordering::SeqCst) + 1;
+    assert!(
+        search_is_stale(&debounce, newer_query, &catalog, request),
+        "a search whose tab moved on must stop fetching"
+    );
+    assert!(!search_is_stale(
+        &debounce,
+        newer_query,
+        &catalog,
+        newer_request
+    ));
 }

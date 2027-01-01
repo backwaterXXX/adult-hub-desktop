@@ -26,8 +26,16 @@ pub(super) fn hydration_indices(items: &[TvItem], limit: usize) -> Vec<usize> {
 /// provider reference (`channel:message:file`). Look the material up by its
 /// canonical id (adding the `telegram:` prefix when needed) and copy only the
 /// metadata fields, so local progress keys stay untouched.
-pub(super) fn hydrate_missing_titles(client: &AdultHubClient, items: &mut [TvItem], limit: usize) {
-    if items.is_empty() || limit == 0 {
+pub(super) fn hydrate_missing_titles(
+    client: &AdultHubClient,
+    items: &mut [TvItem],
+    limit: usize,
+    stale: &dyn Fn() -> bool,
+) {
+    // Every row is one detail request, so a page nobody waits for must not pay
+    // for any of them. The check stays here rather than in each spawned task:
+    // the lookups run concurrently, so only the batch has a caller left to miss.
+    if items.is_empty() || limit == 0 || stale() {
         return;
     }
     let missing_indices = hydration_indices(items, limit);
@@ -167,11 +175,16 @@ pub(super) const HISTORY_FETCH_LIMIT: u64 = 100;
 /// bound drops is the least relevant part of the history.
 pub(super) const HISTORY_GATHER_MAX_ROWS: usize = 2_000;
 
-/// Next offset of the history gather walk, or `None` once it is complete. Pure
-/// so the paging arithmetic (forward only, bounded, stops on the last page) is
-/// testable without a server.
-pub(super) fn plan_history_gather(collected: usize, has_more: bool) -> Option<u64> {
-    (has_more && collected < HISTORY_GATHER_MAX_ROWS).then_some(collected as u64)
+/// Next offset of the history gather walk, or `None` once it is complete. A
+/// superseded list is complete for paging purposes: the answer is dropped, so
+/// no further range is worth a request. Pure so the paging arithmetic (forward
+/// only, bounded, stops on the last page) is testable without a server.
+pub(super) fn plan_history_gather(
+    collected: usize,
+    has_more: bool,
+    superseded: bool,
+) -> Option<u64> {
+    (has_more && !superseded && collected < HISTORY_GATHER_MAX_ROWS).then_some(collected as u64)
 }
 
 /// One catalog videos request for the Watch History tab.
@@ -303,7 +316,10 @@ fn get_adult_hub_catalog_page(
                     .map(TvItem::from)
                     .collect::<Vec<_>>();
                 let mut has_more = first.has_more;
-                while let Some(offset) = plan_history_gather(rows.len(), has_more) {
+                // The gather can walk twenty ranges; a locally sorted list the
+                // user already left stops at the next step instead of finishing
+                // the walk for a page that will be dropped.
+                while let Some(offset) = plan_history_gather(rows.len(), has_more, stale()) {
                     match client.get_catalog_videos(&history_request(offset)) {
                         Ok(more) => {
                             let added = more.items.len();
@@ -365,7 +381,7 @@ fn get_adult_hub_catalog_page(
                 page_watch_history(history, start_index)
             }
         };
-        hydrate_missing_titles(&client, &mut page.items, 20);
+        hydrate_missing_titles(&client, &mut page.items, 20, stale);
         page.items.retain(|item| !has_unresolved_raw_title(item));
         return Ok(page);
     }
@@ -553,6 +569,8 @@ fn get_adult_hub_catalog_page(
     // The local facets can leave a page short while the server still has rows.
     // Walk forward range by range instead of returning a half-empty grid;
     // `next_start` always points at the first row this page did not fetch.
+    // The follow-up ranges only replace rows the local filters dropped, so a tab
+    // the user already left asks for no further range.
     let mut attempts = 0;
     loop {
         match plan_page_fill(
@@ -561,6 +579,7 @@ fn get_adult_hub_catalog_page(
             has_more,
             next_start,
             attempts,
+            stale(),
         ) {
             PageFillStep::Done => break,
             PageFillStep::Fetch { offset } => {
@@ -596,8 +615,8 @@ pub(super) const CATALOG_FILL_ATTEMPTS: usize = 3;
 /// One decision of the page-fill loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageFillStep {
-    /// The page is full enough, the server has no more rows, or the budget is
-    /// spent.
+    /// The page is full enough, the server has no more rows, the budget is
+    /// spent, or nobody waits for the page any more.
     Done,
     /// Ask the server for the range starting at the first row not fetched yet.
     Fetch { offset: usize },
@@ -611,8 +630,13 @@ pub(super) fn plan_page_fill(
     server_has_more: bool,
     next_start: usize,
     attempts: usize,
+    superseded: bool,
 ) -> PageFillStep {
-    if filtered_len >= page_size || !server_has_more || attempts >= CATALOG_FILL_ATTEMPTS {
+    if superseded
+        || filtered_len >= page_size
+        || !server_has_more
+        || attempts >= CATALOG_FILL_ATTEMPTS
+    {
         PageFillStep::Done
     } else {
         PageFillStep::Fetch { offset: next_start }
@@ -647,6 +671,21 @@ fn get_catalog_page(
     random_seed: Option<&str>,
     stale: &dyn Fn() -> bool,
 ) -> std::result::Result<CatalogPage, CatalogError> {
+    // Every tab branch of the real fetch opens with a catalog request, so the
+    // check belongs here: a worker whose page the UI already replaced answers an
+    // empty page whose `next_start` does not move, and no connection is made.
+    // `apply_category_page` and the load-more callback re-check the generation
+    // and drop the same answer, so nothing visible changes.
+    if stale() {
+        return Ok(CatalogPage {
+            items: Vec::new(),
+            next_start: start_index,
+            total_count: 0,
+            has_more: false,
+            supplemental_total: 0,
+            random_seed: None,
+        });
+    }
     get_adult_hub_catalog_page(
         session,
         local_store,
@@ -714,12 +753,26 @@ impl SearchSupplements {
     }
 }
 
-pub(super) fn fetch_search_supplements(client: &AdultHubClient, query: &str) -> SearchSupplements {
+pub(super) fn fetch_search_supplements(
+    client: &AdultHubClient,
+    query: &str,
+    stale: &dyn Fn() -> bool,
+) -> SearchSupplements {
     let taxonomy_query = CatalogTaxonomyQuery {
         offset: Some(0),
         limit: Some(30),
         q: Some(query),
     };
+    // A search the user already replaced has no audience for its taxonomy
+    // sections, so all three lists stay unasked.
+    if stale() {
+        return SearchSupplements {
+            people: None,
+            studios: None,
+            tags: None,
+            channels: None,
+        };
+    }
     std::thread::scope(|scope| {
         let people_task = scope.spawn(|| {
             client
