@@ -1610,10 +1610,25 @@ mod tests {
             requests[1..].iter().all(|request| !request.shuffled()),
             "a rejected value is not asked for again inside one page"
         );
+        // The two probes are the rejected sequence and the total, and everything
+        // after them has to be the ranges of the one window that filled the page.
+        // Compared against `window_ranges` rather than a count, because a start near
+        // the end of the catalog legitimately wraps into a second range: counting
+        // calls would blame the wrap for a fill that never happened.
         assert!(
-            requests.len() <= 3,
-            "a full slice needs no fill: {}",
+            requests.len() >= 3,
+            "the probes and the drawn window: {}",
             requests.len()
+        );
+        let drawn = &requests[2..];
+        let start = drawn.first().expect("the fallback drew a window").offset;
+        assert_eq!(
+            drawn
+                .iter()
+                .map(|request| (request.offset, request.limit))
+                .collect::<Vec<_>>(),
+            window_ranges(5_000, CATALOG_PAGE_SIZE as u64, start),
+            "a full window costs its own ranges and no fill: {drawn:?}"
         );
         assert_no_repeats(&page.items);
     }
