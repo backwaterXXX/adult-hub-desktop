@@ -91,7 +91,7 @@ const CATALOG_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60
 const SEARCH_DEBOUNCE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
 #[derive(Debug)]
-pub(super) enum CatalogError {
+pub(crate) enum CatalogError {
     Unauthorized,
     Api(String),
 }

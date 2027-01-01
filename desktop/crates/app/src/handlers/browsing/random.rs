@@ -273,9 +273,6 @@ pub(crate) fn sort_rejected(err: &AdultHubError) -> bool {
 pub(crate) struct RandomDraw {
     /// The drawn titles, in the order the server put them in.
     pub(crate) items: Vec<TvItem>,
-    /// The shuffle sequence these rows belong to, or `None` for a server that
-    /// cannot shuffle.
-    pub(crate) seed: Option<String>,
     /// Whether the server honoured `sort=random` at all.
     pub(crate) shuffled: bool,
     /// Rows the filters leave in the catalog, as the server reported it.
@@ -355,7 +352,6 @@ pub(crate) fn draw_random_titles(
     let WalkProgress { kept, .. } = progress;
     Ok(RandomDraw {
         items: truncate(kept, want),
-        seed: Some(seed),
         shuffled: true,
         total_count,
     })
@@ -462,7 +458,6 @@ fn legacy_draw(
     fastrand::shuffle(&mut kept);
     Ok(RandomDraw {
         items: truncate(kept, want),
-        seed: None,
         shuffled: false,
         total_count,
     })
@@ -1682,8 +1677,9 @@ mod tests {
             "an unshuffled request would put the newest titles first: {requests:?}"
         );
         assert_eq!(requests.len(), 1);
+        assert!(requests[0].refresh && requests[0].seed.is_none());
         assert!(drawn.shuffled);
-        assert_eq!(drawn.seed.as_deref(), Some("seq-1"));
+        assert_eq!(drawn.items.len(), 4);
     }
 
     #[test]
