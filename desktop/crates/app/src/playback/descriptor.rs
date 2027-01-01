@@ -1083,7 +1083,7 @@ mod playback_session_tests {
         let descriptor = PlaybackDescriptorDto {
             video_id: "telegram:wire".into(),
             stream_path: Some("/api/v1/playback/stream/telegram%3Awire".into()),
-            mime_type: Some("audio/wav").into(),
+            mime_type: Some("audio/wav".to_string()),
             duration_seconds: Some(3.0),
             file_size_bytes: Some(body_len as u64),
             width: None,
