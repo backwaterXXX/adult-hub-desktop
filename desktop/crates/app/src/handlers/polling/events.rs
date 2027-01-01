@@ -12,7 +12,7 @@ use crate::playback::{format_time, show_error, show_playback_error, update_textu
 use adult_hub_player::{Player, PlayerEvent};
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What the end of a confirmed movie does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,10 +192,14 @@ pub(super) fn handle_event(
                     }
                 }
 
-                if player.stream_credentials_changed() || is_transient_network_error(&error) {
+                let transport_log_at = recovery.last_transport_log_at.take();
+                if player.stream_credentials_changed()
+                    || endfile_error_is_transport(&err_lower, transport_log_at, Instant::now())
+                {
                     if !transport_retry_allowed(
                         ui.get_is_switching_movie(),
                         ui.get_player_media_loaded(),
+                        ui.get_player_state() == "resolving",
                     ) {
                         // The load command for the incoming film already bumped
                         // the generation, so this error can only be the
@@ -232,6 +236,7 @@ pub(super) fn handle_event(
 
                 recovery.retry_at = None;
                 recovery.retry_in_flight = false;
+                player.clear_reopen_pending();
                 ui.set_player_state("failed".into());
                 ui.set_player_error_message(format!("Playback error: {error}").into());
                 show_error(ui, format!("Playback error: {error}"));
@@ -354,18 +359,25 @@ pub(super) fn handle_event(
                         }
                     }
                 }
+            } else if classify_endfile_stop(
+                player.take_reopen_pending(),
+                ui.get_software_ui_renderer(),
+                ui.get_player_media_loaded(),
+            ) == EndFileStop::ReopenTeardown
+            {
+                // `loadfile replace` ends the outgoing file with a reason-less
+                // stop. Retiring the retry record there — as the old timestamp
+                // guard could never actually detect — made the arriving
+                // FileLoaded resume a stream the viewer had paused, and the
+                // panel below it killed the whole session. The marker set by
+                // `reopen_at` names this stop as the reopen's own teardown.
+                crate::log_debug(
+                    "playback: EndFile(stop) is the reopen's own teardown, retry stays armed",
+                );
+                return;
             } else {
                 recovery.retry_at = None;
                 recovery.retry_in_flight = false;
-                let seek_at = player.last_seek_time();
-                if seek_is_in_flight(seek_at, Instant::now())
-                    && seek_at
-                        .zip(player.last_load_time())
-                        .is_some_and(|(seek, load)| load >= seek)
-                {
-                    // Reopening with fresh credentials stops the outgoing mpv file.
-                    return;
-                }
                 // Software UI mode plays into mpv's own window; closing that
                 // window is a clean non-EOF stop the main UI cannot see any
                 // other way. Bring the application to the same consistent
@@ -393,6 +405,11 @@ pub(super) fn handle_event(
             let message = format!("{prefix}: {text}");
             if matches!(level.as_str(), "fatal" | "error") {
                 log::error!(target: "libmpv", "{message}");
+                if is_transient_network_error(&text) {
+                    // The matching EndFile only carries "loading failed"; this
+                    // line is the evidence that makes it a transport failure.
+                    recovery.last_transport_log_at = Some(Instant::now());
+                }
             } else {
                 log::warn!(target: "libmpv", "{message}");
             }
@@ -408,10 +425,61 @@ pub(super) fn handle_event(
 /// While a movie switch is in flight and the incoming source has not loaded,
 /// any error can only belong to the outgoing film's teardown, and retrying it
 /// would hijack the incoming film (wrong position, spent budget, a second
-/// reopen racing the switch's own load). Every other state keeps the
-/// established behavior.
-fn transport_retry_allowed(is_switching_movie: bool, media_loaded: bool) -> bool {
-    !is_switching_movie || media_loaded
+/// reopen racing the switch's own load). `resolving` covers the paths that
+/// enter the state without `is_switching_movie` (the resume flow opens the
+/// next source straight through "resolving") — until the panel leaves it, an
+/// error still describes the outgoing stream.
+fn transport_retry_allowed(is_switching_movie: bool, media_loaded: bool, resolving: bool) -> bool {
+    !resolving && (!is_switching_movie || media_loaded)
+}
+
+/// How recent an error-level libmpv log line may still stand as evidence
+/// behind the generic "loading failed" an `EndFile` carries: it belongs to
+/// the teardown in flight, which follows within moments.
+const TRANSPORT_LOG_WINDOW: Duration = Duration::from_secs(5);
+
+/// Whether an end-file error string describes a transport failure. libmpv
+/// hands the app "loading failed" for HTTP, TLS and TCP causes alike; the
+/// cause itself only appears in the log stream, so a transient line from the
+/// same teardown counts as if the end-file payload had named it.
+fn endfile_error_is_transport(
+    error: &str,
+    transport_log_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    is_transient_network_error(error)
+        || (error.contains("loading failed")
+            && transport_log_at
+                .is_some_and(|at| now.saturating_duration_since(at) < TRANSPORT_LOG_WINDOW))
+}
+
+/// What a reason-less (non-EOF, non-error) `EndFile` means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndFileStop {
+    /// The stop is libmpv replacing the outgoing file for a recovery reopen:
+    /// the retry record stays armed and the session must not be torn down.
+    ReopenTeardown,
+    /// The viewer closed mpv's own window while a file was on screen.
+    WindowClosed,
+    /// A plain stop with nothing loaded to stop.
+    PlainStop,
+}
+
+/// Classified from the reopen marker alone. The old guard compared seek and
+/// load timestamps, but `reopen_at` stamps the seek after issuing the load,
+/// so `load >= seek` was never true for the very reopens it protected.
+fn classify_endfile_stop(
+    reopen_pending: bool,
+    software_renderer: bool,
+    media_loaded: bool,
+) -> EndFileStop {
+    if reopen_pending {
+        EndFileStop::ReopenTeardown
+    } else if software_renderer && media_loaded {
+        EndFileStop::WindowClosed
+    } else {
+        EndFileStop::PlainStop
+    }
 }
 
 /// Whether the FileLoaded handler must hand the pause back to the viewer.
@@ -469,15 +537,76 @@ mod tests {
     #[test]
     fn stale_transport_error_during_a_movie_switch_never_retries_the_new_film() {
         // An error while a film is playing on screen arms the retry as before.
-        assert!(transport_retry_allowed(false, true));
+        assert!(transport_retry_allowed(false, true, false));
         // So does an error while the very first open is still in flight.
-        assert!(transport_retry_allowed(false, false));
+        assert!(transport_retry_allowed(false, false, false));
         // Mid-switch, before the incoming film loaded, every error belongs to
         // the outgoing teardown: the retry would reopen the incoming URL at
         // the outgoing position and spend the budget the new film needs.
-        assert!(!transport_retry_allowed(true, false));
+        assert!(!transport_retry_allowed(true, false, false));
         // Once the switch landed, errors are about the live film again.
-        assert!(transport_retry_allowed(true, true));
+        assert!(transport_retry_allowed(true, true, false));
+        // The resume path resolves the next source through "resolving" without
+        // ever setting `is_switching_movie`: an error there describes the
+        // outgoing stream and must not arm a retry behind the new open.
+        assert!(
+            !transport_retry_allowed(false, true, true),
+            "resolving covers the switch paths that miss the flag"
+        );
+    }
+
+    #[test]
+    fn the_reopen_teardown_stop_never_closes_the_session() {
+        // Regression (review P1.1): a recovery reopen ends the outgoing file
+        // with a reason-less stop. Retiring the retry record there resumed a
+        // paused viewer at FileLoaded, and the timestamp-guarded rescue below
+        // never fired because the reopen stamps its seek after the load.
+        assert_eq!(
+            classify_endfile_stop(true, true, true),
+            EndFileStop::ReopenTeardown
+        );
+        // Without the marker the same reading is the viewer closing mpv's
+        // own window.
+        assert_eq!(
+            classify_endfile_stop(false, true, true),
+            EndFileStop::WindowClosed
+        );
+        // With nothing on screen there is no window to close.
+        assert_eq!(
+            classify_endfile_stop(false, true, false),
+            EndFileStop::PlainStop
+        );
+        assert_eq!(
+            classify_endfile_stop(false, false, true),
+            EndFileStop::PlainStop
+        );
+    }
+
+    #[test]
+    fn a_recent_transport_log_rescues_the_generic_loading_failure() {
+        // libmpv's end-file payload for a killed stream is only "loading
+        // failed", which the old match treated as fatal.
+        assert!(!is_transient_network_error("loading failed"));
+        let now = Instant::now();
+        assert!(endfile_error_is_transport(
+            "loading failed",
+            Some(now - Duration::from_secs(1)),
+            now
+        ));
+        // Evidence this stale belongs to an earlier teardown.
+        assert!(!endfile_error_is_transport(
+            "loading failed",
+            Some(now - TRANSPORT_LOG_WINDOW * 2),
+            now
+        ));
+        // Without log evidence the generic string stays generic.
+        assert!(!endfile_error_is_transport("loading failed", None, now));
+        // Strings naming the transport themselves need no log line.
+        assert!(endfile_error_is_transport(
+            "Connection reset by peer",
+            None,
+            now
+        ));
     }
 
     #[test]

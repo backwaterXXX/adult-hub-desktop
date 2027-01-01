@@ -199,6 +199,15 @@ pub(super) struct PlaybackRecovery {
     /// Set while the route probe says there is no path to the server; a due
     /// retry waits instead of spending its budget on a dead interface.
     pub(super) network_offline: bool,
+    /// A `Returned` link signal armed this watch: (armed at, consecutive
+    /// stalled samples). The rescue reopen for a stream the handover quietly
+    /// black-holes is armed once `paused-for-cache` persists, not from the
+    /// single sample taken at the instant of the signal.
+    pub(super) route_return_watch: Option<(Instant, u8)>,
+    /// When an mpv log line last named a transport failure. `EndFile` only
+    /// carries the generic "loading failed"; the reason sits in the log
+    /// stream, so a recent line rescues the transient classification.
+    pub(super) last_transport_log_at: Option<Instant>,
     healthy_playback: Duration,
     healthy_last_tick: Option<Instant>,
 }
@@ -262,6 +271,10 @@ impl PlaybackRecovery {
             self.retries = 0;
             self.retry_at = None;
         }
+        // The stream is up: nothing left to watch for a stall to rescue, and
+        // old log lines must not classify a much later failure.
+        self.route_return_watch = None;
+        self.last_transport_log_at = None;
     }
 
     /// A duplicate EOF emitted while a retry for this source is already queued
@@ -323,6 +336,37 @@ impl PlaybackRecovery {
             self.healthy_playback = Duration::ZERO;
             self.healthy_last_tick = None;
         }
+    }
+}
+
+/// How long a `Returned` link signal watches the stream for a stall before
+/// giving up; a handover that recovers on its own must not arm rescues later.
+const RETURN_WATCH_WINDOW: Duration = Duration::from_secs(45);
+/// Consecutive stalled samples (~one per link tick) required before arming the
+/// rescue reopen: right after a handover the cache refills and one sample of
+/// `paused-for-cache` is normal.
+const RETURN_WATCH_STALL_TICKS: u8 = 2;
+
+/// What one stall sample means for an armed `Returned` watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReturnWatch {
+    /// Keep watching: the stream runs, or the stall is not confirmed yet.
+    Waiting,
+    /// The stall persisted through the link ticks: reopen now.
+    Arm,
+    /// The watch ran out of its window without confirming a stall.
+    Expired,
+}
+
+/// Decide the fate of one watch sample. Pure so the window and the confirm
+/// streak are testable without a window or a player.
+pub(super) fn return_watch_verdict(age: Duration, stalled: bool, stall_streak: u8) -> ReturnWatch {
+    if age >= RETURN_WATCH_WINDOW {
+        ReturnWatch::Expired
+    } else if stalled && stall_streak >= RETURN_WATCH_STALL_TICKS {
+        ReturnWatch::Arm
+    } else {
+        ReturnWatch::Waiting
     }
 }
 
@@ -584,7 +628,20 @@ pub(super) fn report_player_state(
     }
 
     match take_due_retry(recovery, player.load_generation(), Instant::now()) {
-        DueRetry::None | DueRetry::Hold => {}
+        DueRetry::None => {}
+        DueRetry::Hold => {
+            // The panel promised "retrying in Ns"; while the link hold defers
+            // it, the message has to say what is actually happening.
+            if ui.get_player_state() == "loading"
+                && !ui
+                    .get_player_loading_message()
+                    .starts_with("Connection lost · retry waiting")
+            {
+                ui.set_player_loading_message(
+                    "Connection lost · retry waiting for the network…".into(),
+                );
+            }
+        }
         DueRetry::Stale => recovery.reset_for_new_source(player.load_generation()),
         DueRetry::Fire { position_seconds } => {
             recovery.retry_at = None;
@@ -593,6 +650,7 @@ pub(super) fn report_player_state(
                 recovery.retry_in_flight = false;
                 recovery.healthy_playback = Duration::ZERO;
                 recovery.healthy_last_tick = None;
+                ui.set_player_state("failed".into());
                 show_error(ui, format!("Automatic playback retry failed: {error}"));
             } else {
                 ui.set_status(
@@ -1048,5 +1106,51 @@ mod tests {
         }
         assert_eq!(recovery.retries, 1);
         assert_eq!(recovery.position_seconds, 300.0);
+    }
+
+    #[test]
+    fn a_return_watch_arms_only_on_a_persisting_stall() {
+        assert_eq!(
+            return_watch_verdict(Duration::ZERO, false, 0),
+            ReturnWatch::Waiting
+        );
+        assert_eq!(
+            return_watch_verdict(Duration::from_secs(1), true, 1),
+            ReturnWatch::Waiting,
+            "the first paused-for-cache sample after a handover is the cache refilling"
+        );
+        assert_eq!(
+            return_watch_verdict(Duration::from_secs(2), true, RETURN_WATCH_STALL_TICKS),
+            ReturnWatch::Arm
+        );
+        assert_eq!(
+            return_watch_verdict(RETURN_WATCH_WINDOW, true, 9),
+            ReturnWatch::Expired,
+            "a watch that outlives its window must not arm a reopen forever"
+        );
+    }
+
+    #[test]
+    fn a_loaded_file_concludes_the_return_watch_and_log_evidence() {
+        let mut recovery = PlaybackRecovery::default();
+        retry_pending(&mut recovery);
+        recovery.route_return_watch = Some((Instant::now(), 1));
+        recovery.last_transport_log_at = Some(Instant::now());
+        recovery.on_file_loaded(recovery.source_generation);
+        assert!(
+            recovery.route_return_watch.is_none(),
+            "the stream is up: nothing left to rescue"
+        );
+        assert!(
+            recovery.last_transport_log_at.is_none(),
+            "old log lines must not classify a much later failure"
+        );
+    }
+
+    /// Puts the recovery into "a retry of this source is in flight" state.
+    fn retry_pending(recovery: &mut PlaybackRecovery) {
+        recovery.source_generation = 3;
+        recovery.retry_in_flight = true;
+        recovery.retries = 1;
     }
 }
