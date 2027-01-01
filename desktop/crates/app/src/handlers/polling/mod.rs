@@ -12,11 +12,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod events;
+mod link;
 mod player_state;
 mod recovery;
 
 use events::handle_event;
-use player_state::{PlaybackRecovery, SeekResumeTracker, StallTracker, report_player_state};
+use player_state::{
+    PlaybackRecovery, SeekResumeTracker, StallTracker, observed_position, pick_retry_position,
+    report_player_state, schedule_automatic_retry,
+};
 use recovery::DropoutTracker;
 
 const MAX_AUTOMATIC_RETRIES: u8 = 3;
@@ -247,6 +251,8 @@ fn make_poll_tick(
     let mut toast_ticks: u32 = 0;
     let mut last_queue_signature = String::new();
     let mut last_history_signature = String::new();
+    let mut link_tracker = link::LinkTracker::default();
+    let mut route_probe: Option<link::RouteProbe> = None;
     move || {
         let Some(ui) = ui_weak.upgrade() else { return };
         if frame_pending.swap(false, Ordering::AcqRel) {
@@ -256,6 +262,72 @@ fn make_poll_tick(
 
         for event in player.events().try_iter() {
             handle_event(&ui, player, event, &ctx_handle, &mut recovery);
+        }
+
+        // The network-change watch rides this same tick (~once a second); no
+        // second loop. A handover keeps the bound session: the retry below
+        // reopens the remembered request with its headers, only the route
+        // under it moved.
+        if tick % 10 == 0 && ui.get_has_active_media() {
+            if let Some(identity) = ctx_handle.session.identity() {
+                if let Some(target) = link::route_target(&identity.server_url) {
+                    let probe = route_probe.get_or_insert_with(|| link::RouteProbe::new(&target));
+                    if probe.target() != target.as_str() {
+                        *probe = link::RouteProbe::new(&target);
+                    }
+                    match link_tracker.observe(probe.sample(), Instant::now()) {
+                        link::LinkSignal::Lost => {
+                            recovery.network_offline = true;
+                            crate::log_debug(
+                                "playback: route to the server is gone, holding retries",
+                            );
+                        }
+                        link::LinkSignal::Returned => {
+                            // Clearing the flag is all a queued retry needs:
+                            // `take_due_retry` fires it on this tick. A brand
+                            // new retry is only armed for a stream that is
+                            // stalled without an mpv error (black-holed by
+                            // the handover), never while one is pending or
+                            // in flight.
+                            recovery.network_offline = false;
+                            crate::log_debug(&format!(
+                                "playback: network changed to a new route (epoch {}), kept the bound session",
+                                link_tracker.epoch()
+                            ));
+                            if recovery.retry_at.is_none()
+                                && !recovery.retry_in_flight
+                                && ui.get_player_media_loaded()
+                                && !ui.get_is_switching_movie()
+                                && player.get_string("paused-for-cache").as_deref() == Some("yes")
+                            {
+                                // The retry reopens the position the viewer is
+                                // owed: an unlanded seek beats the stale
+                                // mirror.
+                                let pending_seek = ctx_handle
+                                    .playback
+                                    .seek
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .preview_target();
+                                let position = pick_retry_position(
+                                    observed_position(player, &ui, &recovery),
+                                    pending_seek,
+                                );
+                                schedule_automatic_retry(
+                                    &ui,
+                                    player,
+                                    &mut recovery,
+                                    "network changed",
+                                    position,
+                                );
+                            }
+                        }
+                        link::LinkSignal::None => {}
+                    }
+                }
+            } else {
+                route_probe = None;
+            }
         }
 
         // Stall guard: mpv accepted the load request but never reported the

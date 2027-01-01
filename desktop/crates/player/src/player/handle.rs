@@ -272,19 +272,24 @@ impl Player {
     }
 
     fn reopen_at(&self, source: &mut LoadRequest, position: f64) -> Result<()> {
-        let mut request = source.clone();
-        request.start_position = Some(clamp_reopen_position(position, self.duration()));
+        let request = reopened_request(source, position, self.duration());
         // A reopen tears the demuxer down and refetches the stream at an offset, so
         // mpv reports `idle-active`, `eof-reached` and `time-pos = 0` for a moment
         // exactly like a seek does. `issue_load` clears `last_seek` because a fresh
         // load is not one, so the stamp has to happen after it; without it the
         // `SEEK_SETTLE_WINDOW` guards in the polling handlers are dead code for
         // every retry and every token-rotated seek.
+        let was_paused = self.is_paused();
         self.issue_load(&request)?;
         *self
             .last_seek
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        if was_paused {
+            // `issue_load` always arms playback; a recovery reopen owes the viewer
+            // the pause state the stream had before it dropped.
+            self.set_pause(true)?;
+        }
         source.credentials_changed = false;
         Ok(())
     }
@@ -297,11 +302,7 @@ impl Player {
         let Some(source) = last.as_mut().filter(|request| request.credentials_changed) else {
             return Ok(false);
         };
-        let was_paused = self.is_paused();
         self.reopen_at(source, position)?;
-        if was_paused {
-            self.set_pause(true)?;
-        }
         Ok(true)
     }
 
@@ -605,6 +606,19 @@ pub(super) fn clamp_reopen_position(position: f64, duration: Option<f64>) -> f64
         .filter(|duration| duration.is_finite() && *duration > 0.0)
         .unwrap_or(f64::MAX);
     position.clamp(0.0, limit)
+}
+
+/// The request a reopen of the current source sends: the same URL and the
+/// same headers (so the bound `X-Playback-Session-Id` and the bearer survive),
+/// with the resume position clamped to the known duration.
+pub(super) fn reopened_request(
+    source: &LoadRequest,
+    position: f64,
+    duration: Option<f64>,
+) -> LoadRequest {
+    let mut request = source.clone();
+    request.start_position = Some(clamp_reopen_position(position, duration));
+    request
 }
 
 unsafe fn set_option_raw(

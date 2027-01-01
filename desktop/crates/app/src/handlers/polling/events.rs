@@ -1,7 +1,8 @@
 //! libmpv event handling: load success, end of file (verified end vs a dropped
 //! stream), decode fallbacks and the end-of-movie transition.
 use super::player_state::{
-    PlaybackRecovery, observed_duration, observed_position, schedule_automatic_retry,
+    PlaybackRecovery, observed_duration, observed_position, pick_retry_position,
+    schedule_automatic_retry,
 };
 use super::recovery::{
     PlaybackObservation, PlaybackVerdict, classify_playback_observation, seek_is_in_flight,
@@ -49,6 +50,9 @@ pub(super) fn handle_event(
     let pending_resume = &ctx.playback.pending_resume_position;
     match event {
         PlayerEvent::FileLoaded { width, height } => {
+            // The pause signal has to be read before `on_file_loaded` clears
+            // the retry flags.
+            let retry_paused = recovery.retry_in_flight && recovery.paused;
             recovery.on_file_loaded(player.load_generation());
             ui.set_player_media_loaded(true);
             if ui.get_software_ui_renderer() && ui.get_is_switching_movie() {
@@ -58,8 +62,7 @@ pub(super) fn handle_event(
                 "playback: FileLoaded {width:?}x{height:?}, retry_in_flight={}",
                 recovery.retry_in_flight
             ));
-            let user_paused_during_loading = ui.get_player_state() == "paused";
-            if user_paused_during_loading {
+            if file_loaded_pause(&ui.get_player_state(), player.is_paused(), retry_paused) {
                 let _ = player.set_pause(true);
                 ui.set_player_state("paused".into());
                 ui.set_playing(false);
@@ -190,7 +193,32 @@ pub(super) fn handle_event(
                 }
 
                 if player.stream_credentials_changed() || is_transient_network_error(&error) {
-                    let position = observed_position(player, ui, recovery).unwrap_or(0.0);
+                    if !transport_retry_allowed(
+                        ui.get_is_switching_movie(),
+                        ui.get_player_media_loaded(),
+                    ) {
+                        // The load command for the incoming film already bumped
+                        // the generation, so this error can only be the
+                        // outgoing film's teardown racing the switch. Retrying
+                        // it here would reopen the incoming film at the
+                        // outgoing position and spend the budget the new film
+                        // still needs; the switch checkpointed it, so drop the
+                        // event like the EOF branch drops the outgoing EOF. A
+                        // genuinely failing incoming load is surfaced by the
+                        // stalled-loading guard.
+                        crate::log_debug(
+                            "playback: transport error for the outgoing film during a switch, ignored",
+                        );
+                        return;
+                    }
+                    let pending_seek = ctx
+                        .playback
+                        .seek
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .preview_target();
+                    let position =
+                        pick_retry_position(observed_position(player, ui, recovery), pending_seek);
                     if schedule_automatic_retry(
                         ui,
                         player,
@@ -375,6 +403,25 @@ pub(super) fn handle_event(
     }
 }
 
+/// Whether a transport error may arm an automatic retry at all.
+///
+/// While a movie switch is in flight and the incoming source has not loaded,
+/// any error can only belong to the outgoing film's teardown, and retrying it
+/// would hijack the incoming film (wrong position, spent budget, a second
+/// reopen racing the switch's own load). Every other state keeps the
+/// established behavior.
+fn transport_retry_allowed(is_switching_movie: bool, media_loaded: bool) -> bool {
+    !is_switching_movie || media_loaded
+}
+
+/// Whether the FileLoaded handler must hand the pause back to the viewer.
+/// The panel state was overwritten to "loading" when the retry was armed, so
+/// a pause captured before the reopen has to survive until the new demuxer
+/// actually applied it — unless the viewer explicitly resumed meanwhile.
+fn file_loaded_pause(panel_state: &str, player_paused: bool, retry_paused: bool) -> bool {
+    panel_state == "paused" || player_paused || (retry_paused && panel_state != "playing")
+}
+
 fn is_transient_network_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     if [
@@ -417,5 +464,35 @@ mod tests {
         assert_eq!(end_of_movie_action(false), EndOfMovieAction::ShowFinished);
         // Autoplay on: the long-standing behaviour, advance automatically.
         assert_eq!(end_of_movie_action(true), EndOfMovieAction::PlayNext);
+    }
+
+    #[test]
+    fn stale_transport_error_during_a_movie_switch_never_retries_the_new_film() {
+        // An error while a film is playing on screen arms the retry as before.
+        assert!(transport_retry_allowed(false, true));
+        // So does an error while the very first open is still in flight.
+        assert!(transport_retry_allowed(false, false));
+        // Mid-switch, before the incoming film loaded, every error belongs to
+        // the outgoing teardown: the retry would reopen the incoming URL at
+        // the outgoing position and spend the budget the new film needs.
+        assert!(!transport_retry_allowed(true, false));
+        // Once the switch landed, errors are about the live film again.
+        assert!(transport_retry_allowed(true, true));
+    }
+
+    #[test]
+    fn a_paused_stream_stays_paused_across_the_retry_reopen() {
+        // The retry armed while the viewer was paused: the panel was flipped
+        // to "loading", so FileLoaded has to hand the pause back even before
+        // the property read shows it.
+        assert!(file_loaded_pause("loading", false, true));
+        // The restored pause already visible on the property stands on its own.
+        assert!(file_loaded_pause("loading", true, false));
+        // A viewer who resumed during the load wins over the captured pause.
+        assert!(!file_loaded_pause("playing", false, true));
+        // A manual pause issued while loading.
+        assert!(file_loaded_pause("paused", false, false));
+        // An unpaused retry keeps resuming playback exactly as before.
+        assert!(!file_loaded_pause("loading", false, false));
     }
 }

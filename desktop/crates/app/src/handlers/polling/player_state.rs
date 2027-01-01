@@ -87,25 +87,19 @@ pub(super) fn schedule_automatic_retry(
     reason: &str,
     position_seconds: f64,
 ) -> bool {
-    let current_generation = player.load_generation();
-    if recovery.source_generation != current_generation {
-        recovery.reset_for_new_source(current_generation);
-    }
-    if recovery.retries >= MAX_AUTOMATIC_RETRIES {
+    let Some(delay_seconds) = recovery.arm_retry(
+        player.load_generation(),
+        position_seconds,
+        player.is_paused(),
+        Instant::now(),
+        MAX_AUTOMATIC_RETRIES,
+    ) else {
         return false;
-    }
-    recovery.retries += 1;
-    recovery.retry_in_flight = false;
-    recovery.position_seconds = position_seconds;
-    let delay_seconds = 1_u64 << (recovery.retries - 1);
+    };
     crate::log_debug(&format!(
         "playback: {reason}, retry {}/{} in {}s",
         recovery.retries, MAX_AUTOMATIC_RETRIES, delay_seconds
     ));
-    recovery.retry_at = Some(Instant::now() + Duration::from_secs(delay_seconds));
-    recovery.source_generation = current_generation;
-    recovery.healthy_playback = Duration::ZERO;
-    recovery.healthy_last_tick = None;
     ui.set_player_state("loading".into());
     ui.set_player_loading_message(
         format!("Connection interrupted · retrying in {delay_seconds}s…").into(),
@@ -199,16 +193,57 @@ pub(super) struct PlaybackRecovery {
     pub(super) retry_in_flight: bool,
     pub(super) source_generation: u64,
     pub(super) load_requested_at: Option<Instant>,
+    /// Whether the stream was user-paused when a retry was armed, so the
+    /// reopen can hand the pause back even if mpv has not applied it yet.
+    pub(super) paused: bool,
+    /// Set while the route probe says there is no path to the server; a due
+    /// retry waits instead of spending its budget on a dead interface.
+    pub(super) network_offline: bool,
     healthy_playback: Duration,
     healthy_last_tick: Option<Instant>,
 }
 
 impl PlaybackRecovery {
     pub(super) fn reset_for_new_source(&mut self, generation: u64) {
+        // The offline flag describes the link, not the source: switching films
+        // while disconnected must not start firing retries into the dead
+        // interface. It clears with the next `Returned` signal.
+        let network_offline = self.network_offline;
         *self = Self {
             source_generation: generation,
+            network_offline,
             ..Self::default()
         };
+    }
+
+    /// The retry bookkeeping of `schedule_automatic_retry`, free of handles and
+    /// clocks so the budget, the backoff and the generation reset are testable.
+    /// Returns the delay the caller should mirror to the UI, or `None` when the
+    /// budget is exhausted.
+    pub(super) fn arm_retry(
+        &mut self,
+        generation: u64,
+        position: f64,
+        paused: bool,
+        now: Instant,
+        max_retries: u8,
+    ) -> Option<u64> {
+        if self.source_generation != generation {
+            self.reset_for_new_source(generation);
+        }
+        if self.retries >= max_retries {
+            return None;
+        }
+        self.retries += 1;
+        self.retry_in_flight = false;
+        self.position_seconds = position;
+        self.paused = paused;
+        let delay_seconds = 1_u64 << (self.retries - 1);
+        self.retry_at = Some(now + Duration::from_secs(delay_seconds));
+        self.source_generation = generation;
+        self.healthy_playback = Duration::ZERO;
+        self.healthy_last_tick = None;
+        Some(delay_seconds)
     }
 
     /// Keeps the retry budget across reloads of the same source until playback
@@ -289,6 +324,75 @@ impl PlaybackRecovery {
             self.healthy_last_tick = None;
         }
     }
+}
+
+/// The possible verdicts for a retry whose scheduled time has arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DueRetry {
+    /// Nothing queued, or its backoff has not elapsed yet.
+    None,
+    /// The retry belongs to a source the viewer switched away from; firing it
+    /// would reopen the new film at the old position and spend the budget it
+    /// still needs, so the whole record is dropped.
+    Stale,
+    /// Due, but the route probe reports no path to the server: waiting costs
+    /// no attempt and the next `Returned` signal fires it. Bounded by
+    /// `RETRY_HOLD_LIMIT` so a permanently dead link still walks the budget.
+    Hold,
+    /// Due and live: reopen the source at `position_seconds`.
+    Fire { position_seconds: f64 },
+}
+
+/// Longest a queued retry waits for the link to return before it is spent on
+/// an attempt anyway. The retry budget behind it is finite, so this cannot
+/// loop.
+const RETRY_HOLD_LIMIT: Duration = Duration::from_secs(60);
+
+/// Decide what a due retry should do, given the live load generation and the
+/// link flag. Pure so the stale-after-switch and offline-hold rules are
+/// testable without a window.
+pub(super) fn take_due_retry(
+    recovery: &PlaybackRecovery,
+    current_generation: u64,
+    now: Instant,
+) -> DueRetry {
+    let Some(retry_at) = recovery.retry_at else {
+        return DueRetry::None;
+    };
+    if now < retry_at {
+        return DueRetry::None;
+    }
+    if current_generation != recovery.source_generation {
+        return DueRetry::Stale;
+    }
+    if recovery.network_offline && now.saturating_duration_since(retry_at) < RETRY_HOLD_LIMIT {
+        return DueRetry::Hold;
+    }
+    DueRetry::Fire {
+        position_seconds: recovery.position_seconds,
+    }
+}
+
+/// Slack under which a mirrored position already agrees with an unlanded seek
+/// target. Matches the resume-enforcement tolerance in the FileLoaded handler.
+const PENDING_SEEK_AGREEMENT: f64 = 1.5;
+
+/// The position a recovery reopen should resume from. A seek the viewer made
+/// but mpv could not land (the reopen that failed is exactly that seek) beats
+/// every mirrored reading: `time-pos` is released during the teardown and the
+/// UI clock still answers for the pre-seek position.
+///
+/// Callers read `pending_seek` straight off the seek coordinator: it clears
+/// the target when it lands or times out, so a present one is unlanded. The
+/// agreement check keeps the mirrored chain authoritative once the two
+/// already point at the same place.
+pub(super) fn pick_retry_position(observed: Option<f64>, pending_seek: Option<f64>) -> f64 {
+    if let Some(target) = pending_seek
+        && !observed.is_some_and(|position| (position - target).abs() <= PENDING_SEEK_AGREEMENT)
+    {
+        return target.max(0.0);
+    }
+    observed.unwrap_or(0.0).max(0.0)
 }
 
 /// A window the user is not looking at: hidden, minimised, or behind another
@@ -479,15 +583,13 @@ pub(super) fn report_player_state(
         }
     }
 
-    if let Some(retry_at) = recovery.retry_at
-        && Instant::now() >= retry_at
-    {
-        recovery.retry_at = None;
-        if player.load_generation() != recovery.source_generation {
-            *recovery = PlaybackRecovery::default();
-        } else {
+    match take_due_retry(recovery, player.load_generation(), Instant::now()) {
+        DueRetry::None | DueRetry::Hold => {}
+        DueRetry::Stale => recovery.reset_for_new_source(player.load_generation()),
+        DueRetry::Fire { position_seconds } => {
+            recovery.retry_at = None;
             recovery.retry_in_flight = true;
-            if let Err(error) = player.retry_current_at(recovery.position_seconds) {
+            if let Err(error) = player.retry_current_at(position_seconds) {
                 recovery.retry_in_flight = false;
                 recovery.healthy_playback = Duration::ZERO;
                 recovery.healthy_last_tick = None;
@@ -560,7 +662,16 @@ pub(super) fn report_player_state(
             "Player",
             &format!("mpv stayed idle for {idle_ticks} ticks without an end file"),
         );
-        let position = observation.position.unwrap_or(0.0);
+        // A seek that never landed because of the drop is where the viewer is;
+        // the coordinator only clears its target once it reaches or times out,
+        // so reading it back beats a mirrored pre-seek position.
+        let pending_seek = ctx_handle
+            .playback
+            .seek
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preview_target();
+        let position = pick_retry_position(observation.position, pending_seek);
         if !schedule_automatic_retry(ui, player, recovery, "mpv dropped the media", position) {
             recovery.retry_at = None;
             recovery.retry_in_flight = false;
@@ -620,6 +731,100 @@ pub(super) fn report_player_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arm_retry_backs_off_and_stops_at_the_budget() {
+        let t0 = Instant::now();
+        let mut recovery = PlaybackRecovery::default();
+        assert_eq!(recovery.arm_retry(7, 610.0, true, t0, 3), Some(1));
+        assert_eq!(recovery.retries, 1);
+        assert!(recovery.paused, "the reopen owes the viewer the pause");
+        assert_eq!(recovery.position_seconds, 610.0);
+        assert_eq!(recovery.source_generation, 7);
+        assert_eq!(recovery.arm_retry(7, 620.0, false, t0, 3), Some(2));
+        assert_eq!(recovery.arm_retry(7, 630.0, false, t0, 3), Some(4));
+        assert_eq!(
+            recovery.arm_retry(7, 640.0, false, t0, 3),
+            None,
+            "three retries is the whole budget"
+        );
+        // A different film (new generation) starts a fresh budget and drops the
+        // stale pause capture; the old source's queue never re-arms it.
+        assert_eq!(recovery.arm_retry(8, 0.0, false, t0, 3), Some(1));
+        assert_eq!(recovery.retries, 1);
+        assert!(!recovery.paused);
+    }
+
+    #[test]
+    fn due_retry_drops_stale_and_holds_offline_but_fires_live() {
+        let t0 = Instant::now();
+        let mut recovery = PlaybackRecovery::default();
+        assert_eq!(recovery.arm_retry(9, 640.0, true, t0, 3), Some(1));
+        let due = t0 + Duration::from_secs(1);
+
+        // Not due yet.
+        assert_eq!(
+            take_due_retry(&recovery, 9, due - Duration::from_millis(500)),
+            DueRetry::None
+        );
+        // The viewer switched films: the retry for the old source must be
+        // dropped instead of reopening the new film at the old position.
+        assert_eq!(take_due_retry(&recovery, 10, due), DueRetry::Stale);
+
+        // Still live but the route is gone: hold, do not spend the attempt on
+        // a dead interface.
+        recovery.network_offline = true;
+        assert_eq!(take_due_retry(&recovery, 9, due), DueRetry::Hold);
+        // The hold is bounded: past the cap the retry fires anyway, so the
+        // finite budget still walks to a terminal failure.
+        assert_eq!(
+            take_due_retry(&recovery, 9, due + RETRY_HOLD_LIMIT),
+            DueRetry::Fire {
+                position_seconds: 640.0
+            }
+        );
+        // The link came back: fire at the protected position.
+        recovery.network_offline = false;
+        assert_eq!(
+            take_due_retry(&recovery, 9, due),
+            DueRetry::Fire {
+                position_seconds: 640.0
+            }
+        );
+    }
+
+    #[test]
+    fn source_reset_keeps_the_link_flag() {
+        let mut recovery = PlaybackRecovery {
+            network_offline: true,
+            retries: 2,
+            ..Default::default()
+        };
+        recovery.reset_for_new_source(5);
+        assert!(
+            recovery.network_offline,
+            "switching films while offline must not unlock retries"
+        );
+        assert_eq!(recovery.retries, 0);
+    }
+
+    #[test]
+    fn retry_after_seek_lands_on_the_target_not_the_stale_mirror() {
+        // The stream died mid-seek: mpv released `time-pos` and the UI clock
+        // still answers for the pre-seek position.
+        assert_eq!(pick_retry_position(Some(42.0), Some(600.0)), 600.0);
+        // The target already landed (or agrees with the mirror): keep the
+        // fresher reading instead of snapping back.
+        assert_eq!(pick_retry_position(Some(600.4), Some(600.0)), 600.4);
+        // No unlanded seek: the mirrored chain wins.
+        assert_eq!(pick_retry_position(Some(42.0), None), 42.0);
+        // Nothing at all: restart from zero, like before.
+        assert_eq!(pick_retry_position(None, None), 0.0);
+        // A lost position with an unlanded seek: the target beats zero.
+        assert_eq!(pick_retry_position(None, Some(120.0)), 120.0);
+        // Garbage never goes negative into the reopen.
+        assert_eq!(pick_retry_position(Some(-2.0), None), 0.0);
+    }
 
     #[test]
     fn buffering_after_one_second_never_resets_retry_budget() {
