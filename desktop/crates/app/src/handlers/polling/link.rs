@@ -144,10 +144,21 @@ pub(super) fn route_target(server_url: &str) -> Option<String> {
             .ok()
             .filter(|url| url.host_str().is_some_and(|host| !host.is_empty()))
     };
-    let url = named(server_url).or_else(|| named(&format!("https://{server_url}")))?;
+    // A value that already looks absolute must stand on its own: prefixing it
+    // again would let the parser read the scheme as a host ("https://" turning
+    // into "https:443"). Only bare authorities get the implicit https.
+    let url = named(server_url).or_else(|| {
+        if server_url.contains("://") {
+            None
+        } else {
+            named(&format!("https://{server_url}"))
+        }
+    })?;
     let host = url.host_str()?;
     let port = url.port_or_known_default().unwrap_or(443);
-    Some(if host.contains(':') {
+    // `host_str` already carries the brackets for IPv6 literals; rewrapping
+    // them would produce "[[...]]" no resolver accepts.
+    Some(if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
