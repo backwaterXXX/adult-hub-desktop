@@ -567,6 +567,13 @@ impl CatalogFilterSet {
         if matches_excluded_tag {
             return false;
         }
+        // "Not started yet" is a property of the row itself, not of the channel
+        // it came from: a title without a provider id is checked by it too.
+        // Otherwise a film that was started but not finished would slip through
+        // the rule that is meant to keep it out of the shelf.
+        if self.unstarted_only && (item.is_played || item.playback_position_ticks != 0) {
+            return false;
+        }
         let Some(prov_id) = &item.provider_video_id else {
             return true;
         };
@@ -580,7 +587,7 @@ impl CatalogFilterSet {
         {
             return false;
         }
-        !self.unstarted_only || (!item.is_played && item.playback_position_ticks == 0)
+        true
     }
 }
 
@@ -651,6 +658,60 @@ pub fn aggregate_studio_items(items: Vec<TvItem>) -> Vec<TvItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unstarted_rule_holds_for_rows_without_a_provider_id() {
+        // A title from the ordinary catalog carries no provider id, so the
+        // channel check has nothing to say about it. The "not started yet" rule
+        // is about the row itself and has to be applied all the same: a film
+        // that was started and not finished must not reach a shelf that asks
+        // for unstarted titles.
+        let unstarted = CatalogFilterSet::from_store(&LocalStore::open_in_memory().expect("store"))
+            .with_unstarted_only(true);
+        let mut item = TvItem {
+            id: "row-1".into(),
+            title: "A film".into(),
+            ..Default::default()
+        };
+        assert!(item.provider_video_id.is_none(), "the row has no channel");
+
+        assert!(
+            unstarted.accepts(&item),
+            "a film nobody started belongs in the shelf"
+        );
+
+        item.playback_position_ticks = 12_345;
+        assert!(
+            !unstarted.accepts(&item),
+            "a film that was started belongs nowhere in the shelf"
+        );
+
+        item.playback_position_ticks = 0;
+        item.is_played = true;
+        assert!(
+            !unstarted.accepts(&item),
+            "a finished film belongs nowhere in the shelf"
+        );
+    }
+
+    #[test]
+    fn the_unstarted_rule_still_reaches_a_row_with_a_channel() {
+        let set = CatalogFilterSet::from_store(&LocalStore::open_in_memory().expect("store"))
+            .with_unstarted_only(true);
+        let mut item = TvItem {
+            id: "row-2".into(),
+            title: "A film".into(),
+            provider_video_id: Some("telegram:12345".into()),
+            ..Default::default()
+        };
+        assert!(set.accepts(&item), "an unstarted film is kept");
+
+        item.playback_position_ticks = 1;
+        assert!(
+            !set.accepts(&item),
+            "a film that was started belongs nowhere in the shelf"
+        );
+    }
 
     #[test]
     fn test_aggregate_studio_items() {

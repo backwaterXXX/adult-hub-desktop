@@ -19,6 +19,29 @@ const HOME_RANDOM_MEMORY: usize = 12;
 /// this is a display count and no longer a sampling limit.
 const HOME_RANDOM_PICKS: usize = 4;
 
+/// How many titles the Random Picks draw asks for.
+///
+/// The shelf shows four cards, but the draw has to bring more than that: the
+/// memory of the ids the last refresh showed only works when the cards that
+/// were shown are among the candidates, because those are the ones the shelf
+/// has to push to the back. A draw of exactly four candidates could never skip
+/// a card it had shown before.
+const HOME_RANDOM_DRAW: usize = HOME_RANDOM_PICKS + HOME_RANDOM_MEMORY;
+
+/// The cards the Random Picks shelf shows.
+///
+/// The draw is already uniform, so the memory of the ids the last refresh
+/// showed only decides which end of the draw the shelf cuts: the cards that
+/// were shown come last, and the shelf takes the ones that come first. The
+/// draw has to bring more candidates than the shelf shows, or there is
+/// nothing to push to the back.
+fn home_random_picks(drawn: Vec<TvItem>, previous: &[String]) -> Vec<TvItem> {
+    let mut cards = drawn;
+    cards.sort_by_key(|item| previous.iter().any(|id| id == &item.id));
+    cards.truncate(HOME_RANDOM_PICKS);
+    cards
+}
+
 /// The session, and the refresh inside it, that a result belongs to.
 ///
 /// Both halves matter and they answer different questions. `epoch` rejects work
@@ -278,13 +301,7 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
             };
             let session_state = ctx_home.session.clone();
             let stale = || !guard.still_current(&session_state);
-            draw_random_titles(
-                &client,
-                &filters,
-                Some(&excluded),
-                HOME_RANDOM_PICKS,
-                &stale,
-            )
+            draw_random_titles(&client, &filters, Some(&excluded), HOME_RANDOM_DRAW, &stale)
         });
         let performer_task = scope.spawn(|| {
             client.get_performers(&adult_hub_client::CatalogPerformersQuery {
@@ -498,8 +515,7 @@ fn run_home_refresh_worker(job: HomeRefreshJob) {
         .lock()
         .map(|ids| ids.clone())
         .unwrap_or_default();
-    random_items.sort_by_key(|item| previous_random_ids.iter().any(|id| id == &item.id));
-    random_items.truncate(HOME_RANDOM_PICKS);
+    random_items = home_random_picks(random_items, &previous_random_ids);
     // What the answer proved replaces what the version string implied. A server
     // that ignored the seeding parameters, or rejected the sort value, has no
     // sequence to walk; one that echoed a seed has one whatever it announced.
@@ -1252,5 +1268,46 @@ mod tests {
         ));
         assert!(capabilities::cached_capabilities(&ctx.catalog_capabilities).is_none());
         assert!(cached_cache(&ctx).is_none());
+    }
+
+    #[test]
+    fn the_random_picks_draw_asks_for_more_than_the_shelf_shows() {
+        // The memory of the ids the last refresh showed only works when the
+        // cards that were shown are among the candidates: a draw of exactly the
+        // shelf size could never skip a card it had shown before.
+        assert!(HOME_RANDOM_DRAW > HOME_RANDOM_PICKS);
+        assert_eq!(HOME_RANDOM_DRAW, HOME_RANDOM_PICKS + HOME_RANDOM_MEMORY);
+    }
+
+    #[test]
+    fn the_random_picks_shelf_skips_the_cards_it_showed_last() {
+        let previous = vec!["old-1".to_string(), "old-2".to_string()];
+        // The two cards of the last refresh are among the candidates.
+        let mut drawn = (0..HOME_RANDOM_DRAW)
+            .map(|index| item(&format!("card-{index}")))
+            .collect::<Vec<_>>();
+        drawn[0] = item("old-1");
+        drawn[1] = item("old-2");
+
+        let cards = home_random_picks(drawn, &previous);
+
+        assert_eq!(cards.len(), HOME_RANDOM_PICKS);
+        assert!(
+            cards
+                .iter()
+                .all(|card| card.id != "old-1" && card.id != "old-2"),
+            "the shelf repeated a card it had shown: {:?}",
+            cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn the_random_picks_shelf_keeps_what_the_draw_brought() {
+        // A library smaller than the shelf has nothing to choose from: what the
+        // draw brought is what the shelf shows.
+        let drawn = vec![item("only-1"), item("only-2")];
+        let cards = home_random_picks(drawn, &[]);
+
+        assert_eq!(cards.len(), 2);
     }
 }

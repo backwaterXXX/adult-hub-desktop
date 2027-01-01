@@ -412,6 +412,10 @@ fn start(
                                 || resolver_url.as_deref().unwrap_or("").trim().is_empty())
                         {
                             ui.set_player_state("failed".into());
+                            // The switch is over: the resolver prompt takes over,
+                            // but the shuffle button must not stay blocked until
+                            // the viewer leaves the screen.
+                            ui.set_is_switching_movie(false);
                             ui.set_resolver_prompt_dialog_visible(true);
                             ui.set_toast_message(
                                 "Resolver URL required to stream Telegram videos. Click here to configure.".into(),

@@ -17,6 +17,9 @@ pub(crate) enum LoadMoreGate {
     Failed,
     /// A page request is already in flight.
     InFlight,
+    /// The tab is being rebuilt, so the page this call would read belongs to
+    /// the view that is being replaced.
+    Rebuilding,
     /// The catalog holds no further pages.
     Exhausted,
     /// The next page may be fetched.
@@ -25,17 +28,26 @@ pub(crate) enum LoadMoreGate {
 
 /// Gates the prefetch. Only the banner's Retry bypasses the failure gate and
 /// the exhausted flag, so scroll-driven calls cannot hammer a broken endpoint.
+///
+/// A tab that is being rebuilt gates the prefetch as well: the page state the
+/// call would read still belongs to the previous view, and appending it to the
+/// grid of the new one mixes two views — and, on the Random tab, two shuffle
+/// sequences.
 pub(crate) fn load_more_gate(
     more_error: &str,
     force_retry: bool,
     loading_more: bool,
     has_more: bool,
+    rebuilding: bool,
 ) -> LoadMoreGate {
     if !more_error.is_empty() && !force_retry {
         return LoadMoreGate::Failed;
     }
     if loading_more {
         return LoadMoreGate::InFlight;
+    }
+    if rebuilding {
+        return LoadMoreGate::Rebuilding;
     }
     if !has_more && !force_retry {
         return LoadMoreGate::Exhausted;
@@ -101,6 +113,7 @@ pub(super) fn install_catalog_paging_handlers(ui: &MainWindow, deps: &CatalogBro
                     force_retry,
                     page_state.loading_more,
                     page_state.has_more,
+                    ui.get_is_loading_catalog(),
                 )
             };
             if gate != LoadMoreGate::Proceed {
@@ -312,31 +325,70 @@ mod tests {
     fn load_more_catalog_gate_stops_scrolling_after_a_failure() {
         // A failure banner keeps the scroll-driven prefetch away from the endpoint.
         assert_eq!(
-            load_more_gate("Could not load more items: timeout", false, false, true),
+            load_more_gate(
+                "Could not load more items: timeout",
+                false,
+                false,
+                true,
+                false
+            ),
             LoadMoreGate::Failed
         );
         // Only the banner's Retry gets through, even when the list looked exhausted.
         assert_eq!(
-            load_more_gate("Could not load more items: timeout", true, false, false),
+            load_more_gate(
+                "Could not load more items: timeout",
+                true,
+                false,
+                false,
+                false
+            ),
             LoadMoreGate::Proceed
         );
         // An in-flight page is never requested twice.
         assert_eq!(
-            load_more_gate("", false, true, true),
+            load_more_gate("", false, true, true, false),
             LoadMoreGate::InFlight
         );
         // The final page leaves `has_more` false until a retry forces another try.
         assert_eq!(
-            load_more_gate("", false, false, false),
+            load_more_gate("", false, false, false, false),
             LoadMoreGate::Exhausted
         );
         assert_eq!(
-            load_more_gate("", false, true, false),
+            load_more_gate("", false, true, false, false),
             LoadMoreGate::InFlight
         );
         assert_eq!(
-            load_more_gate("", false, false, true),
+            load_more_gate("", false, false, true, false),
             LoadMoreGate::Proceed
+        );
+    }
+
+    #[test]
+    fn load_more_catalog_gate_stays_out_of_a_tab_that_is_being_rebuilt() {
+        // The page state a scroll would read still belongs to the previous view
+        // while the tab is being rebuilt: appending it would mix two views.
+        assert_eq!(
+            load_more_gate("", false, false, true, true),
+            LoadMoreGate::Rebuilding
+        );
+        // Not even the banner's Retry may read a page of the view that is being
+        // replaced.
+        assert_eq!(
+            load_more_gate(
+                "Could not load more items: timeout",
+                true,
+                false,
+                true,
+                true
+            ),
+            LoadMoreGate::Rebuilding
+        );
+        // An in-flight page still wins over the rebuild.
+        assert_eq!(
+            load_more_gate("", false, true, true, true),
+            LoadMoreGate::InFlight
         );
     }
 
@@ -351,20 +403,20 @@ mod tests {
         let mut error = "Could not load more items: connection reset".to_string();
         paging.has_more = false;
         assert_eq!(
-            load_more_gate(&error, false, paging.loading_more, paging.has_more),
+            load_more_gate(&error, false, paging.loading_more, paging.has_more, false),
             LoadMoreGate::Failed
         );
         // Retry clears the banner, so the gate lets one forced request through.
         error.clear();
         assert_eq!(
-            load_more_gate(&error, true, paging.loading_more, paging.has_more),
+            load_more_gate(&error, true, paging.loading_more, paging.has_more, false),
             LoadMoreGate::Proceed
         );
         // The handler then marks the page in flight before it spawns the worker.
         paging.has_more = true;
         paging.loading_more = true;
         assert_eq!(
-            load_more_gate(&error, false, paging.loading_more, paging.has_more),
+            load_more_gate(&error, false, paging.loading_more, paging.has_more, false),
             LoadMoreGate::InFlight
         );
         assert_eq!(paging.next_start, 50);

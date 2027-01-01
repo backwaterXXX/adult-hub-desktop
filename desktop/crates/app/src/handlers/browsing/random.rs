@@ -258,11 +258,16 @@ fn map_error(err: AdultHubError) -> CatalogError {
 /// resolver from before 0.8.0 answers. An authentication, transport or server
 /// failure is never downgraded to "this server cannot shuffle", because that
 /// would hide a real outage behind a silently ordered list.
+///
+/// Both shapes of a refusal count: `400` is the resolver's own answer, and
+/// `422` is what a FastAPI query validation reports for a parameter the server
+/// declares with a constrained type. The body has to name the parameter, so a
+/// validation failure about another one never reaches the fallback.
 pub(crate) fn sort_rejected(err: &AdultHubError) -> bool {
     matches!(
         err,
         AdultHubError::Api {
-            status: 400,
+            status: 400 | 422,
             message,
             ..
         } if message.to_lowercase().contains("sort")
@@ -565,7 +570,11 @@ pub(super) fn random_catalog_page(
 
     // A slice the server answered with no rows at all is the end of the
     // sequence, not a thin filter: walking further would only ask past it.
-    let mut progress = WalkProgress::new(opened.has_more && !opened.items.is_empty(), page_index);
+    // The walk starts at the slice this page actually read: a sequence that
+    // just started was read from its first slice, whatever page index the
+    // caller asked for.
+    let start_slice = if starts_sequence { 0 } else { page_index };
+    let mut progress = WalkProgress::new(opened.has_more && !opened.items.is_empty(), start_slice);
     progress.keep(filters, local, opened.items);
     let total_count = opened.total_count;
     let walk = SequenceWalk {
@@ -585,7 +594,11 @@ pub(super) fn random_catalog_page(
     let total_count = total_count as usize;
     let WalkProgress { kept, .. } = progress;
     Ok(CatalogPage {
-        items: truncate(kept, CATALOG_PAGE_SIZE),
+        // Every row the walk accepted is delivered. Cutting the page back to
+        // the page size would drop the rows of the slice that crossed the
+        // target, and `next_start` already points past that slice: those rows
+        // would never be shown again.
+        items: kept,
         next_start,
         total_count,
         has_more,
@@ -982,12 +995,25 @@ mod tests {
             code: None,
         };
         assert!(sort_rejected(&rejected));
+        // A query validation reports the same refusal as 422, and the body
+        // names the parameter it rejected.
+        let validated = AdultHubError::Api {
+            status: 422,
+            message: r#"{"detail":[{"type":"literal_error","loc":["query","sort"],"msg":"Input should be 'latest'"}]}"#.into(),
+            code: None,
+        };
+        assert!(sort_rejected(&validated));
         // Another validation failure says nothing about shuffling support, and an
         // authentication or server failure must never hide behind a fallback.
         for err in [
             AdultHubError::Api {
                 status: 400,
                 message: "offset must be greater than or equal to 0".into(),
+                code: None,
+            },
+            AdultHubError::Api {
+                status: 422,
+                message: r#"{"detail":[{"type":"less_than_equal","loc":["query","limit"],"msg":"Input should be less than or equal to 100"}]}"#.into(),
                 code: None,
             },
             AdultHubError::Api {
@@ -1384,10 +1410,14 @@ mod tests {
         let client = catalog.client();
         let page = page_with(&CatalogFilters::default(), Some(&excluded), &client);
 
-        assert_eq!(page.items.len(), CATALOG_PAGE_SIZE);
+        assert!(
+            page.items.len() >= CATALOG_PAGE_SIZE,
+            "the page was cut below a full page: {}",
+            page.items.len()
+        );
         assert_eq!(
             filter_catalog_items_with(&excluded, page.items.clone()).len(),
-            CATALOG_PAGE_SIZE,
+            page.items.len(),
             "the grid would still shorten the page"
         );
         assert_no_repeats(&page.items);
@@ -1396,6 +1426,106 @@ mod tests {
             2,
             "one slice is not enough once its blocked rows are dropped"
         );
+    }
+
+    #[test]
+    fn a_page_that_overfills_keeps_every_row() {
+        // The slice that crosses the page size brings more rows than the page
+        // holds. Those rows belong to a slice the walk already read, and the next
+        // page starts after that slice: cutting them off would lose them for
+        // good, because nothing asks for them again.
+        let catalog = ScriptedCatalog::start(|request| {
+            let fresh = if request.offset == 0 { 44 } else { 40 };
+            (
+                200,
+                slice_json(
+                    request.offset,
+                    5_000,
+                    true,
+                    Some("seq-1"),
+                    CATALOG_PAGE_SIZE as u64,
+                    fresh,
+                ),
+            )
+        });
+        let client = catalog.client();
+        let filters = unwatched_filters();
+        let page = page(&filters, &client);
+
+        assert_eq!(
+            page.items.len(),
+            84,
+            "the rows of the slice that crossed the page size were dropped"
+        );
+        assert!(
+            page.items.iter().any(|item| item.id == "free-50-0"),
+            "the second slice never reached the grid"
+        );
+        assert_no_repeats(&page.items);
+        assert_eq!(
+            catalog.requests().len(),
+            2,
+            "the walk stopped when the page was full"
+        );
+        assert_eq!(
+            page.next_start, 2,
+            "the next page starts after the slices read"
+        );
+
+        // The page after it continues the same sequence and repeats nothing.
+        let second = random_catalog_page(
+            &client,
+            &filters,
+            None,
+            page.next_start,
+            page.random_seed.as_deref(),
+            &FRESH,
+        )
+        .expect("second page");
+        let both = page
+            .items
+            .iter()
+            .chain(second.items.iter())
+            .map(|item| item.id.clone())
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            both.len(),
+            page.items.len() + second.items.len(),
+            "the two pages overlap"
+        );
+    }
+
+    #[test]
+    fn a_new_sequence_does_not_skip_a_slice() {
+        // A page index without a seed starts a new sequence, and a new sequence
+        // is read from its first slice. The walk then has to continue from there:
+        // starting at the page index would leave the slices in between unread,
+        // and the next page would jump over them as well.
+        let catalog = ScriptedCatalog::start(thin_seeded);
+        let client = catalog.client();
+        let page = random_catalog_page(&client, &unwatched_filters(), None, 2, None, &FRESH)
+            .expect("random page");
+        let requests = catalog.requests();
+
+        assert_eq!(
+            requests[0].offset, 0,
+            "a new sequence starts at its first slice"
+        );
+        assert!(
+            requests[0].refresh,
+            "a new sequence asks the server for a new seed"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.offset)
+                .collect::<Vec<_>>(),
+            (0..=RANDOM_FILL_ATTEMPTS as u64)
+                .map(|slice| slice * CATALOG_PAGE_SIZE as u64)
+                .collect::<Vec<_>>(),
+            "the walk skipped the slices between the first one and the page index"
+        );
+        assert_eq!(page.next_start, RANDOM_FILL_ATTEMPTS + 1);
     }
 
     #[test]
