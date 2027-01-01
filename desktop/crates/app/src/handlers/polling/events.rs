@@ -374,7 +374,6 @@ pub(super) fn handle_event(
                 crate::log_debug(
                     "playback: EndFile(stop) is the reopen's own teardown, retry stays armed",
                 );
-                return;
             } else {
                 recovery.retry_at = None;
                 recovery.retry_in_flight = false;
