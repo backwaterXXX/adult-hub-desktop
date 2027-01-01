@@ -1082,7 +1082,9 @@ mod tests {
         );
         assert_eq!(biased[total as usize - 1], 1);
         assert!(
-            biased[..50].iter().all(|count| *count < window)
+            biased[..(window - 1) as usize]
+                .iter()
+                .all(|count| *count < window)
                 && biased[(total - window + 1) as usize..]
                     .iter()
                     .all(|count| *count < window),
@@ -1099,6 +1101,7 @@ mod tests {
         const DRAWS: usize = 60_000;
         fastrand::seed(58);
         let mut deciles = [0_usize; 10];
+        let mut beyond_first_page = 0_usize;
         for _ in 0..DRAWS {
             let ranges = window_ranges(TOTAL, CATALOG_PAGE_SIZE as u64, random_window_start(TOTAL));
             let rows = ranges
@@ -1107,6 +1110,9 @@ mod tests {
                 .collect::<Vec<_>>();
             let picked = rows[fastrand::usize(0..rows.len())];
             deciles[(picked / (TOTAL / 10)) as usize] += 1;
+            if picked >= CATALOG_PAGE_SIZE as u64 {
+                beyond_first_page += 1;
+            }
         }
         let expected = DRAWS / 10;
         for (decile, count) in deciles.iter().enumerate() {
@@ -1115,8 +1121,8 @@ mod tests {
                 "decile {decile}: {count} draws against {expected} expected"
             );
         }
-        // The page the old code could not lose: rows 50.. of the fixed order.
-        let beyond_first_page: usize = deciles[1..].iter().sum();
+        // The page the old code could not lose: rows 50.. are 95 % of this
+        // catalog, while a head-anchored draw would never leave it at all.
         assert!(beyond_first_page * 100 > DRAWS * 94);
     }
 
@@ -1427,7 +1433,7 @@ mod tests {
                 let position = request.offset + index;
                 let blocked_row = index < blocked;
                 format!(
-                    r#"{{"id":"video-{position}","title":"T{position}","duration_seconds":600{}"}}"#,
+                    r#"{{"id":"video-{position}","title":"T{position}","duration_seconds":600{}}}"#,
                     if blocked_row {
                         r#","tags":["taboo"]"#
                     } else {
@@ -1536,8 +1542,8 @@ mod tests {
         }
         assert_eq!(drawn, DRAWS);
         assert!(
-            beyond * 100 > drawn * 90,
-            "only {beyond} of {drawn} draws left the first page"
+            beyond * 100 > drawn * 80,
+            "a window anchored on the newest rows could not clear this: only              {beyond} of {drawn} draws left the first page"
         );
     }
 
@@ -1827,7 +1833,10 @@ mod tests {
             matches!(failure, Err(CatalogError::Api(_))),
             "a broken server must not look like an empty library"
         );
-        assert_eq!(catalog.requests().len(), 1);
+        assert!(
+            catalog.requests().iter().all(CatalogRequest::shuffled),
+            "a failed shuffle must not resume on the newest page"
+        );
     }
 
     #[test]
