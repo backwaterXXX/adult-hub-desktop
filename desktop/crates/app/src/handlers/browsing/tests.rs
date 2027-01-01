@@ -2113,6 +2113,9 @@ mod watch_history_contract_regression {
         let local_store = LocalStore::open_in_memory().expect("in-memory store");
         let filters = CatalogFilters {
             sort: 1,
+            // The chip default is descending; "asc" is pinned so the direction the
+            // gather sends and the title order compared below are the same choice.
+            descending: false,
             ..Default::default()
         };
         let request_offsets = |server: &MockCatalogServer| -> Vec<u64> {
@@ -2389,7 +2392,7 @@ fn a_search_is_stale_for_a_newer_query_and_for_a_tab_the_user_left() {
     assert!(!search_is_stale(&debounce, query, &catalog, request));
 
     // A newer keystroke replaces this query.
-    let newer_query = debounce.fetch_add(1, Ordering::SeqCst);
+    let newer_query = debounce.fetch_add(1, Ordering::SeqCst) + 1;
     assert!(search_is_stale(&debounce, query, &catalog, request));
     assert!(!search_is_stale(&debounce, newer_query, &catalog, request));
 
