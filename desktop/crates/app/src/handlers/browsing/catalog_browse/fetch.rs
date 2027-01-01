@@ -64,6 +64,7 @@ pub(super) struct CategoryPageRequest {
 }
 
 /// One fetched page plus the auth material the UI needs afterwards.
+#[derive(Default)]
 pub(super) struct CategoryPageData {
     pub(super) raw_items: Vec<TvItem>,
     pub(super) display_items: Vec<TvItem>,
@@ -94,6 +95,12 @@ pub(super) fn fetch_category_page(
     request: &CategoryPageRequest,
     stale: &dyn Fn() -> bool,
 ) -> CategoryPageData {
+    // The version probe, the first page and the 401 retry are three requests
+    // for a tab `apply_category_page` is already going to throw away.
+    if stale() {
+        return CategoryPageData::default();
+    }
+
     let cat = request.category.as_str();
     let query = request.query.as_str();
     let performers_photo_only = request.performers_photo_only;
@@ -144,6 +151,8 @@ pub(super) fn fetch_category_page(
                 None,
                 stale,
             );
+            // A superseded worker gets an empty `Ok` from the fetch above, so it
+            // never reaches this branch and spends no token refresh.
             if result
                 .as_ref()
                 .err()
@@ -154,6 +163,9 @@ pub(super) fn fetch_category_page(
                         session = updated;
                         image_auth =
                             Some((session.server_url.clone(), session.access_token.clone()));
+                        // The retry costs nothing once the tab has moved on:
+                        // `get_catalog_page` answers a superseded worker without
+                        // sending a request.
                         result = get_catalog_page_with_empty_page_fetch(
                             &session,
                             local_store,

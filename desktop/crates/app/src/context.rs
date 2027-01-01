@@ -224,6 +224,10 @@ impl Default for PlaybackState {
 pub struct NavigationState {
     pub nav_history: Arc<Mutex<Vec<NavDestination>>>,
     pub is_navigating_back: Arc<AtomicBool>,
+    /// One-shot: the caller that switches to `browse` is about to ask for one
+    /// exact category itself, so the screen's own refresh must not add a
+    /// second request for the tab it is replacing.
+    pub skip_next_browse_refresh: Arc<AtomicBool>,
 }
 
 impl AppContext {

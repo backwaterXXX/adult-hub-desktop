@@ -163,6 +163,21 @@ pub fn restore_nav_destination(
     ctx.nav.is_navigating_back.store(false, Ordering::SeqCst);
 }
 
+/// Whether this screen switch may start the catalog's own refresh. A caller
+/// that fetches one exact category right after switching arms the one-shot
+/// latch, so the tab it is replacing is not requested twice. Any other target
+/// drops the latch instead of silencing a later, unrelated visit to browse.
+pub(super) fn take_browse_refresh_skip(
+    nav: &crate::context::NavigationState,
+    target_screen: &str,
+) -> bool {
+    if target_screen != "browse" {
+        nav.skip_next_browse_refresh.store(false, Ordering::SeqCst);
+        return false;
+    }
+    nav.skip_next_browse_refresh.swap(false, Ordering::SeqCst)
+}
+
 /// Screen switching and history back.
 pub(super) fn install_screen_navigation_handlers(ui: &MainWindow, ctx: &AppContext) {
     let player = ctx.player.clone();
@@ -219,6 +234,8 @@ pub(super) fn install_screen_navigation_handlers(ui: &MainWindow, ctx: &AppConte
             let is_home = target_screen == "home";
             let is_settings = target_screen == "settings";
             let is_browse = target_screen == "browse";
+            let skip_browse_refresh =
+                take_browse_refresh_skip(&ctx_switch.nav, target_screen.as_str());
             if target_screen == "player" {
                 ui.set_player_controls_visible(true);
             }
@@ -236,7 +253,7 @@ pub(super) fn install_screen_navigation_handlers(ui: &MainWindow, ctx: &AppConte
             } else if is_home {
                 ui.invoke_refresh_home();
             } else if is_browse {
-                if !ui.get_is_catalog_search_results() {
+                if !skip_browse_refresh && !ui.get_is_catalog_search_results() {
                     let was_navigating_back = returning_from_player
                         && ctx_switch
                             .nav
