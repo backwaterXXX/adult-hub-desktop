@@ -125,6 +125,20 @@ class TestWorkflowOrder(unittest.TestCase):
     def test_the_channel_check_still_runs_after_publication(self):
         self.assertIn("release", needs_of(job_block(self.text, "verify-release-channel")))
 
+    def test_the_expected_version_is_a_version_not_a_tag(self):
+        # scripts/sign-release.sh writes the bare version into the manifest, so a
+        # gate handed refs/tags/desktop-vX.Y.Z fails every release run instead of
+        # protecting it. The tag prefix has to be stripped before the comparison.
+        for job in ("verify-release-payload", "verify-release-channel"):
+            block = job_block(self.text, job)
+            self.assertIn("ADULT_HUB_EXPECTED_MANIFEST_VERSION", block, job)
+            self.assertNotIn(
+                "ADULT_HUB_EXPECTED_MANIFEST_VERSION: ${{ github.ref_name }}",
+                block,
+                f"{job} gates the version with a tag name",
+            )
+            self.assertIn('ADULT_HUB_EXPECTED_MANIFEST_VERSION="${TAG_NAME#desktop-v}"', block, job)
+
     def test_the_gates_have_their_own_synthetic_test_job(self):
         self.assertIn("release-gate-tests", self.jobs)
         self.assertIn("python3 -m unittest discover -s scripts/tests", job_block(self.text, "release-gate-tests"))
