@@ -327,7 +327,7 @@ impl PlaybackRecovery {
 }
 
 /// The possible verdicts for a retry whose scheduled time has arrived.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum DueRetry {
     /// Nothing queued, or its backoff has not elapsed yet.
     None,

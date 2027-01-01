@@ -11,11 +11,11 @@
 //!
 //! The desktop app has no OS connectivity listener and must not start a new
 //! background loop, so the existing 100 ms poll tick samples the route about
-//! once a second through a connected UDP socket: `connect` on an unbound
-//! socket is a kernel route lookup and sends no packet. `LinkTracker` below
-//! is pure and tested against synthetic probe outcomes (fakes), never a real
-//! socket.
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+//! once a second through an ephemeral UDP socket: binding port 0 and
+//! `connect`ing it is a kernel route lookup that sends no packet.
+//! `LinkTracker` below is pure and tested against synthetic probe outcomes
+//! (fakes), never a real socket.
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Identical samples required before a route transition counts. One differing
@@ -148,7 +148,21 @@ impl RouteProbe {
         let Some(addr) = self.address() else {
             return ProbeOutcome::Offline;
         };
-        match UdpSocket::connect(addr).and_then(|socket| socket.local_addr()) {
+        // Bind an ephemeral socket, then `connect` it: the connect is a pure
+        // kernel route lookup, no packet ever leaves, and the socket's local
+        // address is the source address of the route that was picked.
+        let unspecified = SocketAddr::new(
+            if addr.ip().is_ipv6() {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            },
+            0,
+        );
+        match UdpSocket::bind(unspecified)
+            .and_then(|socket| socket.connect(addr))
+            .and_then(|socket| socket.local_addr())
+        {
             Ok(local) => ProbeOutcome::Online {
                 via: local.ip().to_string(),
             },
@@ -186,7 +200,7 @@ mod tests {
 
     #[test]
     fn flapping_within_the_confirm_window_emits_nothing() {
-        let t0 = Instant::from_secs(1000);
+        let t0 = Instant::now();
         let mut tracker = LinkTracker::default();
         assert_eq!(tracker.observe(online("a"), t0), LinkSignal::None);
         // One differing sample is a handover still settling.
@@ -208,7 +222,7 @@ mod tests {
 
     #[test]
     fn route_loss_emits_lost_once() {
-        let t0 = Instant::from_secs(1000);
+        let t0 = Instant::now();
         let mut tracker = tracker_at(t0);
         assert_eq!(
             tracker.observe(ProbeOutcome::Offline, t0 + Duration::from_secs(2)),
@@ -228,7 +242,7 @@ mod tests {
 
     #[test]
     fn handover_emits_returned_with_a_new_epoch() {
-        let t0 = Instant::from_secs(1000);
+        let t0 = Instant::now();
         let mut tracker = tracker_at(t0);
         assert_eq!(
             tracker.observe(online("10.0.0.7"), t0 + Duration::from_secs(2)),
@@ -254,7 +268,7 @@ mod tests {
 
     #[test]
     fn offline_to_online_emits_returned_once() {
-        let t0 = Instant::from_secs(1000);
+        let t0 = Instant::now();
         let mut tracker = tracker_at(t0);
         assert_eq!(
             tracker.observe(ProbeOutcome::Offline, t0 + Duration::from_secs(2)),
@@ -277,7 +291,7 @@ mod tests {
 
     #[test]
     fn a_second_transition_inside_the_cooldown_is_tracked_but_not_emitted() {
-        let t0 = Instant::from_secs(1000);
+        let t0 = Instant::now();
         let mut tracker = tracker_at(t0);
         assert_eq!(
             tracker.observe(online("b"), t0 + Duration::from_secs(2)),
