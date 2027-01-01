@@ -286,93 +286,95 @@ fn make_poll_tick(
                         recovery.route_return_watch = None;
                     }
                     let now = Instant::now();
-                    let signal = link_tracker.observe(probe.sample(now), now);
-                    if let Some(offline) = link_tracker.is_offline() {
-                        // Mirror the link state on every sample, cooldown or
-                        // not: a `Returned` suppressed by the signal cooldown
-                        // still has to release the retry hold that `Lost`
-                        // applied. Signals are rate limited, state is not.
-                        recovery.network_offline = offline;
-                    }
-                    match signal {
-                        link::LinkSignal::Lost => crate::log_debug(
-                            "playback: route to the server is gone, holding retries",
-                        ),
-                        link::LinkSignal::Returned => {
-                            crate::log_debug(&format!(
-                                "playback: network changed to a new route (epoch {}), kept the bound session",
-                                link_tracker.epoch()
-                            ));
-                            // A handover either unstalls the stream on its own
-                            // or black-holes it without ever emitting an mpv
-                            // error. One property read at the instant of the
-                            // signal caught neither reliably, so watch for a
-                            // while and arm the rescue only on a stall that
-                            // persists. (A queued retry needs no arming:
-                            // clearing the offline hold above fires it on this
-                            // tick through `take_due_retry`.)
-                            recovery.route_return_watch = Some((now, 0));
+                    if let Some(outcome) = probe.sample(now) {
+                        let signal = link_tracker.observe(outcome, now);
+                        if let Some(offline) = link_tracker.is_offline() {
+                            // Mirror the link state on every sample, cooldown or
+                            // not: a `Returned` suppressed by the signal cooldown
+                            // still has to release the retry hold that `Lost`
+                            // applied. Signals are rate limited, state is not.
+                            recovery.network_offline = offline;
                         }
-                        link::LinkSignal::None => {}
-                    }
-                    if let Some((armed_at, stalls)) = recovery.route_return_watch.take() {
-                        // `cache-pause` stalls show up as `paused-for-cache`
-                        // while the viewer's own pause stays in `pause`; only
-                        // the cache stall is the network's doing. A viewer who
-                        // paused deliberately is left alone.
-                        let stalled =
-                            player.get_string("paused-for-cache").as_deref() == Some("yes");
-                        let streak = if stalled { stalls.saturating_add(1) } else { 0 };
-                        match return_watch_verdict(armed_at.elapsed(), stalled, streak) {
-                            ReturnWatch::Waiting => {
-                                recovery.route_return_watch = Some((armed_at, streak));
-                            }
-                            ReturnWatch::Expired => crate::log_debug(
-                                "playback: the stream survived the route change, no rescue armed",
+                        match signal {
+                            link::LinkSignal::Lost => crate::log_debug(
+                                "playback: route to the server is gone, holding retries",
                             ),
-                            ReturnWatch::Arm => {
-                                if recovery.retry_at.is_none()
-                                    && !recovery.retry_in_flight
-                                    && ui.get_player_media_loaded()
-                                    && !ui.get_is_switching_movie()
-                                    && !player.is_paused()
-                                {
-                                    // The retry reopens the position the viewer
-                                    // is owed: an unlanded seek beats the stale
-                                    // mirror.
-                                    let pending_seek = ctx_handle
-                                        .playback
-                                        .seek
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .preview_target();
-                                    let position = pick_retry_position(
-                                        observed_position(player, &ui, &recovery),
-                                        pending_seek,
-                                    );
-                                    if !schedule_automatic_retry(
-                                        &ui,
-                                        player,
-                                        &mut recovery,
-                                        "network changed",
-                                        position,
-                                    ) {
-                                        // Budget exhausted with the stream still
-                                        // stalled: surface the failure instead
-                                        // of spinning on the buffering panel.
-                                        recovery.retry_at = None;
-                                        recovery.retry_in_flight = false;
-                                        ui.set_player_state("failed".into());
-                                        crate::diagnostics::GLOBAL_LOG.e(
+                            link::LinkSignal::Returned => {
+                                crate::log_debug(&format!(
+                                    "playback: network changed to a new route (epoch {}), kept the bound session",
+                                    link_tracker.epoch()
+                                ));
+                                // A handover either unstalls the stream on its own
+                                // or black-holes it without ever emitting an mpv
+                                // error. One property read at the instant of the
+                                // signal caught neither reliably, so watch for a
+                                // while and arm the rescue only on a stall that
+                                // persists. (A queued retry needs no arming:
+                                // clearing the offline hold above fires it on this
+                                // tick through `take_due_retry`.)
+                                recovery.route_return_watch = Some((now, 0));
+                            }
+                            link::LinkSignal::None => {}
+                        }
+                        if let Some((armed_at, stalls)) = recovery.route_return_watch.take() {
+                            // `cache-pause` stalls show up as `paused-for-cache`
+                            // while the viewer's own pause stays in `pause`; only
+                            // the cache stall is the network's doing. A viewer who
+                            // paused deliberately is left alone.
+                            let stalled =
+                                player.get_string("paused-for-cache").as_deref() == Some("yes");
+                            let streak = if stalled { stalls.saturating_add(1) } else { 0 };
+                            match return_watch_verdict(armed_at.elapsed(), stalled, streak) {
+                                ReturnWatch::Waiting => {
+                                    recovery.route_return_watch = Some((armed_at, streak));
+                                }
+                                ReturnWatch::Expired => crate::log_debug(
+                                    "playback: the stream survived the route change, no rescue armed",
+                                ),
+                                ReturnWatch::Arm => {
+                                    if recovery.retry_at.is_none()
+                                        && !recovery.retry_in_flight
+                                        && ui.get_player_media_loaded()
+                                        && !ui.get_is_switching_movie()
+                                        && !player.is_paused()
+                                    {
+                                        // The retry reopens the position the viewer
+                                        // is owed: an unlanded seek beats the stale
+                                        // mirror.
+                                        let pending_seek = ctx_handle
+                                            .playback
+                                            .seek
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .preview_target();
+                                        let position = pick_retry_position(
+                                            observed_position(player, &ui, &recovery),
+                                            pending_seek,
+                                        );
+                                        if !schedule_automatic_retry(
+                                            &ui,
+                                            player,
+                                            &mut recovery,
+                                            "network changed",
+                                            position,
+                                        ) {
+                                            // Budget exhausted with the stream still
+                                            // stalled: surface the failure instead
+                                            // of spinning on the buffering panel.
+                                            recovery.retry_at = None;
+                                            recovery.retry_in_flight = false;
+                                            ui.set_player_state("failed".into());
+                                            crate::diagnostics::GLOBAL_LOG.e(
                                             "Player",
                                             "Link returned but the stream stayed stalled; retry budget exhausted",
                                         );
-                                        crate::playback::show_playback_error(
-                                            &ui,
-                                            "Playback stopped after the network change",
-                                            "The stream never resumed on the new route. \
+                                            crate::playback::show_playback_error(
+                                                &ui,
+                                                "Playback stopped after the network change",
+                                                "The stream never resumed on the new route. \
                                              Retry to resume from the last position.",
-                                        );
+                                            );
+                                        }
                                     }
                                 }
                             }

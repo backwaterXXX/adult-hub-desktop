@@ -158,10 +158,11 @@ pub(super) fn route_target(server_url: &str) -> Option<String> {
 /// a connected UDP socket pins its outbound path and would never observe the
 /// handover. Name resolution never runs on the caller's thread — the poll tick
 /// drives the UI — so a lookup happens on a short-lived background thread and
-/// the probe works off the cached answers until they fail or expire. Any
-/// sample without a live route (including while the first lookup is still
-/// running) reports offline; the tracker's confirm window absorbs the
-/// transient so a slow resolver alone never signals a link loss.
+/// the probe works off the cached answers until they fail or expire. While the
+/// very first lookup is still running there is nothing to measure and the
+/// sample is `None`: pretending otherwise would prime the tracker on a fake
+/// offline baseline and signal a phantom `Returned` at every startup. Once
+/// addresses are known, any sample without a live route reports offline.
 pub(super) struct RouteProbe {
     target: String,
     /// Cached answers for `target`, in resolver order (IPv6-first on
@@ -194,10 +195,14 @@ impl RouteProbe {
         &self.target
     }
 
-    pub(super) fn sample(&mut self, now: Instant) -> ProbeOutcome {
+    pub(super) fn sample(&mut self, now: Instant) -> Option<ProbeOutcome> {
         self.accept_lookup(now);
+        if self.addresses.is_empty() && self.resolution.is_some() {
+            // First lookup (e.g. right after login) is still on its way.
+            return None;
+        }
         if let Some(via) = probe_routes(&self.addresses, &mut self.rotate, &mut route_via) {
-            return ProbeOutcome::Online { via };
+            return Some(ProbeOutcome::Online { via });
         }
         // Every cached address is unroutable: the answer may predate a
         // handover, so refresh (paced) instead of trusting a stale IP forever.
@@ -208,7 +213,7 @@ impl RouteProbe {
                 self.retry_after = Some(now + DNS_RETRY_AFTER);
             }
         }
-        ProbeOutcome::Offline
+        Some(ProbeOutcome::Offline)
     }
 
     fn accept_lookup(&mut self, now: Instant) {
@@ -569,6 +574,44 @@ mod tests {
         // An empty cache (first lookup still in flight) must not divide by zero.
         let mut rotate = 0;
         assert_eq!(probe_routes(&[], &mut rotate, &mut connect), None);
+    }
+
+    #[test]
+    fn a_pending_first_lookup_is_no_sample_at_all() {
+        let now = Instant::now();
+        let mut probe = RouteProbe::new("adult.example:443");
+        let (sender, receiver) = mpsc::channel();
+        probe.resolution = Some(receiver);
+        // A resolver that has not answered must not block the tick, and must
+        // not be dressed up as a dead link either.
+        assert_eq!(probe.sample(now), None);
+        assert_eq!(probe.addresses.len(), 0);
+        drop(sender);
+    }
+
+    #[test]
+    fn a_finished_lookup_fills_the_cache_and_clears_the_inflight_flag() {
+        let now = Instant::now();
+        let mut probe = RouteProbe::new("adult.example:443");
+        let (sender, receiver) = mpsc::channel();
+        probe.resolution = Some(receiver);
+        sender.send(addrs(&["203.0.113.7:443"])).unwrap();
+        probe.accept_lookup(now);
+        assert_eq!(probe.addresses.len(), 1);
+        assert!(probe.resolution.is_none());
+        assert_eq!(probe.resolved_at, Some(now));
+        assert_eq!(probe.retry_after, None);
+        // An empty answer is a failed lookup: backoff, cache untouched.
+        let (sender, receiver) = mpsc::channel();
+        probe.resolution = Some(receiver);
+        sender.send(Vec::new()).unwrap();
+        probe.accept_lookup(now + Duration::from_secs(1));
+        assert!(probe.resolution.is_none());
+        assert_eq!(probe.addresses.len(), 1);
+        assert_eq!(
+            probe.retry_after,
+            Some(now + Duration::from_secs(1) + DNS_RETRY_AFTER)
+        );
     }
 
     #[test]
