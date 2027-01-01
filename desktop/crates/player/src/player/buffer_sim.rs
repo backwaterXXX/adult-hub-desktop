@@ -513,3 +513,43 @@ fn adopting_the_recommended_profile_costs_continuity() {
     assert!(adopted.stall_ms > before.stall_ms + 1000.0);
     assert!(adopted.played_secs < before.played_secs);
 }
+
+#[test]
+fn seek_to_middle_on_constrained_link_stalls_immediately_without_initial_wait() {
+    // Synthetic deterministic scenario: seek to 600 s while the link delivers
+    // half the stream bitrate (no real media, no network, no player). Because
+    // `apply_jump` clears `waiting` with an empty buffer (mirroring
+    // `cache-pause-initial=no`), playback resumes on a sub-second sliver and
+    // drops straight back into buffering, and the refetch pays the resume
+    // threshold of whichever policy is installed.
+    const MEMORY_PRESSURE: &str = r#"{
+        "recommended_profile": "low_memory",
+        "max_buffer_ms": 1500,
+        "rebuffer_ms": 500,
+        "reason": "memory_pressure"
+    }"#;
+    let scenario = Scenario {
+        label: "seek to middle then 1s play / buffer",
+        bitrate_bps: 6_000_000.0,
+        // 3 Mbit/s against a 6 Mbit/s stream: the buffer can never catch up.
+        link: vec![(30.0, 3_000_000.0)],
+        actions: vec![(5.0, Action::Jump(600.0))],
+        watch_secs: 30.0,
+    };
+    let standard = run(standard_ignoring_advice(), &scenario);
+    let narrowed = run(
+        advice_applied(&advice(MEMORY_PRESSURE), scenario.bitrate_bps),
+        &scenario,
+    );
+
+    assert!(standard.played_secs >= 600.0);
+    assert!(narrowed.played_secs >= 600.0);
+    assert!(standard.stall_ms > 0.0);
+    assert!(narrowed.stall_ms > 0.0);
+    // The jump refetches, so the buffer it had collected is thrown away.
+    assert!(standard.wasted_bytes > 0.0);
+    // `Standard` waits for its 1.5 s `cache-pause-wait`; the advice may only
+    // shorten it, to `rebuffer_ms` clamped onto `MIN_PAUSE_WAIT_SECS`.
+    assert_eq!(standard.resume_avg_ms, 1500.0);
+    assert_eq!(narrowed.resume_avg_ms, 500.0);
+}

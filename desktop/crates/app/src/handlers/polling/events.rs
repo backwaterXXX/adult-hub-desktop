@@ -49,13 +49,7 @@ pub(super) fn handle_event(
     let pending_resume = &ctx.playback.pending_resume_position;
     match event {
         PlayerEvent::FileLoaded { width, height } => {
-            if recovery.retry_in_flight {
-                recovery.retry_in_flight = false;
-            } else {
-                recovery.retries = 0;
-                recovery.retry_at = None;
-            }
-            recovery.loaded_at = Some(Instant::now());
+            recovery.on_file_loaded(player.load_generation());
             ui.set_player_media_loaded(true);
             if ui.get_software_ui_renderer() && ui.get_is_switching_movie() {
                 ui.set_is_switching_movie(false);
@@ -181,10 +175,9 @@ pub(super) fn handle_event(
                             .filter(|position| position.is_finite() && *position > 0.0)
                             .unwrap_or(ui.get_position() as f64)
                             .max(0.0);
-                        recovery.retries = 0;
+                        recovery.reset_for_new_source(player.load_generation());
                         recovery.retry_in_flight = true;
-                        recovery.loaded_at = None;
-                        recovery.retry_at = None;
+                        recovery.position_seconds = position;
                         if let Err(retry_error) = player.retry_current_at(position) {
                             recovery.retry_in_flight = false;
                             show_error(
@@ -197,7 +190,7 @@ pub(super) fn handle_event(
                 }
 
                 if player.stream_credentials_changed() || is_transient_network_error(&error) {
-                    let position = observed_position(player, ui).unwrap_or(0.0);
+                    let position = observed_position(player, ui, recovery).unwrap_or(0.0);
                     if schedule_automatic_retry(
                         ui,
                         player,
@@ -234,10 +227,16 @@ pub(super) fn handle_event(
                     );
                     return;
                 }
+                if recovery.should_ignore_duplicate_eof(player.load_generation()) {
+                    crate::log_debug(
+                        "playback: duplicate EOF while automatic retry is queued, ignored",
+                    );
+                    return;
+                }
                 let observation = PlaybackObservation {
                     idle_active: false,
                     eof_reached: true,
-                    position: observed_position(player, ui),
+                    position: observed_position(player, ui, recovery),
                     duration: observed_duration(player, ui),
                     seek_in_flight: seek_is_in_flight(player.last_seek_time(), Instant::now()),
                     idle_ticks: 0,
@@ -247,7 +246,7 @@ pub(super) fn handle_event(
                     PlaybackVerdict::Ended => {
                         *recovery = PlaybackRecovery::default();
                         crate::diagnostics::GLOBAL_LOG.i("Player", "Playback completed EOF");
-                        let pos_ms = (player.position().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
+                        let pos_ms = (observation.position.unwrap_or(0.0) * 1000.0).max(0.0) as u64;
                         let dur_ms = (player.duration().unwrap_or(0.0) * 1000.0).max(0.0) as u64;
                         let action = end_of_movie_action(
                             ctx.playback.autoplay_active.load(Ordering::SeqCst),
