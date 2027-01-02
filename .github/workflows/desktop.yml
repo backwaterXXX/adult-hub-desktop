@@ -234,7 +234,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download all package artifacts
-        uses: actions/download-artifact@9000827ccba6bd643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: bin-artifacts
 
@@ -339,7 +339,7 @@ jobs:
           workspaces: "desktop -> desktop/target"
 
       - name: Download the staged payload
-        uses: actions/download-artifact@9000827ccba6bd643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-staging
           path: bin
@@ -407,7 +407,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download the verified payload
-        uses: actions/download-artifact@9000827ccba6bd643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-staging
           path: bin
