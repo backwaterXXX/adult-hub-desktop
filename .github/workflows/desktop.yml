@@ -197,27 +197,51 @@ jobs:
             bin/adult-hub-desktop.exe
             bin/libmpv-2.dll
 
-  release:
-    name: Publish Release & Manifest
+  release-gate-tests:
+    name: Release Gate Tests (synthetic)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # The gates that decide whether a release may go live are pure stdlib, so
+      # their failure scenarios run here instead of against a published release.
+      - name: Run the synthetic release-gate scenarios
+        run: python3 -m unittest discover -s scripts/tests -v
+
+  prepare-release:
+    name: Generate & Sign Manifest
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     if: startsWith(github.ref, 'refs/tags/desktop-v')
     needs: [build-linux, build-windows, dependency-audit]
-    permissions:
-      contents: write
+    outputs:
+      manifest_sha256: ${{ steps.stage.outputs.manifest_sha256 }}
+      signature_sha256: ${{ steps.stage.outputs.signature_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download all package artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        uses: actions/download-artifact@9000827ccba6bd643e8b6fd33ac0654aef8333 # v8
         with:
           path: bin-artifacts
 
       - name: Consolidate packages into bin/
         run: |
+          set -euo pipefail
           mkdir -p bin
-          find bin-artifacts -type f -exec cp {} bin/ \;
+          # A silent overwrite here would sign a manifest for bytes that never
+          # reach the release, so colliding names have to be an error.
+          while IFS= read -r -d '' source; do
+            name="$(basename "$source")"
+            if [[ -e "bin/${name}" ]] && ! cmp -s "$source" "bin/${name}"; then
+              echo "::error::two artifacts share the name ${name}"
+              exit 1
+            fi
+            cp "$source" "bin/${name}"
+          done < <(find bin-artifacts -type f -print0)
           ls -la bin/
 
       - name: Validate Release Version
@@ -233,6 +257,7 @@ jobs:
       - name: Generate & Sign Manifest
         env:
           RELEASE_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          ALLOW_PARTIAL_MANIFEST: "0"
         run: |
           TAG_NAME="${GITHUB_REF#refs/tags/desktop-v}"
           if [[ -z "${RELEASE_KEY}" ]]; then
@@ -248,27 +273,32 @@ jobs:
         if: always()
         run: rm -f dev/release-signing-key.pem
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
-        with:
-          files: |
-            bin/adult-hub-desktop_*.deb
-            bin/Adult_Hub_Desktop-*.AppImage
-            bin/adult-hub-desktop
-            bin/adult-hub-desktop.exe
-            bin/libmpv-2.dll
-            bin/adult-hub-update-manifest.json
-            bin/adult-hub-update-manifest.json.sig
-          draft: false
-          prerelease: false
-          generate_release_notes: true
+      - name: Stage the payload for verification
+        id: stage
+        run: |
+          set -euo pipefail
+          echo "manifest_sha256=$(sha256sum bin/adult-hub-update-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "signature_sha256=$(sha256sum bin/adult-hub-update-manifest.json.sig | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-  verify-release-channel:
-    name: Verify Update Channel
+      # Only the staged bytes can be published later: a second copy of bin/ built
+      # from other artifacts would let unverified files reach the channel.
+      - name: Upload Staged Release Payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-staging
+          path: bin/*
+          root_dir: bin
+          retention-days: 1
+
+  verify-release-payload:
+    name: Verify Release Payload Before Publication
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     if: startsWith(github.ref, 'refs/tags/desktop-v')
-    needs: [release]
+    needs: [prepare-release]
+    outputs:
+      manifest_sha256: ${{ steps.record.outputs.manifest_sha256 }}
+      signature_sha256: ${{ steps.record.outputs.signature_sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -294,6 +324,171 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "desktop -> desktop/target"
+
+      - name: Download the staged payload
+        uses: actions/download-artifact@9000827ccba6bd643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-staging
+          path: bin
+
+      - name: Refuse an unaccounted or incomplete manifest
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_gate.py payload \
+            --bin-dir bin \
+            --version "${VERSION#desktop-v}" \
+            --repository "$GITHUB_REPOSITORY" \
+            --require windows/exe \
+            --require windows/runtime-dll \
+            --require linux/deb \
+            --require linux/appimage \
+            --allow-unlisted adult-hub-desktop
+
+      - name: Refuse a manifest the signer did not produce
+        run: |
+          set -euo pipefail
+          expected_manifest="${{ needs.prepare-release.outputs.manifest_sha256 }}"
+          expected_signature="${{ needs.prepare-release.outputs.signature_sha256 }}"
+          actual_manifest=$(sha256sum bin/adult-hub-update-manifest.json | cut -d' ' -f1)
+          actual_signature=$(sha256sum bin/adult-hub-update-manifest.json.sig | cut -d' ' -f1)
+          if [[ "${actual_manifest}" != "${expected_manifest}" || "${actual_signature}" != "${expected_signature}" ]]; then
+            echo "::error::the staged payload is not what scripts/sign-release.sh signed"
+            exit 1
+          fi
+
+      - name: Verify the staged manifest against the embedded key
+        env:
+          ADULT_HUB_REQUIRE_REAL_MANIFEST: "1"
+          TAG_NAME: ${{ github.ref_name }}
+          ADULT_HUB_EXPECTED_RELEASE_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # The manifest carries the bare version, the ref carries the tag prefix;
+          # feeding the tag here would gate every release run on a false mismatch.
+          export ADULT_HUB_EXPECTED_MANIFEST_VERSION="${TAG_NAME#desktop-v}"
+          cargo test --locked --manifest-path desktop/Cargo.toml \
+            --package adult-hub-desktop --bin adult-hub-desktop \
+            test_verify_real_generated_manifest_against_embedded_key -- --nocapture
+
+      - name: Record the verified payload
+        id: record
+        run: |
+          set -euo pipefail
+          echo "manifest_sha256=$(sha256sum bin/adult-hub-update-manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "signature_sha256=$(sha256sum bin/adult-hub-update-manifest.json.sig | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Publish Verified Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    needs: [prepare-release, verify-release-payload]
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.create_draft.outputs.id }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download the verified payload
+        uses: actions/download-artifact@9000827ccba6bd643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-staging
+          path: bin
+
+      # Publishing must ship the exact bytes that were verified, not a rebuild.
+      - name: Refuse to publish unverified bytes
+        env:
+          VERIFIED_MANIFEST: ${{ needs.verify-release-payload.outputs.manifest_sha256 }}
+          VERIFIED_SIGNATURE: ${{ needs.verify-release-payload.outputs.signature_sha256 }}
+        run: |
+          set -euo pipefail
+          actual_manifest=$(sha256sum bin/adult-hub-update-manifest.json | cut -d' ' -f1)
+          actual_signature=$(sha256sum bin/adult-hub-update-manifest.json.sig | cut -d' ' -f1)
+          if [[ "${actual_manifest}" != "${VERIFIED_MANIFEST}" ]]; then
+            echo "::error::manifest changed after verification: ${actual_manifest} != ${VERIFIED_MANIFEST}"
+            exit 1
+          fi
+          if [[ "${actual_signature}" != "${VERIFIED_SIGNATURE}" ]]; then
+            echo "::error::signature changed after verification: ${actual_signature} != ${VERIFIED_SIGNATURE}"
+            exit 1
+          fi
+
+      # A published release is served by /releases/latest/download at once, so it
+      # is created as a draft and only the next two steps may make it public.
+      - name: Create draft GitHub Release
+        id: create_draft
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        with:
+          files: |
+            bin/adult-hub-desktop_*.deb
+            bin/Adult_Hub_Desktop-*.AppImage
+            bin/adult-hub-desktop
+            bin/adult-hub-desktop.exe
+            bin/libmpv-2.dll
+            bin/adult-hub-update-manifest.json
+            bin/adult-hub-update-manifest.json.sig
+          draft: true
+          prerelease: false
+          generate_release_notes: true
+
+      - name: Gate the draft before anything is public
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.create_draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${RELEASE_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::error::the release action returned no usable release id: ${RELEASE_ID}"
+            exit 1
+          fi
+          gh api "/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > "${RUNNER_TEMP}/draft-release.json"
+          python3 scripts/release_gate.py draft-assets \
+            --release-json "${RUNNER_TEMP}/draft-release.json" \
+            --manifest bin/adult-hub-update-manifest.json \
+            --version "${GITHUB_REF_NAME#desktop-v}" \
+            --repository "$GITHUB_REPOSITORY" \
+            --expected-id "${RELEASE_ID}" \
+            --require-asset adult-hub-desktop
+
+      - name: Publish the verified release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.create_draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          printf '{"draft":false}\n' | gh api --method PATCH \
+            "/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --input -
+
+      - name: Confirm the published release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.create_draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          path="/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}"
+          draft="$(gh api --jq .draft "${path}")"
+          prerelease="$(gh api --jq .prerelease "${path}")"
+          tag="$(gh api --jq .tag_name "${path}")"
+          assets="$(gh api --jq '.assets | length' "${path}")"
+          if [[ "${draft}" != "false" || "${prerelease}" != "false" ]]; then
+            echo "::error::release ${RELEASE_ID} is not a public stable release (draft=${draft}, prerelease=${prerelease})"
+            exit 1
+          fi
+          echo "published ${tag} with ${assets} assets"
+
+  verify-release-channel:
+    name: Verify Update Channel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    needs: [release]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # The release job can succeed while the channel stays broken: a bad
       # signature, a manifest that is never served, or an asset URL that 404s.
@@ -323,7 +518,11 @@ jobs:
       - name: Verify the manifest against the embedded key
         env:
           ADULT_HUB_REQUIRE_REAL_MANIFEST: "1"
+          TAG_NAME: ${{ github.ref_name }}
+          ADULT_HUB_EXPECTED_RELEASE_REPOSITORY: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          export ADULT_HUB_EXPECTED_MANIFEST_VERSION="${TAG_NAME#desktop-v}"
           cargo test --locked --manifest-path desktop/Cargo.toml \
             --package adult-hub-desktop --bin adult-hub-desktop \
             test_verify_real_generated_manifest_against_embedded_key -- --nocapture

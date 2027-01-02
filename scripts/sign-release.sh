@@ -54,7 +54,12 @@ if not valid_repository(repository):
         candidate = remote.split("github.com", 1)[1].lstrip(":/").removesuffix(".git").rstrip("/")
         repository = candidate if valid_repository(candidate) else ""
 if not valid_repository(repository):
-    repository = "adult-hub/adult-hub-desktop"
+    # A guessed repository would sign a manifest whose artifact URLs point at
+    # some other repository: valid for the embedded key, dead for every client.
+    raise SystemExit(
+        "Cannot determine the GitHub repository (set GITHUB_REPOSITORY=owner/name "
+        "or point origin at github.com); refusing to write a manifest with guessed URLs."
+    )
 
 bin_dir = os.environ["RELEASE_BIN_DIR"]
 version = os.environ["RELEASE_VERSION"]

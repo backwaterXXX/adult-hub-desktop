@@ -168,6 +168,50 @@ pub fn parse_and_verify_manifest(
     Ok(manifest)
 }
 
+/// Bind an authenticated manifest to the release being published.
+///
+/// The host allowlist proves a URL is on GitHub, not that it is the repository
+/// being tagged, and it says nothing about the version: a manifest for another
+/// repository, or left over from an earlier tag, verifies with the embedded key
+/// and still serves the wrong bytes. Release CI passes both expectations.
+#[allow(dead_code)] // the client's channel is fixed at build time, so it never gates
+pub fn gate_release_manifest(
+    manifest: &UpdateManifest,
+    expected_version: Option<&str>,
+    expected_repository: Option<&str>,
+) -> Result<(), UpdateError> {
+    if let Some(expected) = expected_version {
+        if manifest.version != expected {
+            return Err(UpdateError::VersionMismatch {
+                expected: expected.to_string(),
+                actual: manifest.version.clone(),
+            });
+        }
+    }
+
+    if let Some(repository) = expected_repository {
+        let prefix = format!("https://github.com/{repository}/releases/");
+        let urls = manifest
+            .packages
+            .iter()
+            .flat_map(|package| {
+                std::iter::once(package.url.as_str())
+                    .chain(package.runtime_dll.as_deref().map(|dll| dll.url.as_str()))
+            })
+            .chain(std::iter::once(manifest.release_notes_url.as_str()));
+        for url in urls {
+            if !url.starts_with(&prefix) {
+                return Err(UpdateError::ForeignRelease {
+                    url: url.to_string(),
+                    repository: repository.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub(super) fn hex_string(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -353,6 +397,129 @@ mod tests {
         ]
     }
 
+    /// Publication expectations exported by the release workflow's gate, unset
+    /// for an ordinary client run.
+    fn publication_expectations() -> (Option<String>, Option<String>) {
+        let expectation = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        };
+        (
+            expectation("ADULT_HUB_EXPECTED_MANIFEST_VERSION"),
+            expectation("ADULT_HUB_EXPECTED_RELEASE_REPOSITORY"),
+        )
+    }
+
+    fn test_key_pair() -> Ed25519KeyPair {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+    }
+
+    /// Push a synthetic manifest through the client's own verification, i.e. the
+    /// state a release that passed the signature gate is in.
+    fn authenticated(json: &str, key_pair: &Ed25519KeyPair) -> UpdateManifest {
+        let signature = key_pair.sign(json.as_bytes());
+        parse_and_verify_manifest(
+            json.as_bytes(),
+            signature.as_ref(),
+            key_pair.public_key().as_ref(),
+            DEFAULT_ALLOWED_HOSTS,
+        )
+        .expect("synthetic manifest must authenticate with its own key")
+    }
+
+    const RELEASED: &str = r#"{
+        "schema_version": 1,
+        "version": "0.2.112",
+        "release_notes_url": "https://github.com/backwaterXXX/adult-hub-desktop/releases/tag/desktop-v0.2.112",
+        "packages": [
+            {
+                "platform": "windows",
+                "arch": "x86_64",
+                "package_type": "exe",
+                "url": "https://github.com/backwaterXXX/adult-hub-desktop/releases/download/desktop-v0.2.112/adult-hub-desktop.exe",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "size_bytes": 62000000,
+                "runtime_dll": {
+                    "platform": "windows",
+                    "arch": "x86_64",
+                    "package_type": "runtime-dll",
+                    "url": "https://github.com/backwaterXXX/adult-hub-desktop/releases/download/desktop-v0.2.112/libmpv-2.dll",
+                    "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                    "size_bytes": 120000000
+                }
+            }
+        ]
+    }"#;
+
+    const RELEASE_REPOSITORY: &str = "backwaterXXX/adult-hub-desktop";
+
+    /// The gate exactly as the release workflow calls it: this tag, this repository.
+    fn gate_for_this_release(manifest: &UpdateManifest) -> Result<(), UpdateError> {
+        gate_release_manifest(manifest, Some("0.2.112"), Some(RELEASE_REPOSITORY))
+    }
+
+    #[test]
+    fn test_release_gate_accepts_the_matching_release() {
+        let key_pair = test_key_pair();
+        let manifest = authenticated(RELEASED, &key_pair);
+        gate_for_this_release(&manifest).expect("this manifest is the release it claims to be");
+    }
+
+    #[test]
+    fn test_release_gate_without_expectations_leaves_clients_alone() {
+        let key_pair = test_key_pair();
+        let manifest = authenticated(RELEASED, &key_pair);
+        gate_release_manifest(&manifest, None, None)
+            .expect("a client already knows its channel, so nothing is added");
+    }
+
+    #[test]
+    fn test_release_gate_rejects_a_signed_manifest_for_another_repository() {
+        // scripts/sign-release.sh used to fall back to this pair on its own, and
+        // the host allowlist cannot tell the two apart: both are github.com.
+        let foreign = RELEASED.replace(RELEASE_REPOSITORY, "adult-hub/adult-hub-desktop");
+        let key_pair = test_key_pair();
+        let manifest = authenticated(&foreign, &key_pair);
+        let err = gate_for_this_release(&manifest).unwrap_err();
+        assert!(
+            matches!(err, UpdateError::ForeignRelease { .. }),
+            "expected ForeignRelease, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_release_gate_rejects_a_runtime_dll_from_another_repository() {
+        let foreign = RELEASED.replace(
+            "backwaterXXX/adult-hub-desktop/releases/download/desktop-v0.2.112/libmpv-2.dll",
+            "attacker/mirror/releases/download/desktop-v0.2.112/libmpv-2.dll",
+        );
+        let key_pair = test_key_pair();
+        let manifest = authenticated(&foreign, &key_pair);
+        let err = gate_for_this_release(&manifest).unwrap_err();
+        match err {
+            UpdateError::ForeignRelease { url, .. } => assert!(url.ends_with("libmpv-2.dll")),
+            other => panic!("expected ForeignRelease, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_release_gate_rejects_a_stale_manifest_version() {
+        let stale = RELEASED.replace("0.2.112", "0.2.111");
+        let key_pair = test_key_pair();
+        let manifest = authenticated(&stale, &key_pair);
+        let err = gate_for_this_release(&manifest).unwrap_err();
+        match err {
+            UpdateError::VersionMismatch { expected, actual } => {
+                assert_eq!(expected, "0.2.112");
+                assert_eq!(actual, "0.2.111");
+            }
+            other => panic!("expected VersionMismatch, got {other:?}"),
+        }
+    }
+
     #[test]
     fn test_verify_real_generated_manifest_against_embedded_key() {
         let searched = manifest_directories();
@@ -374,6 +541,16 @@ mod tests {
             assert_eq!(parsed.schema_version, 1);
             assert!(!parsed.version.is_empty());
             assert!(!parsed.packages.is_empty());
+            // A signature only proves who wrote the manifest, not which release
+            // it describes: without this the gate also passes for a leftover
+            // manifest from an earlier tag or another repository.
+            let (expected_version, expected_repository) = publication_expectations();
+            gate_release_manifest(
+                &parsed,
+                expected_version.as_deref(),
+                expected_repository.as_deref(),
+            )
+            .expect("the gated manifest must belong to the release being published");
             return;
         }
         // `bin/` only holds a manifest after scripts/sign-release.sh has run, so
