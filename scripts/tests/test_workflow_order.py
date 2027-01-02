@@ -13,8 +13,14 @@ the invariants that keep an unverified manifest away from clients:
 * the publication chain cannot be entered without the verification job.
 """
 
+import contextlib
+import io
+import json
 import os
 import re
+import sys
+import tempfile
+import textwrap
 import unittest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -188,8 +194,44 @@ class TestWorkflowOrder(unittest.TestCase):
             names.index("Create draft GitHub Release"),
         )
         block = job_block(self.text, "release")
-        self.assertIn("releases/tags/", block)
+        self.assertIn("releases?per_page=100", block)
+        self.assertIn("could not read the release list before uploading", block)
+        self.assertIn('if [[ "${existing_draft}" != "True" ]]; then', block)
         self.assertIn("is already public", block)
+
+    def test_the_release_guard_tells_a_draft_from_a_live_release(self):
+        # The guard decides whether anything may be uploaded at all, so the script it
+        # embeds is run here against synthetic answers: only a draft may continue, and
+        # an unreadable state must never look like "nothing published yet".
+        block = job_block(self.text, "release")
+        guard = block.split("- name: Refuse to rewrite a published release", 1)[1]
+        # The workflow indents the block scalar; the runner receives it stripped, so
+        # the extracted script is dedented back to what `python3 -` actually parses.
+        body = guard.split("<<'PY'\n", 1)[1].split("\n")
+        stop = next(i for i, line in enumerate(body) if line.strip() == "PY")
+        self.assertLess(stop, 20, "the embedded guard script is implausibly long")
+        script = textwrap.dedent("\n".join(body[:stop])) + "\n"
+        cases = [
+            ("no release at all", [], "none None"),
+            ("leftover draft", [{"id": 7, "tag_name": "desktop-v0.2.112", "draft": True}], "7 True"),
+            ("live release", [{"id": 9, "tag_name": "desktop-v0.2.112", "draft": False}], "9 False"),
+            ("release of another tag", [{"id": 11, "tag_name": "desktop-v0.2.111", "draft": False}], "none None"),
+        ]
+        for label, payload, expected in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = os.path.join(tmp, "releases.json")
+                    with open(path, "w", encoding="utf-8") as handle:
+                        json.dump(payload, handle)
+                    argv = sys.argv[:]
+                    sys.argv = ["-", path, "desktop-v0.2.112"]
+                    output = io.StringIO()
+                    try:
+                        with contextlib.redirect_stdout(output):
+                            exec(compile(script, "release guard", "exec"), {})
+                    finally:
+                        sys.argv = argv
+                    self.assertEqual(output.getvalue().strip(), expected)
 
     def test_the_release_job_regates_the_payload_it_uploads(self):
         names = step_names(job_block(self.text, "release"))

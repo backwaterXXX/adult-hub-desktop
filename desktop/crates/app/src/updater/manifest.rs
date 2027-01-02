@@ -638,8 +638,10 @@ mod tests {
 
     #[test]
     fn test_release_gate_rejects_a_runtime_dll_url_from_another_tag() {
-        let stale_dll =
-            RELEASED.replace("desktop-v0.2.112/libmpv-2.dll", "desktop-v0.2.111/libmpv-2.dll");
+        let stale_dll = RELEASED.replace(
+            "desktop-v0.2.112/libmpv-2.dll",
+            "desktop-v0.2.111/libmpv-2.dll",
+        );
         let key_pair = test_key_pair();
         let manifest = authenticated(&stale_dll, &key_pair);
         let err = gate_for_this_release(&manifest).unwrap_err();
@@ -651,8 +653,10 @@ mod tests {
 
     #[test]
     fn test_release_gate_rejects_release_notes_from_another_tag() {
-        let stale_notes =
-            RELEASED.replace("releases/tag/desktop-v0.2.112", "releases/tag/desktop-v0.2.111");
+        let stale_notes = RELEASED.replace(
+            "releases/tag/desktop-v0.2.112",
+            "releases/tag/desktop-v0.2.111",
+        );
         let key_pair = test_key_pair();
         let manifest = authenticated(&stale_notes, &key_pair);
         let err = gate_for_this_release(&manifest).unwrap_err();
