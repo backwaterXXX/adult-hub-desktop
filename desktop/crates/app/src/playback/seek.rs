@@ -492,4 +492,62 @@ mod tests {
             QuietOutcome::Issue(second.target)
         );
     }
+
+    /// Two seeks issued in the same quiet window, both from 45:00 of a
+    /// one-hour film: the first goes to the player straight away, the second
+    /// only ever becomes the single trailing commit, and no timer that a newer
+    /// intent invalidated may put anything on the wire.
+    #[test]
+    fn two_seeks_in_one_window_commit_once_and_leave_one_target_for_recovery() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        let first = seek
+            .seek_relative_fixed(60.0, 3600.0, 2700.0, t0, 3)
+            .expect("first intent");
+        assert!(first.send, "the first intent of a burst is never queued");
+        assert_eq!(first.target, 2760.0);
+
+        let second = seek
+            .seek_relative_fixed(60.0, 3600.0, 2700.0, t0, 3)
+            .expect("second intent");
+        assert!(!second.send, "the second intent rides the trailing commit");
+        assert_eq!(second.target, 2820.0);
+
+        assert_eq!(
+            seek.close_burst(first.token, t0 + Duration::from_millis(200), 3),
+            QuietOutcome::Idle,
+            "the timer of the superseded intent must stay silent"
+        );
+        assert_eq!(
+            seek.close_burst(second.token, t0 + Duration::from_millis(200), 3),
+            QuietOutcome::Issue(2820.0)
+        );
+        assert_eq!(
+            seek.close_burst(second.token, t0 + Duration::from_millis(400), 3),
+            QuietOutcome::Idle,
+            "one burst commits once"
+        );
+        assert_eq!(
+            seek.preview_target(),
+            Some(2820.0),
+            "the unlanded target is what the recovery paths resume from"
+        );
+    }
+
+    #[test]
+    fn the_preview_stands_while_mpv_is_still_seeking_and_retires_once_it_lands() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        assert_eq!(seek.seek_absolute(2760.0, 3600.0, t0, 5), 2760.0);
+
+        // libmpv tore the demuxer down and still reports 45:00: the UI keeps
+        // answering for 46:00, and so does every position a reopen may pick.
+        assert!(seek.on_player_position(Some(2700.0), true, t0 + Duration::from_millis(100), 5));
+        assert_eq!(seek.preview_target(), Some(2760.0));
+
+        // The first reading at the target ends the pretence, so a later drop
+        // resumes from the player's own clock instead of a stale target.
+        assert!(!seek.on_player_position(Some(2759.6), false, t0 + Duration::from_millis(900), 5));
+        assert_eq!(seek.preview_target(), None);
+    }
 }
