@@ -83,6 +83,16 @@ fn schedule_quiet_timer(
             // reopen reads a burst the coordinator is about to retire. Wait
             // one short beat; if the reopen fails, the media check above
             // retires the burst on the next fire.
+            //
+            // A reopen that reports neither `EndFile` nor a failure satisfies
+            // none of those exits, so the deferral needs its own ceiling: past
+            // the coordinator's hold limit the owed commit is given up rather
+            // than re-armed forever, which also stops the retry path from
+            // inheriting a target that can never land.
+            if lock_seek(&seek_state).burst_hold_expired(Instant::now()) {
+                lock_seek(&seek_state).cancel_pending();
+                return;
+            }
             schedule_quiet_timer(
                 weak_next.clone(),
                 player_next.clone(),
