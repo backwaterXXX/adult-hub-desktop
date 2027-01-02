@@ -383,7 +383,8 @@ pub(super) enum DueRetry {
     /// no attempt and the next `Returned` signal fires it. Bounded by
     /// `RETRY_HOLD_LIMIT` so a permanently dead link still walks the budget.
     Hold,
-    /// Due and live: reopen the source at `position_seconds`.
+    /// Due and live: reopen the source at `position_seconds`, which follows a
+    /// seek the viewer made while the backoff waited.
     Fire { position_seconds: f64 },
 }
 
@@ -401,7 +402,7 @@ pub(super) fn take_due_retry(
     recovery: &PlaybackRecovery,
     current_generation: u64,
     now: Instant,
-    _pending_seek: Option<f64>,
+    pending_seek: Option<f64>,
 ) -> DueRetry {
     let Some(retry_at) = recovery.retry_at else {
         return DueRetry::None;
@@ -416,7 +417,7 @@ pub(super) fn take_due_retry(
         return DueRetry::Hold;
     }
     DueRetry::Fire {
-        position_seconds: recovery.position_seconds,
+        position_seconds: pick_retry_position(Some(recovery.position_seconds), pending_seek),
     }
 }
 
@@ -630,7 +631,20 @@ pub(super) fn report_player_state(
         }
     }
 
-    match take_due_retry(recovery, player.load_generation(), Instant::now(), None) {
+    // A seek made while the backoff waited is where the viewer is now; the
+    // coordinator only stands its target down once mpv lands or times out.
+    let pending_seek = ctx_handle
+        .playback
+        .seek
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .preview_target();
+    match take_due_retry(
+        recovery,
+        player.load_generation(),
+        Instant::now(),
+        pending_seek,
+    ) {
         DueRetry::None => {}
         DueRetry::Hold => {
             // The panel promised "retrying in Ns"; while the link hold defers
@@ -649,6 +663,9 @@ pub(super) fn report_player_state(
         DueRetry::Fire { position_seconds } => {
             recovery.retry_at = None;
             recovery.retry_in_flight = true;
+            // The position the reopen is actually issued at is the one the
+            // following ticks have to protect from transient zero readings.
+            recovery.position_seconds = position_seconds;
             if let Err(error) = player.retry_current_at(position_seconds) {
                 recovery.retry_in_flight = false;
                 recovery.healthy_playback = Duration::ZERO;
