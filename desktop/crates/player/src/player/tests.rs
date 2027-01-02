@@ -305,3 +305,37 @@ fn clamp_reopen_position_handles_middle_bounds_and_non_finite_values() {
     // Restarting from the very beginning is a legitimate reopen target.
     assert_eq!(clamp_reopen_position(0.0, Some(1200.0)), 0.0);
 }
+
+/// A recovery reopen must carry the bound session through: the
+/// `X-Playback-Session-Id` and the bearer live in the remembered headers, and
+/// the resume target has to survive clamping.
+#[test]
+fn reopened_request_keeps_session_headers_and_clamps_position() {
+    use super::handle::reopened_request;
+
+    let source = LoadRequest {
+        url: "https://cdn.example/stream/42?token=abc".into(),
+        headers: vec![
+            "Authorization: Bearer token-1".into(),
+            "X-Playback-Session-Id: 0f9d6b12-3a4e-4c7d-9b21-5f2a8e14d3c6".into(),
+        ],
+        start_position: Some(10.0),
+        credentials_changed: false,
+    };
+
+    let request = reopened_request(&source, 640.0, Some(1200.0));
+    assert_eq!(request.url, source.url);
+    assert_eq!(
+        request.headers, source.headers,
+        "a recovery reopen must not drop or reorder the bound headers"
+    );
+    assert_eq!(request.start_position, Some(640.0));
+
+    // Past the end, the reopen clamps to the known duration instead of
+    // asking mpv for a range that will only produce another error.
+    let clamped = reopened_request(&source, 1440.0, Some(1200.0));
+    assert_eq!(clamped.start_position, Some(1200.0));
+
+    // The source request is untouched: a failed reopen can be retried.
+    assert_eq!(source.start_position, Some(10.0));
+}

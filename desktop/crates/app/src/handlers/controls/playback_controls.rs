@@ -77,6 +77,22 @@ fn schedule_quiet_timer(
             lock_seek(&seek_state).cancel_pending();
             return;
         }
+        if player.reopen_pending() {
+            // A recovery reopen is replacing this stream right now: the seek
+            // would land on the outgoing demuxer and be lost, while the
+            // reopen reads a burst the coordinator is about to retire. Wait
+            // one short beat; if the reopen fails, the media check above
+            // retires the burst on the next fire.
+            schedule_quiet_timer(
+                weak_next.clone(),
+                player_next.clone(),
+                state_next.clone(),
+                slot_next.clone(),
+                token,
+                Duration::from_millis(500),
+            );
+            return;
+        }
         let now = Instant::now();
         let outcome = {
             let mut state = lock_seek(&seek_state);
@@ -183,7 +199,12 @@ pub(super) fn install_playback_transport_handlers(ui: &MainWindow, ctx: &AppCont
                     ui.set_player_state("paused".into());
                     ui.set_playing(false);
                 } else if ui.get_player_state() == "paused" {
-                    ui.set_player_state("loading".into());
+                    // The panel state is the resume signal the FileLoaded
+                    // handler reads: "loading" makes `file_loaded_pause` hand
+                    // the captured retry pause back to a viewer who just
+                    // explicitly resumed, re-pausing the moment the stream
+                    // lands. "playing" records the intent instead.
+                    ui.set_player_state("playing".into());
                     ui.set_playing(true);
                 }
                 return;

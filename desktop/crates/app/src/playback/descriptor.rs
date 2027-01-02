@@ -1032,4 +1032,164 @@ mod playback_session_tests {
             "a seek inside one opening stays inside one session"
         );
     }
+
+    #[test]
+    fn two_recovery_reopens_replay_the_bound_session_and_keep_the_pause() {
+        let _guard = slot();
+        let body = pcm_wav(24000);
+        let body_len = body.len();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let address = listener.local_addr().expect("the loopback address");
+        let _ = listener.set_nonblocking(true);
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        {
+            let seen = seen.clone();
+            let stopping = stopping.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !stopping.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let request = read_head(&mut stream);
+                    let is_stream = request
+                        .lines()
+                        .next()
+                        .is_some_and(|line| line.contains("/playback/stream/"));
+                    serve(&mut stream, &body, &request);
+                    if is_stream {
+                        seen.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(request_lines(&request));
+                    }
+                }
+            });
+        }
+        let sighted = || {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+        };
+
+        let session = new_playback_session();
+        use_playback_session(Some(&session));
+        let client = AdultHubClient::new(format!("http://{address}").as_str())
+            .expect("a client for the loopback server")
+            .with_token("test-token");
+        let descriptor = PlaybackDescriptorDto {
+            video_id: "telegram:wire".into(),
+            stream_path: Some("/api/v1/playback/stream/telegram%3Awire".into()),
+            mime_type: Some("audio/wav".to_string()),
+            duration_seconds: Some(3.0),
+            file_size_bytes: Some(body_len as u64),
+            width: None,
+            height: None,
+            renditions: Vec::new(),
+            sources: Vec::new(),
+        };
+        let (url, _method, required_headers) =
+            resolve_adult_hub_stream_target(&client, &descriptor, None)
+                .expect("the descriptor resolves to a same-origin stream");
+        let headers = stream_headers_for_opening(
+            &["Authorization: Bearer test-token".to_string()],
+            &required_headers,
+            current_playback_session().as_deref(),
+        );
+
+        let Ok(player) = adult_hub_player::Player::new() else {
+            log::warn!("libmpv is unavailable here: only the header list was checked");
+            stopping.store(true, Ordering::Relaxed);
+            return;
+        };
+        // Count landed files straight off the libmpv queue: this is the event
+        // stream the polling handler reads, marker clearing included.
+        let loaded = std::cell::Cell::new(0usize);
+        let count_loaded = || {
+            for event in player.events().try_iter() {
+                if matches!(event, adult_hub_player::PlayerEvent::FileLoaded { .. }) {
+                    loaded.set(loaded.get() + 1);
+                }
+            }
+            loaded.get()
+        };
+
+        player
+            .load_with_start(&url, &headers, None)
+            .expect("mpv accepts the stream");
+        assert!(
+            wait_for(count_loaded, |count| count >= 1),
+            "the opening never loaded"
+        );
+        assert!(
+            wait_for(sighted, |count| count >= 1),
+            "libmpv never opened the stream at all"
+        );
+
+        // The viewer pauses, then two automatic retries fire: the exact shape
+        // of the recovery sequence after a network change.
+        player.set_pause(true).expect("the viewer can pause");
+        player
+            .retry_current_at(0.5)
+            .expect("the first retry reopens the source");
+        assert!(
+            wait_for(count_loaded, |count| count >= 2),
+            "the first retry never landed"
+        );
+        assert!(
+            player.is_paused(),
+            "the reopen after the end-file stop resumed a paused viewer"
+        );
+        assert!(
+            wait_for(|| player.reopen_pending() as usize, |pending| pending == 0),
+            "the event thread never settled the reopen marker at FileLoaded"
+        );
+        player
+            .retry_current_at(1.0)
+            .expect("the second retry reopens the source");
+        assert!(
+            wait_for(count_loaded, |count| count >= 3),
+            "the second retry never landed"
+        );
+        assert!(
+            wait_for(sighted, |count| count >= 3),
+            "a retry never reached the server"
+        );
+        assert!(
+            player.is_paused(),
+            "the second reopen handed the stream back unpaused"
+        );
+
+        let sightings = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        stopping.store(true, Ordering::Relaxed);
+        assert!(
+            sightings.len() >= 3,
+            "an opening and two retries are three connections, saw {}",
+            sightings.len()
+        );
+        for lines in &sightings {
+            let named = session_lines(lines);
+            assert_eq!(
+                named.len(),
+                1,
+                "one session header per connection, got {lines:?}"
+            );
+            assert_eq!(
+                named[0],
+                &format!("{PLAYBACK_SESSION_HEADER}: {session}"),
+                "every retry replays the session the opening bound"
+            );
+        }
+        assert_eq!(
+            current_playback_session().as_deref(),
+            Some(session.as_str()),
+            "retries under one roof never re-issue the session"
+        );
+    }
 }

@@ -30,7 +30,7 @@ the agent session.
 The app checks for updates via GitHub Releases: it downloads
 `adult-hub-update-manifest.json` (plus `.sig`) from the repository's
 `releases/latest/download` URL, verifies the detached Ed25519 signature
-against the public key embedded in `desktop/crates/app/src/updater.rs`, then
+against the public key embedded in `desktop/crates/app/src/updater/mod.rs`, then
 downloads the EXE and `libmpv-2.dll`, checks SHA-256 and size in a staging
 file, and swaps them via a PowerShell helper that restarts the app.
 
@@ -41,11 +41,33 @@ To publish a release that clients can update to:
    whose version differs from `Cargo.toml`).
 2. Tag and push: `git tag desktop-vX.Y.Z && git push origin desktop-vX.Y.Z`.
 3. The `Desktop CI & Release` workflow builds Linux and Windows packages,
-   generates and signs the manifest with the `RELEASE_SIGNING_KEY` repository
-   secret (the private half of the embedded public key; the local copy is
-   `dev/release-signing-key.pem`, git-ignored — set it with
-   `gh secret set RELEASE_SIGNING_KEY < dev/release-signing-key.pem`), and
-   creates the GitHub Release with all assets.
+   then `prepare-release` signs the manifest with the `RELEASE_SIGNING_KEY`
+   repository secret (the private half of the embedded public key; the local
+   copy is `dev/release-signing-key.pem`, git-ignored — set it with
+   `gh secret set RELEASE_SIGNING_KEY < dev/release-signing-key.pem`), forgets
+   the key on the runner and uploads everything as one `release-staging`
+   artifact. `verify-release-payload` re-downloads that artifact and refuses an
+   unaccounted, incomplete or foreign manifest before anything is published.
+   Only then does the `release` job — the single job with `contents: write` —
+   upload the *verified* bytes to a draft release, gate the draft's asset list
+   with `scripts/release_gate.py`, and flip the draft to public. Nothing
+   reaches the update channel until `verify-release-channel` confirms the
+   manifest the clients actually fetch verifies against the embedded key.
+4. A gate failure leaves the release unpublished: `scripts/release_gate.py`
+   and its synthetic tests live in `scripts/tests/` and run in CI's
+   `release-gate-tests` job, which both `prepare-release` and
+   `verify-release-payload` wait for, so a regressed ordering fails before any
+   runner is asked to publish. The draft gate demands the manifest, its
+   signature and the bare binary by name, so a draft that never received one of
+   them stays a draft.
+5. Re-runs are safe in one direction only: every `desktop-v*` tag shares a single
+   concurrency group and is never cancelled while queued, and a release that is
+   already public ends the `release` job before it can upload. A failed *draft*
+   leaves its half-uploaded assets behind on GitHub — delete that draft by hand
+   before re-running, the asset gate refuses stale leftovers on purpose.
+   `verify-release-channel` then compares the bytes served under
+   `releases/latest/download` with the tagged ones, because a 200 from an older
+   release is not a healthy channel.
 
 Never commit the signing key or ship a manifest the client cannot verify:
 unsigned or mismatched-key releases are invisible to the updater.

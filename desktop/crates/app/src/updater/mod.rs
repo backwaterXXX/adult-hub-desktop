@@ -35,6 +35,20 @@ pub enum UpdateError {
     #[error("update URL host not in allowed release hosts: {0}")]
     DisallowedHost(String),
 
+    /// Constructed only by the release-time gate below, never on the client path.
+    #[allow(dead_code)]
+    #[error("manifest version {actual} does not match the release being published ({expected})")]
+    VersionMismatch { expected: String, actual: String },
+
+    #[allow(dead_code)]
+    #[error("manifest URL {url} is not from the release repository {repository}")]
+    ForeignRelease { url: String, repository: String },
+
+    /// Constructed only by the release-time gate below, never on the client path.
+    #[allow(dead_code)]
+    #[error("manifest URL {url} is not served from the release tag {expected_tag}")]
+    WrongReleaseTag { url: String, expected_tag: String },
+
     #[allow(dead_code)]
     #[error("no matching package found for platform '{0}' and architecture '{1}'")]
     NoMatchingPackage(String, String),
