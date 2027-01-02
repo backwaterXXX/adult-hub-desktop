@@ -15,7 +15,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Every desktop-v tag shares one group: `releases/latest` is a single channel, so
+  # two overlapping publications could leave the older tag owning it. A queued run is
+  # never cancelled, otherwise a signed payload would die before its gate.
+  group: ${{ github.workflow }}-${{ startsWith(github.ref, 'refs/tags/') && 'publication' || github.event_name }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
@@ -207,6 +210,11 @@ jobs:
 
       # The gates that decide whether a release may go live are pure stdlib, so
       # their failure scenarios run here instead of against a published release.
+      - name: Report the synthetic coverage that will actually run
+        run: |
+          python3 -c 'import yaml; print("PyYAML found: the structural workflow checks run too")' \
+            || echo "::warning::PyYAML is missing, so test_workflow_yaml skips and only the textual checks ran"
+
       - name: Run the synthetic release-gate scenarios
         run: python3 -m unittest discover -s scripts/tests -v
 
@@ -215,7 +223,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     if: startsWith(github.ref, 'refs/tags/desktop-v')
-    needs: [build-linux, build-windows, dependency-audit]
+    # AGENTS.md promises that a regressed gate stops a runner from publishing,
+    # which is only true while the synthetic gate tests are a prerequisite here.
+    needs: [build-linux, build-windows, dependency-audit, release-gate-tests]
     outputs:
       manifest_sha256: ${{ steps.stage.outputs.manifest_sha256 }}
       signature_sha256: ${{ steps.stage.outputs.signature_sha256 }}
@@ -288,14 +298,17 @@ jobs:
           name: release-staging
           path: bin/*
           root_dir: bin
-          retention-days: 1
+          # One day would expire the exact bytes the release job has to publish,
+          # turning a re-run after review into a fresh, different signing pass.
+          retention-days: 7
 
   verify-release-payload:
     name: Verify Release Payload Before Publication
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     if: startsWith(github.ref, 'refs/tags/desktop-v')
-    needs: [prepare-release]
+    # A gate regression has to stop the run before a single byte is published.
+    needs: [prepare-release, release-gate-tests]
     outputs:
       manifest_sha256: ${{ steps.record.outputs.manifest_sha256 }}
       signature_sha256: ${{ steps.record.outputs.signature_sha256 }}
@@ -399,6 +412,27 @@ jobs:
           name: release-staging
           path: bin
 
+      # Re-running this job after "Publish the verified release" would otherwise
+      # hand the files to a release that is already live, uploading to it before
+      # any gate ran. A public release for this tag ends the job instead.
+      - name: Refuse to rewrite a published release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! document="$(gh api "/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG_NAME}" 2>/dev/null)"; then
+            echo "no release exists for ${TAG_NAME} yet"
+            exit 0
+          fi
+          read -r existing_id existing_draft < <(printf '%s' "${document}" | python3 -c \
+            'import json, sys; release = json.load(sys.stdin); print(release.get("id"), release.get("draft"))')
+          if [[ "${existing_draft}" != "True" ]]; then
+            echo "::error::release ${existing_id} for ${TAG_NAME} is already public; refusing to upload to a live release"
+            exit 1
+          fi
+          echo "draft ${existing_id} already exists for ${TAG_NAME}; the asset gate must still accept every byte"
+
       # Publishing must ship the exact bytes that were verified, not a rebuild.
       - name: Refuse to publish unverified bytes
         env:
@@ -416,6 +450,24 @@ jobs:
             echo "::error::signature changed after verification: ${actual_signature} != ${VERIFIED_SIGNATURE}"
             exit 1
           fi
+
+      # The digests above cover the manifest and its signature only. The binaries
+      # ride in the same artifact but were gated in another job, so the payload
+      # gate has to see the exact files this job is about to upload.
+      - name: Re-check the payload before uploading
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_gate.py payload \
+            --bin-dir bin \
+            --version "${TAG_NAME#desktop-v}" \
+            --repository "$GITHUB_REPOSITORY" \
+            --require windows/exe \
+            --require windows/runtime-dll \
+            --require linux/deb \
+            --require linux/appimage \
+            --allow-unlisted adult-hub-desktop
 
       # A published release is served by /releases/latest/download at once, so it
       # is created as a draft and only the next two steps may make it public.
@@ -490,6 +542,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      # The channel check runs the client's own manifest verifier, and that crate
+      # links mpv, fontconfig and winit even for a test run. Without these steps
+      # the job turned every published tag red instead of confirming the channel.
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libmpv-dev mpv ffmpeg libsqlite3-dev libssl-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
+            libfreetype-dev libgl1-mesa-dev libegl1-mesa-dev libx11-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libasound2-dev libpulse-dev \
+            appstream
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.99.1"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "desktop -> desktop/target"
+
       # The release job can succeed while the channel stays broken: a bad
       # signature, a manifest that is never served, or an asset URL that 404s.
       # Clients then report "no updates" and nothing fails in CI.
@@ -512,8 +587,26 @@ jobs:
             fi
             sleep 10
           done
-          curl -fsSL --max-time 30 -o /dev/null "${LATEST}/adult-hub-update-manifest.json" \
-            || { echo "::error::releases/latest/download does not serve the manifest"; exit 1; }
+          # A status code is not the channel: /releases/latest can still answer 200
+          # from the previous release, so the updater would fetch old bytes while
+          # this job stayed green. Both files must be byte-identical to this tag.
+          mkdir -p latest
+          for attempt in $(seq 1 30); do
+            if curl -fsSL --max-time 30 "${LATEST}/adult-hub-update-manifest.json" -o latest/adult-hub-update-manifest.json \
+               && curl -fsSL --max-time 30 "${LATEST}/adult-hub-update-manifest.json.sig" -o latest/adult-hub-update-manifest.json.sig; then
+              echo "latest served both files on attempt ${attempt}"
+              break
+            fi
+            if [[ "${attempt}" == "30" ]]; then
+              echo "::error::releases/latest/download does not serve the manifest and its signature"
+              exit 1
+            fi
+            sleep 10
+          done
+          cmp latest/adult-hub-update-manifest.json bin/adult-hub-update-manifest.json \
+            || { echo "::error::releases/latest/download serves another manifest than desktop-v${VERSION}"; exit 1; }
+          cmp latest/adult-hub-update-manifest.json.sig bin/adult-hub-update-manifest.json.sig \
+            || { echo "::error::releases/latest/download serves another signature than desktop-v${VERSION}"; exit 1; }
 
       - name: Verify the manifest against the embedded key
         env:

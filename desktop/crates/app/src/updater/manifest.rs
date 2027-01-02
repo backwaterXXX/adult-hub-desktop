@@ -173,7 +173,8 @@ pub fn parse_and_verify_manifest(
 /// The host allowlist proves a URL is on GitHub, not that it is the repository
 /// being tagged, and it says nothing about the version: a manifest for another
 /// repository, or left over from an earlier tag, verifies with the embedded key
-/// and still serves the wrong bytes. Release CI passes both expectations.
+/// and still serves the wrong bytes. Release CI passes both expectations, and the
+/// published path of every URL has to name the same tag as the version field.
 #[allow(dead_code)] // the client's channel is fixed at build time, so it never gates
 pub fn gate_release_manifest(
     manifest: &UpdateManifest,
@@ -189,22 +190,51 @@ pub fn gate_release_manifest(
         }
     }
 
+    let urls: Vec<&str> = manifest
+        .packages
+        .iter()
+        .flat_map(|package| {
+            std::iter::once(package.url.as_str())
+                .chain(package.runtime_dll.as_deref().map(|dll| dll.url.as_str()))
+        })
+        .chain(std::iter::once(manifest.release_notes_url.as_str()))
+        .collect();
+
     if let Some(repository) = expected_repository {
         let prefix = format!("https://github.com/{repository}/releases/");
-        let urls = manifest
-            .packages
-            .iter()
-            .flat_map(|package| {
-                std::iter::once(package.url.as_str())
-                    .chain(package.runtime_dll.as_deref().map(|dll| dll.url.as_str()))
-            })
-            .chain(std::iter::once(manifest.release_notes_url.as_str()));
-        for url in urls {
+        for url in &urls {
             if !url.starts_with(&prefix) {
                 return Err(UpdateError::ForeignRelease {
                     url: url.to_string(),
                     repository: repository.to_string(),
                 });
+            }
+        }
+    }
+
+    // A signature proves who wrote the manifest and the version field is a string
+    // the same author controls: a manifest that names this version while still
+    // linking the files of an earlier tag used to pass the gate untouched.
+    if let Some(version) = expected_version {
+        let expected_tag = format!("desktop-v{version}");
+        for url in &urls {
+            let mismatch = || UpdateError::WrongReleaseTag {
+                url: url.to_string(),
+                expected_tag: expected_tag.clone(),
+            };
+            let Some((_, tail)) = url.split_once("/releases/") else {
+                return Err(mismatch());
+            };
+            // Only the two published shapes name a release: the asset path
+            // `download/<tag>/<file>` and the release page `tag/<tag>`.
+            let (kind, rest) = tail.split_once('/').unwrap_or(("", ""));
+            let segment = match kind {
+                "download" => rest.split('/').next().unwrap_or_default(),
+                "tag" => rest,
+                _ => return Err(mismatch()),
+            };
+            if segment != expected_tag {
+                return Err(mismatch());
             }
         }
     }
@@ -587,5 +617,74 @@ mod tests {
         assert!(!is_host_allowed("github.com.attacker.com"));
         assert!(!is_host_allowed("malicious-server.example.com"));
         assert!(!is_host_allowed("s3.amazonaws.com"));
+    }
+
+    #[test]
+    fn test_release_gate_rejects_package_urls_from_another_tag() {
+        // The version field still says 0.2.112 and only the published paths were
+        // left behind: exactly the shape of a stale manifest from the last tag.
+        let stale_paths = RELEASED.replace("desktop-v0.2.112", "desktop-v0.2.111");
+        let key_pair = test_key_pair();
+        let manifest = authenticated(&stale_paths, &key_pair);
+        let err = gate_for_this_release(&manifest).unwrap_err();
+        match err {
+            UpdateError::WrongReleaseTag { url, expected_tag } => {
+                assert_eq!(expected_tag, "desktop-v0.2.112");
+                assert!(url.contains("desktop-v0.2.111"), "unexpected url {url}");
+            }
+            other => panic!("expected WrongReleaseTag, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_release_gate_rejects_a_runtime_dll_url_from_another_tag() {
+        let stale_dll =
+            RELEASED.replace("desktop-v0.2.112/libmpv-2.dll", "desktop-v0.2.111/libmpv-2.dll");
+        let key_pair = test_key_pair();
+        let manifest = authenticated(&stale_dll, &key_pair);
+        let err = gate_for_this_release(&manifest).unwrap_err();
+        match err {
+            UpdateError::WrongReleaseTag { url, .. } => assert!(url.ends_with("libmpv-2.dll")),
+            other => panic!("expected WrongReleaseTag, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_release_gate_rejects_release_notes_from_another_tag() {
+        let stale_notes =
+            RELEASED.replace("releases/tag/desktop-v0.2.112", "releases/tag/desktop-v0.2.111");
+        let key_pair = test_key_pair();
+        let manifest = authenticated(&stale_notes, &key_pair);
+        let err = gate_for_this_release(&manifest).unwrap_err();
+        match err {
+            UpdateError::WrongReleaseTag { url, .. } => {
+                assert!(url.ends_with("desktop-v0.2.111"));
+            }
+            other => panic!("expected WrongReleaseTag, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_release_gate_binds_the_tag_without_a_repository_expectation() {
+        // CI sets both expectations, but a caller naming only the version must not
+        // accept a manifest whose files live under a different tag.
+        let stale_paths = RELEASED.replace("desktop-v0.2.112", "desktop-v0.2.111");
+        let key_pair = test_key_pair();
+        let manifest = authenticated(&stale_paths, &key_pair);
+        let err = gate_release_manifest(&manifest, Some("0.2.112"), None).unwrap_err();
+        assert!(
+            matches!(err, UpdateError::WrongReleaseTag { .. }),
+            "expected WrongReleaseTag, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_release_gate_accepts_the_documented_release_url_shapes() {
+        // A release notes link and an asset under the same tag are the only shapes
+        // the channel serves; the gate must not reject them.
+        let key_pair = test_key_pair();
+        let manifest = authenticated(RELEASED, &key_pair);
+        gate_release_manifest(&manifest, Some("0.2.112"), Some(RELEASE_REPOSITORY))
+            .expect("RELEASED is exactly the release it names");
     }
 }

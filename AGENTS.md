@@ -55,8 +55,19 @@ To publish a release that clients can update to:
    manifest the clients actually fetch verifies against the embedded key.
 4. A gate failure leaves the release unpublished: `scripts/release_gate.py`
    and its synthetic tests live in `scripts/tests/` and run in CI's
-   `release-gate-tests` job, so a regressed ordering fails before any runner
-   is asked to publish.
+   `release-gate-tests` job, which both `prepare-release` and
+   `verify-release-payload` wait for, so a regressed ordering fails before any
+   runner is asked to publish. The draft gate demands the manifest, its
+   signature and the bare binary by name, so a draft that never received one of
+   them stays a draft.
+5. Re-runs are safe in one direction only: every `desktop-v*` tag shares a single
+   concurrency group and is never cancelled while queued, and a release that is
+   already public ends the `release` job before it can upload. A failed *draft*
+   leaves its half-uploaded assets behind on GitHub — delete that draft by hand
+   before re-running, the asset gate refuses stale leftovers on purpose.
+   `verify-release-channel` then compares the bytes served under
+   `releases/latest/download` with the tagged ones, because a 200 from an older
+   release is not a healthy channel.
 
 Never commit the signing key or ship a manifest the client cannot verify:
 unsigned or mismatched-key releases are invisible to the updater.

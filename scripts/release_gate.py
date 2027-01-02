@@ -191,6 +191,30 @@ def _draft_assets(release: object) -> list:
     return release.get("assets") or []
 
 
+def _require_uploaded_asset(
+    assets_by_name: dict[str, dict],
+    name: str,
+    expected_size: int,
+    prefix: str,
+    expected_tag: str,
+    missing_note: str,
+    size_note: str,
+) -> None:
+    """One draft asset that must exist, be finished, and be the bytes we checked."""
+    asset = assets_by_name.get(name)
+    if asset is None:
+        raise GateError(f"draft release is missing {missing_note}")
+    if asset.get("state") != "uploaded":
+        raise GateError(f"draft asset {name} state is {asset.get('state')!r}, not 'uploaded'")
+    if asset.get("size") != expected_size:
+        raise GateError(
+            f"draft asset {name} size mismatch: draft={asset.get('size')!r} {size_note}={expected_size}"
+        )
+    url = asset.get("browser_download_url") or ""
+    if url != f"{prefix}{DOWNLOAD_PATH}/{expected_tag}/{name}":
+        raise GateError(f"draft asset {name} is served from an unexpected url: {url}")
+
+
 def command_draft_assets(args: argparse.Namespace) -> None:
     with open(args.manifest, "rb") as handle:
         manifest = json.load(handle)
@@ -220,21 +244,39 @@ def command_draft_assets(args: argparse.Namespace) -> None:
     if args.expected_id and str(release.get("id")) != str(args.expected_id):
         raise GateError(f"draft id {release.get('id')!r} != created release id {args.expected_id!r}")
 
+    staged_dir = os.path.dirname(os.path.abspath(args.manifest))
+    rows = _entry_rows(manifest, prefix, args.version)
     required = {args.manifest_name, f"{args.manifest_name}.sig", *args.require_asset}
-    for label, entry, filename in _entry_rows(manifest, prefix, args.version):
+    for label, entry, filename in rows:
         required.add(filename)
-        asset = assets_by_name.get(filename)
-        if asset is None:
-            raise GateError(f"draft release is missing asset {filename} ({label})")
-        if asset.get("state") != "uploaded":
-            raise GateError(f"draft asset {filename} state is {asset.get('state')!r}, not 'uploaded'")
-        if asset.get("size") != entry["size_bytes"]:
-            raise GateError(
-                f"draft asset {filename} size mismatch: draft={asset.get('size')!r} manifest={entry['size_bytes']}"
-            )
-        url = asset.get("browser_download_url") or ""
-        if not url.startswith(f"{prefix}{DOWNLOAD_PATH}/{expected_tag}/"):
-            raise GateError(f"draft asset {filename} is served from an unexpected url: {url}")
+        _require_uploaded_asset(
+            assets_by_name,
+            filename,
+            entry["size_bytes"],
+            prefix,
+            expected_tag,
+            missing_note=f"asset {filename} ({label})",
+            size_note="manifest",
+        )
+
+    # The manifest, its signature and the bare binary are exactly what the updater
+    # and the installers fetch, yet none of them is a package entry: a draft that
+    # never received one used to pass the gate and go public broken.
+    for name in sorted(required - {row[2] for row in rows}):
+        if not SAFE_FILE_NAME.match(name):
+            raise GateError(f"required asset name is not a usable file name: {name!r}")
+        staged = os.path.join(staged_dir, name)
+        if not os.path.isfile(staged):
+            raise GateError(f"required asset {name} has no staged file to compare against: {staged}")
+        _require_uploaded_asset(
+            assets_by_name,
+            name,
+            os.path.getsize(staged),
+            prefix,
+            expected_tag,
+            missing_note=f"required asset {name}",
+            size_note="staged",
+        )
 
     unexpected = sorted(set(assets_by_name) - required)
     if unexpected:

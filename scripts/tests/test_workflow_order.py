@@ -8,7 +8,8 @@ the invariants that keep an unverified manifest away from clients:
 
 * every payload gate runs before the release stops being a draft,
 * the release is created as a draft, never directly as public,
-* only the job that signs and publishes holds `contents: write`,
+* only the publishing job holds `contents: write`, and nothing uploads to a
+  release that is already live,
 * the publication chain cannot be entered without the verification job.
 """
 
@@ -142,6 +143,86 @@ class TestWorkflowOrder(unittest.TestCase):
     def test_the_gates_have_their_own_synthetic_test_job(self):
         self.assertIn("release-gate-tests", self.jobs)
         self.assertIn("python3 -m unittest discover -s scripts/tests", job_block(self.text, "release-gate-tests"))
+
+    def test_the_synthetic_gate_tests_block_publication(self):
+        # AGENTS.md promises a regressed gate stops a runner from publishing. That
+        # is only true while both signing and verification wait for the tests.
+        for job in ("prepare-release", "verify-release-payload"):
+            self.assertIn(
+                "release-gate-tests",
+                needs_of(job_block(self.text, job)),
+                f"{job} runs without the gate regression tests",
+            )
+
+    def test_the_channel_job_can_run_the_cargo_check_it_calls(self):
+        # The channel job checks the manifest with the client's own code, which
+        # links mpv, fontconfig and winit. Without these steps every published tag
+        # went red after the release was already live.
+        block = job_block(self.text, "verify-release-channel")
+        names = step_names(block)
+        for step in ("Install native dependencies", "Setup Rust toolchain", "Cache Cargo dependencies"):
+            self.assertIn(step, names, f"verify-release-channel lost {step}")
+        cargo = next(index for index, name in enumerate(names) if "Verify the manifest" in name)
+        for step in ("Install native dependencies", "Setup Rust toolchain"):
+            self.assertLess(names.index(step), cargo, f"{step} must run before cargo test")
+        self.assertIn("libmpv-dev", block)
+        self.assertIn('toolchain: "1.99.1"', block)
+
+    def test_the_channel_job_compares_the_bytes_clients_fetch(self):
+        # /releases/latest answers 200 from an older release, so a status check is
+        # not a channel check: both files have to be identical to the tagged ones.
+        block = job_block(self.text, "verify-release-channel")
+        self.assertNotIn("-o /dev/null", block, "a status code alone proves nothing")
+        self.assertIn("cmp latest/adult-hub-update-manifest.json bin/adult-hub-update-manifest.json", block)
+        self.assertIn(
+            "cmp latest/adult-hub-update-manifest.json.sig bin/adult-hub-update-manifest.json.sig",
+            block,
+        )
+        self.assertIn('LATEST}/adult-hub-update-manifest.json.sig', block)
+
+    def test_a_re_run_never_uploads_onto_a_live_release(self):
+        names = step_names(job_block(self.text, "release"))
+        self.assertIn("Refuse to rewrite a published release", names)
+        self.assertLess(
+            names.index("Refuse to rewrite a published release"),
+            names.index("Create draft GitHub Release"),
+        )
+        block = job_block(self.text, "release")
+        self.assertIn("releases/tags/", block)
+        self.assertIn("is already public", block)
+
+    def test_the_release_job_regates_the_payload_it_uploads(self):
+        names = step_names(job_block(self.text, "release"))
+        self.assertIn("Re-check the payload before uploading", names)
+        self.assertLess(
+            names.index("Re-check the payload before uploading"),
+            names.index("Create draft GitHub Release"),
+        )
+        self.assertIn("release_gate.py payload", job_block(self.text, "release"))
+
+    def test_only_one_tag_is_published_at_a_time(self):
+        # Two tags racing for /releases/latest would let the older one win the
+        # channel, so publication has to be serial across tags.
+        head = self.text[: self.text.index("jobs:")]
+        group = re.search(r"^  group: (.+)$", head, re.M)
+        self.assertIsNotNone(group, "the workflow needs a concurrency group")
+        # A per-ref group lets two tags publish at the same time, and the slower one
+        # can hand /releases/latest to the older release.
+        self.assertIn("startsWith(github.ref, 'refs/tags/')", group.group(1))
+        self.assertIn("'publication'", group.group(1))
+        self.assertNotIn("${{ github.workflow }}-${{ github.ref }}", group.group(1))
+        self.assertIn(
+            "cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}", head,
+            "a queued publication run must not be cancelled",
+        )
+
+    def test_the_signed_payload_survives_a_late_re_run(self):
+        # retention-days: 1 expired the exact bytes the release job must publish,
+        # so a re-run after review would have had to sign different ones.
+        block = job_block(self.text, "prepare-release")
+        match = re.search(r"retention-days: (\d+)", block)
+        self.assertIsNotNone(match, "the staged payload must declare its retention")
+        self.assertGreaterEqual(int(match.group(1)), 7)
 
     def test_no_job_lost_a_check_it_used_to_have(self):
         # Guard against an edit that silently drops a control while reordering.
