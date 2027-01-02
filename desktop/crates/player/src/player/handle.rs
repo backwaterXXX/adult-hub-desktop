@@ -36,6 +36,10 @@ pub struct Player {
     pub(super) quit: Arc<AtomicBool>,
     pub(super) last_load: Mutex<Option<LoadRequest>>,
     pub(super) load_generation: AtomicU64,
+    /// Set when a recovery reopen reaches libmpv, cleared by the first event
+    /// that concludes the attempt. The `EndFile { stop }` observed while it is
+    /// set is the old file's teardown, not the viewer closing the window.
+    pub(super) reopen_pending: Arc<AtomicBool>,
     pub(super) active_profile: Mutex<BufferProfile>,
     /// The exact buffer values last written for the current stream, so a reload of the
     /// same material keeps them instead of falling back to the profile's own numbers.
@@ -159,14 +163,23 @@ impl Player {
 
         let (sender, events) = mpsc::channel();
         let quit = Arc::new(AtomicBool::new(false));
+        let reopen_pending = Arc::new(AtomicBool::new(false));
         let event_thread = {
             let api_thread = Arc::clone(&api);
             let quit_thread = Arc::clone(&quit);
+            let reopen_thread = Arc::clone(&reopen_pending);
             let handle_thread = SendHandle(handle);
             match std::thread::Builder::new()
                 .name("mpv-events".into())
-                .spawn(move || event_loop(api_thread, handle_thread, sender, quit_thread))
-            {
+                .spawn(move || {
+                    event_loop(
+                        api_thread,
+                        handle_thread,
+                        sender,
+                        quit_thread,
+                        reopen_thread,
+                    )
+                }) {
                 Ok(thread) => thread,
                 Err(error) => {
                     unsafe { (api.mpv_terminate_destroy)(handle) };
@@ -185,6 +198,7 @@ impl Player {
             quit,
             last_load: Mutex::new(None),
             load_generation: AtomicU64::new(0),
+            reopen_pending,
             active_profile: Mutex::new(initial_profile),
             installed_buffer: Mutex::new(None),
             last_seek: Mutex::new(None),
@@ -226,11 +240,30 @@ impl Player {
         self.issue_load(&request)?;
         *last = Some(request);
         self.load_generation.fetch_add(1, Ordering::SeqCst);
+        self.reopen_pending.store(false, Ordering::Release);
         Ok(())
     }
 
     pub fn load_generation(&self) -> u64 {
         self.load_generation.load(Ordering::SeqCst)
+    }
+
+    /// True while a recovery reopen (retry or rotated credentials) is in
+    /// flight: the `EndFile { stop }` libmpv emits for the replaced file
+    /// carries this marker, so the polling stop branch can tell a reopen's
+    /// own teardown apart from the viewer closing the window.
+    pub fn reopen_pending(&self) -> bool {
+        self.reopen_pending.load(Ordering::Acquire)
+    }
+
+    /// Consume the marker; the stop observed now is the reopen's teardown.
+    pub fn take_reopen_pending(&self) -> bool {
+        self.reopen_pending.swap(false, Ordering::AcqRel)
+    }
+
+    /// Settle the marker without treating a stop as a reopen teardown.
+    pub fn clear_reopen_pending(&self) {
+        self.reopen_pending.store(false, Ordering::Release);
     }
 
     /// Update the remembered headers only for the authorized source and token.
@@ -272,20 +305,36 @@ impl Player {
     }
 
     fn reopen_at(&self, source: &mut LoadRequest, position: f64) -> Result<()> {
-        let mut request = source.clone();
-        request.start_position = Some(clamp_reopen_position(position, self.duration()));
+        let request = reopened_request(source, position, self.duration());
         // A reopen tears the demuxer down and refetches the stream at an offset, so
         // mpv reports `idle-active`, `eof-reached` and `time-pos = 0` for a moment
         // exactly like a seek does. `issue_load` clears `last_seek` because a fresh
         // load is not one, so the stamp has to happen after it; without it the
         // `SEEK_SETTLE_WINDOW` guards in the polling handlers are dead code for
         // every retry and every token-rotated seek.
-        self.issue_load(&request)?;
+        let was_paused = self.is_paused();
+        if let Err(error) = self.issue_load(&request) {
+            if was_paused {
+                // A loadfile the command layer rejected leaves the old file
+                // playing; a retry that never got issued must not steal the
+                // viewer's pause with it.
+                let _ = self.set_pause(true);
+            }
+            return Err(error);
+        }
         *self
             .last_seek
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        // The rotated headers are on the wire from here on, whether or not the
+        // pause write that follows succeeds.
         source.credentials_changed = false;
+        self.reopen_pending.store(true, Ordering::Release);
+        if was_paused {
+            // `issue_load` always arms playback; a recovery reopen owes the viewer
+            // the pause state the stream had before it dropped.
+            self.set_pause(true)?;
+        }
         Ok(())
     }
 
@@ -297,11 +346,7 @@ impl Player {
         let Some(source) = last.as_mut().filter(|request| request.credentials_changed) else {
             return Ok(false);
         };
-        let was_paused = self.is_paused();
         self.reopen_at(source, position)?;
-        if was_paused {
-            self.set_pause(true)?;
-        }
         Ok(true)
     }
 
@@ -605,6 +650,19 @@ pub(super) fn clamp_reopen_position(position: f64, duration: Option<f64>) -> f64
         .filter(|duration| duration.is_finite() && *duration > 0.0)
         .unwrap_or(f64::MAX);
     position.clamp(0.0, limit)
+}
+
+/// The request a reopen of the current source sends: the same URL and the
+/// same headers (so the bound `X-Playback-Session-Id` and the bearer survive),
+/// with the resume position clamped to the known duration.
+pub(super) fn reopened_request(
+    source: &LoadRequest,
+    position: f64,
+    duration: Option<f64>,
+) -> LoadRequest {
+    let mut request = source.clone();
+    request.start_position = Some(clamp_reopen_position(position, duration));
+    request
 }
 
 unsafe fn set_option_raw(

@@ -39,6 +39,7 @@ pub(super) fn event_loop(
     handle: SendHandle,
     sender: mpsc::Sender<PlayerEvent>,
     quit: Arc<AtomicBool>,
+    reopen_pending: Arc<AtomicBool>,
 ) {
     let handle = handle.0;
     while !quit.load(Ordering::Acquire) {
@@ -76,6 +77,9 @@ pub(super) fn event_loop(
                 break;
             }
             sys::MPV_EVENT_FILE_LOADED => {
+                // The reopen attempt landed: a stop after this point is a real
+                // teardown, not the replaced file's own EndFile.
+                reopen_pending.store(false, Ordering::Release);
                 let dwidth = get_u32_handle(&api, handle, "dwidth");
                 let dheight = get_u32_handle(&api, handle, "dheight");
                 let width = get_u32_handle(&api, handle, "width");
