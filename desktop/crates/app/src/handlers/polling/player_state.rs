@@ -392,13 +392,16 @@ pub(super) enum DueRetry {
 /// loop.
 const RETRY_HOLD_LIMIT: Duration = Duration::from_secs(60);
 
-/// Decide what a due retry should do, given the live load generation and the
-/// link flag. Pure so the stale-after-switch and offline-hold rules are
+/// Decide what a due retry should do, given the live load generation, the link
+/// flag and `pending_seek` — the seek the viewer made while the retry waited,
+/// read off the seek coordinator, which clears it once the target lands or
+/// times out. Pure so the stale-after-switch and offline-hold rules are
 /// testable without a window.
 pub(super) fn take_due_retry(
     recovery: &PlaybackRecovery,
     current_generation: u64,
     now: Instant,
+    _pending_seek: Option<f64>,
 ) -> DueRetry {
     let Some(retry_at) = recovery.retry_at else {
         return DueRetry::None;
@@ -627,7 +630,7 @@ pub(super) fn report_player_state(
         }
     }
 
-    match take_due_retry(recovery, player.load_generation(), Instant::now()) {
+    match take_due_retry(recovery, player.load_generation(), Instant::now(), None) {
         DueRetry::None => {}
         DueRetry::Hold => {
             // The panel promised "retrying in Ns"; while the link hold defers
@@ -789,6 +792,7 @@ pub(super) fn report_player_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playback::SeekCoordinator;
 
     #[test]
     fn arm_retry_backs_off_and_stops_at_the_budget() {
@@ -819,24 +823,37 @@ mod tests {
         let mut recovery = PlaybackRecovery::default();
         assert_eq!(recovery.arm_retry(9, 640.0, true, t0, 3), Some(1));
         let due = t0 + Duration::from_secs(1);
+        // No seek was made while the retry waited: the queued position stands.
+        let no_pending_seek = None;
 
         // Not due yet.
         assert_eq!(
-            take_due_retry(&recovery, 9, due - Duration::from_millis(500)),
+            take_due_retry(
+                &recovery,
+                9,
+                due - Duration::from_millis(500),
+                no_pending_seek
+            ),
             DueRetry::None
         );
         // The viewer switched films: the retry for the old source must be
         // dropped instead of reopening the new film at the old position.
-        assert_eq!(take_due_retry(&recovery, 10, due), DueRetry::Stale);
+        assert_eq!(
+            take_due_retry(&recovery, 10, due, no_pending_seek),
+            DueRetry::Stale
+        );
 
         // Still live but the route is gone: hold, do not spend the attempt on
         // a dead interface.
         recovery.network_offline = true;
-        assert_eq!(take_due_retry(&recovery, 9, due), DueRetry::Hold);
+        assert_eq!(
+            take_due_retry(&recovery, 9, due, no_pending_seek),
+            DueRetry::Hold
+        );
         // The hold is bounded: past the cap the retry fires anyway, so the
         // finite budget still walks to a terminal failure.
         assert_eq!(
-            take_due_retry(&recovery, 9, due + RETRY_HOLD_LIMIT),
+            take_due_retry(&recovery, 9, due + RETRY_HOLD_LIMIT, no_pending_seek),
             DueRetry::Fire {
                 position_seconds: 640.0
             }
@@ -844,11 +861,139 @@ mod tests {
         // The link came back: fire at the protected position.
         recovery.network_offline = false;
         assert_eq!(
-            take_due_retry(&recovery, 9, due),
+            take_due_retry(&recovery, 9, due, no_pending_seek),
             DueRetry::Fire {
                 position_seconds: 640.0
             }
         );
+    }
+
+    /// The seek of a viewer who is not going to wait out the backoff: the
+    /// stream died at 45:00, they drag the timeline to 46:00 while the panel
+    /// still reads "retrying in 1s", and the reopen has to follow them.
+    fn a_seek_to_46_minutes(now: Instant, generation: u64) -> SeekCoordinator {
+        let mut seek = SeekCoordinator::default();
+        assert_eq!(seek.seek_absolute(2760.0, 3600.0, now, generation), 2760.0);
+        seek
+    }
+
+    #[test]
+    fn a_retry_that_fires_late_lands_on_the_seek_made_while_it_waited() {
+        let t0 = Instant::now();
+        let mut recovery = PlaybackRecovery::default();
+        assert_eq!(recovery.arm_retry(4, 2700.0, false, t0, 3), Some(1));
+        let seek = a_seek_to_46_minutes(t0 + Duration::from_millis(200), 4);
+        assert_eq!(seek.preview_target(), Some(2760.0));
+
+        assert_eq!(
+            take_due_retry(
+                &recovery,
+                4,
+                t0 + Duration::from_secs(1),
+                seek.preview_target()
+            ),
+            DueRetry::Fire {
+                position_seconds: 2760.0
+            },
+            "a reopen at 45:00 throws away the seek the viewer just made"
+        );
+    }
+
+    #[test]
+    fn a_late_retry_reuses_the_queued_position_once_the_seek_is_retired() {
+        let t0 = Instant::now();
+        let mut recovery = PlaybackRecovery::default();
+        assert_eq!(recovery.arm_retry(4, 2700.0, false, t0, 3), Some(1));
+        let mut seek = a_seek_to_46_minutes(t0, 4);
+
+        // The target never landed. Until the preview times out the coordinator
+        // keeps answering for 46:00; once it stands down, nothing may resurrect
+        // it for a reopen much later.
+        assert!(seek.on_player_position(Some(2700.0), false, t0 + Duration::from_secs(7), 4));
+        assert_eq!(seek.preview_target(), Some(2760.0));
+        assert!(!seek.on_player_position(Some(2700.0), false, t0 + Duration::from_secs(8), 4));
+        assert_eq!(seek.preview_target(), None);
+
+        assert_eq!(
+            take_due_retry(
+                &recovery,
+                4,
+                t0 + Duration::from_secs(9),
+                seek.preview_target()
+            ),
+            DueRetry::Fire {
+                position_seconds: 2700.0
+            }
+        );
+    }
+
+    #[test]
+    fn a_stale_or_held_retry_never_borrows_a_position_from_another_film() {
+        let t0 = Instant::now();
+        let mut recovery = PlaybackRecovery::default();
+        assert_eq!(recovery.arm_retry(9, 2700.0, true, t0, 3), Some(1));
+        let due = t0 + Duration::from_secs(1);
+
+        // A seek on the incoming film: the whole record goes, target included.
+        let other_film = a_seek_to_46_minutes(t0, 10);
+        assert_eq!(
+            take_due_retry(&recovery, 10, due, other_film.preview_target()),
+            DueRetry::Stale
+        );
+
+        // Same film, no route: a hold spends nothing however much the viewer
+        // seeks. Only the forced attempt past the cap picks their target up,
+        // and only when the preview is still live (0.5 s old here).
+        recovery.network_offline = true;
+        let just_before_the_cap = due + RETRY_HOLD_LIMIT - Duration::from_millis(500);
+        let live_seek = a_seek_to_46_minutes(just_before_the_cap, 9);
+        assert_eq!(
+            take_due_retry(&recovery, 9, due, live_seek.preview_target()),
+            DueRetry::Hold
+        );
+        assert_eq!(
+            take_due_retry(
+                &recovery,
+                9,
+                due + RETRY_HOLD_LIMIT,
+                live_seek.preview_target()
+            ),
+            DueRetry::Fire {
+                position_seconds: 2760.0
+            }
+        );
+    }
+
+    #[test]
+    fn a_drop_mid_seek_arms_holds_the_target_and_gives_it_up_once_it_lands() {
+        let t0 = Instant::now();
+        let mut seek = a_seek_to_46_minutes(t0, 4);
+        // What the three drop branches hand `arm_retry`: the unlanded seek
+        // beats the mirrored 45:00 the UI still shows.
+        let armed_from = pick_retry_position(Some(2700.0), seek.preview_target());
+        let mut recovery = PlaybackRecovery::default();
+        assert_eq!(recovery.arm_retry(4, armed_from, false, t0, 3), Some(1));
+        assert!(
+            recovery.has_pending_position(4),
+            "the reopen has to protect the target from transient zero readings"
+        );
+        assert_eq!(
+            take_due_retry(
+                &recovery,
+                4,
+                t0 + Duration::from_secs(1),
+                seek.preview_target()
+            ),
+            DueRetry::Fire {
+                position_seconds: 2760.0
+            }
+        );
+
+        // The reopen landed at 46:00: the first reading near the target stands
+        // the preview down, so a later drop resumes there instead of 45:00.
+        assert!(!seek.on_player_position(Some(2759.4), false, t0 + Duration::from_secs(2), 4));
+        assert_eq!(seek.preview_target(), None);
+        assert_eq!(pick_retry_position(Some(2759.4), None), 2759.4);
     }
 
     #[test]
