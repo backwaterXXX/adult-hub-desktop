@@ -13,6 +13,10 @@ const SEEK_REPEAT_WINDOW: Duration = Duration::from_secs(1);
 const MAX_SEEK_STEP_SECONDS: i32 = 60;
 const SEEK_PREVIEW_REACH_TOLERANCE: f64 = 0.75;
 const SEEK_PREVIEW_TIMEOUT: Duration = Duration::from_secs(8);
+/// Longest an open burst may keep asserting a target whose trailing commit a
+/// recovery reopen is holding back. A reopen settles in one `EndFile`, so a
+/// burst still owed after this much time has no commit left to wait for.
+const SEEK_BURST_HOLD_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SeekOutcome {
@@ -240,6 +244,20 @@ impl SeekCoordinator {
         QuietOutcome::Idle
     }
 
+    /// True once an open burst has been holding an uncommitted target past
+    /// `SEEK_BURST_HOLD_LIMIT`, measured from the intent that set it. The quiet
+    /// timer defers its commit while `reopen_pending` stands, and the polling
+    /// loop reads the same target back into every recovery reopen, so an
+    /// unsettled burst would otherwise pin the shown position — and the resume
+    /// position of every later retry — indefinitely.
+    pub(crate) fn burst_hold_expired(&self, now: Instant) -> bool {
+        let commit_owed = self.burst_open && self.pending_target.is_some();
+        commit_owed
+            && self.preview_started_at.is_some_and(|started| {
+                now.saturating_duration_since(started) >= SEEK_BURST_HOLD_LIMIT
+            })
+    }
+
     /// Returns true while the UI should keep showing the requested target.
     pub(crate) fn on_player_position(
         &mut self,
@@ -258,7 +276,15 @@ impl SeekCoordinator {
         };
         if self.burst_open && self.pending_target.is_some() {
             self.last_player_position = position;
-            return true;
+            if !self.burst_hold_expired(now) {
+                return true;
+            }
+            // A fresh intent re-arms the preview, so only the owed target is
+            // given up here; the burst itself is retired by whichever path
+            // stops waiting for the reopen.
+            self.preview_target = None;
+            self.preview_started_at = None;
+            return false;
         }
         if mpv_seeking {
             self.last_player_position = position;
@@ -491,5 +517,154 @@ mod tests {
             seek.close_burst(second.token, t0 + Duration::from_millis(280), 1),
             QuietOutcome::Issue(second.target)
         );
+    }
+
+    /// Two seeks issued in the same quiet window, both from 45:00 of a
+    /// one-hour film: the first goes to the player straight away, the second
+    /// only ever becomes the single trailing commit, and no timer that a newer
+    /// intent invalidated may put anything on the wire.
+    #[test]
+    fn two_seeks_in_one_window_commit_once_and_leave_one_target_for_recovery() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        let first = seek
+            .seek_relative_fixed(60.0, 3600.0, 2700.0, t0, 3)
+            .expect("first intent");
+        assert!(first.send, "the first intent of a burst is never queued");
+        assert_eq!(first.target, 2760.0);
+
+        let second = seek
+            .seek_relative_fixed(60.0, 3600.0, 2700.0, t0, 3)
+            .expect("second intent");
+        assert!(!second.send, "the second intent rides the trailing commit");
+        assert_eq!(second.target, 2820.0);
+
+        assert_eq!(
+            seek.close_burst(first.token, t0 + Duration::from_millis(200), 3),
+            QuietOutcome::Idle,
+            "the timer of the superseded intent must stay silent"
+        );
+        assert_eq!(
+            seek.close_burst(second.token, t0 + Duration::from_millis(200), 3),
+            QuietOutcome::Issue(2820.0)
+        );
+        assert_eq!(
+            seek.close_burst(second.token, t0 + Duration::from_millis(400), 3),
+            QuietOutcome::Idle,
+            "one burst commits once"
+        );
+        assert_eq!(
+            seek.preview_target(),
+            Some(2820.0),
+            "the unlanded target is what the recovery paths resume from"
+        );
+    }
+
+    #[test]
+    fn the_preview_stands_while_mpv_is_still_seeking_and_retires_once_it_lands() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        assert_eq!(seek.seek_absolute(2760.0, 3600.0, t0, 5), 2760.0);
+
+        // libmpv tore the demuxer down and still reports 45:00: the UI keeps
+        // answering for 46:00, and so does every position a reopen may pick.
+        assert!(seek.on_player_position(Some(2700.0), true, t0 + Duration::from_millis(100), 5));
+        assert_eq!(seek.preview_target(), Some(2760.0));
+
+        // The first reading at the target ends the pretence, so a later drop
+        // resumes from the player's own clock instead of a stale target.
+        assert!(!seek.on_player_position(Some(2759.6), false, t0 + Duration::from_millis(900), 5));
+        assert_eq!(seek.preview_target(), None);
+    }
+
+    /// A recovery reopen that reports neither `EndFile` nor a failure used to
+    /// hold the trailing commit open forever, and the open burst returned
+    /// before `SEEK_PREVIEW_TIMEOUT` was ever consulted — so the target every
+    /// recovery reopen inherits never retired. The hold is bounded now: giving
+    /// the claim up is what stops the panel and the retry path from answering
+    /// for a position nobody is waiting for.
+    #[test]
+    fn an_unsettled_reopen_gives_up_the_held_target_once_the_hold_limit_passes() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        let first = seek
+            .seek_relative_fixed(60.0, 3600.0, 2700.0, t0, 7)
+            .expect("first intent");
+        let owed = seek
+            .seek_relative_fixed(60.0, 3600.0, 2700.0, t0, 7)
+            .expect("second intent");
+        assert_eq!(owed.target, 2820.0);
+        assert_eq!(
+            seek.close_burst(first.token, t0 + Duration::from_millis(400), 7),
+            QuietOutcome::Idle,
+            "the superseded timer stays silent"
+        );
+
+        // While a reopen is still plausible, the 45:00 mirror is ignored.
+        let held = t0 + Duration::from_secs(29);
+        assert!(!seek.burst_hold_expired(held));
+        assert!(seek.on_player_position(Some(2700.0), false, held, 7));
+        assert_eq!(seek.preview_target(), Some(2820.0));
+
+        // Past the ceiling the claim retires: the panel shows the player clock
+        // and `pick_retry_position` falls back to the mirrored position.
+        let expired = t0 + Duration::from_secs(30);
+        assert!(seek.burst_hold_expired(expired));
+        assert!(!seek.on_player_position(Some(2700.0), false, expired, 7));
+        assert_eq!(seek.preview_target(), None);
+    }
+
+    /// Retiring the claim must not cost a viewer who is still seeking: a fresh
+    /// intent after the ceiling opens a hold on its own target.
+    #[test]
+    fn a_seek_that_arrives_after_the_hold_limit_holds_a_fresh_target_again() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        seek.seek_relative_fixed(60.0, 3600.0, 2700.0, t0, 9)
+            .expect("first intent");
+        seek.seek_relative_fixed(60.0, 3600.0, 2700.0, t0, 9)
+            .expect("second intent");
+        let expired = t0 + Duration::from_secs(31);
+        assert!(!seek.on_player_position(Some(2700.0), false, expired, 9));
+        assert_eq!(seek.preview_target(), None);
+
+        let click = seek
+            .seek_relative_fixed(60.0, 3600.0, 2700.0, expired, 9)
+            .expect("rearmed intent");
+        // With the phantom target gone the new step anchors on the player's own
+        // reading instead of compounding a target nobody is holding anymore.
+        assert_eq!(click.target, 2760.0);
+        assert!(
+            seek.on_player_position(Some(2700.0), false, expired + Duration::from_secs(3), 9),
+            "a viewer who is still seeking keeps their preview"
+        );
+        assert_eq!(seek.preview_target(), Some(2760.0));
+    }
+
+    /// The ceiling bounds a *deferred* commit only: once the trailing seek is on
+    /// the wire its preview retires on the reach/timeout rules, and the reopen
+    /// hold must not pre-empt that.
+    #[test]
+    fn a_committed_trailing_seek_is_not_bound_by_the_reopen_hold() {
+        let t0 = Instant::now();
+        let mut seek = SeekCoordinator::default();
+        let first = seek
+            .seek_relative_fixed(60.0, 3600.0, 2700.0, t0, 11)
+            .expect("first intent");
+        let second = seek
+            .seek_relative_fixed(60.0, 3600.0, 2700.0, t0, 11)
+            .expect("second intent");
+        assert_eq!(
+            seek.close_burst(second.token, t0 + Duration::from_millis(400), 11),
+            QuietOutcome::Issue(2820.0)
+        );
+        assert!(!seek.burst_hold_expired(t0 + Duration::from_secs(600)));
+        assert_eq!(
+            seek.close_burst(first.token, t0 + Duration::from_millis(600), 11),
+            QuietOutcome::Idle
+        );
+        assert!(seek.on_player_position(Some(2700.0), true, t0 + Duration::from_millis(700), 11));
+        assert!(!seek.on_player_position(Some(2819.8), false, t0 + Duration::from_millis(900), 11));
+        assert_eq!(seek.preview_target(), None);
     }
 }
